@@ -1,0 +1,4 @@
+games/*/build/
+games/*/_gbsbuild/
+*.sav
+.DS_Store

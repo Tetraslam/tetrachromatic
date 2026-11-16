@@ -4,9 +4,17 @@
     "servers": {
       "modretro-chromatic": {
         "type": "local",
-        "command": ["/home/tetraslam/.local/bin/chromatic-mcp"],
-        "timeout": { "startup": 120000, "execution": 900000 },
-        "disabled": false
+        "command": [
+          "/home/tetraslam/.local/bin/chromatic-mcp"
+        ],
+        "timeout": {
+          "startup": 120000,
+          "execution": 900000
+        },
+        "disabled": false,
+        "environment": {
+          "GB_STUDIO_WORKSPACE_ROOT": "/home/tetraslam/Programming/tetrachromatic"
+        }
       }
     }
   }
