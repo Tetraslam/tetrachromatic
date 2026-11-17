@@ -178,7 +178,7 @@ RTS = [
         "RRRRRRRRRR"],
         units=[(0, 2, 3), (1, 2, 2), (1, 3, 4), (2, 4, 2), (2, 4, 4)],
         wood=4, bridge_cost=6, wall_cost=3, timer=150,
-        waves=[(12, 3), (40, 3), (75, 4), (110, 5)]),  # (second, wolves)
+        waves=[(15, 3), (45, 3), (80, 4), (115, 5)]),  # (second, wolves)
 ]
 
 ENDING = [

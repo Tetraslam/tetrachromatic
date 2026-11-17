@@ -25,7 +25,7 @@ extern void (*hud_draw)(void);
 
 typedef struct {
     uint8_t type, task, tcell, state, t, hp, carry, acc, flip, ko, target, ver;
-    uint8_t refund;
+    uint8_t refund, post;
     uint8_t cx, cy, nx, ny;
     int16_t x, y;
     uint8_t dist[80];
@@ -41,7 +41,7 @@ static const uint8_t *mflags;
 static const Mission *ms;
 uint8_t wood, den_hp;
 uint8_t sel, ccx, ccy;
-uint8_t won, lost;
+uint8_t won, lost, tries;
 static uint8_t den_cell, rep, fc;
 static uint16_t frames_left, elapsed;
 static uint8_t wave_i, pending, spawn_t, spawn_row;
@@ -130,9 +130,10 @@ static void place(Unit *p, uint8_t type, uint8_t cx, uint8_t cy) {
     p->cy = p->ny = cy;
     p->x = cx << 4;
     p->y = cy << 4;
-    p->hp = type == U_KIT ? 4 : type == U_SQ ? 2 : type == U_BADGER ? 5 : 4;
+    p->hp = type == U_KIT ? 4 : type == U_SQ ? 2 : type == U_BADGER ? 8 : 3;
     p->ver = 255;
     p->target = 255;
+    p->post = 255;
 }
 
 static uint8_t speed(uint8_t type) {
@@ -237,7 +238,7 @@ static void friend_think(Unit *p, uint8_t idx) {
                     if (u[j].type == U_WOLF && (ucell(&u[j]) == c2 || adjacent(ucell(&u[j]), c2))) ok = 0;
                 if (!ok) continue;
                 p->ko = 0;
-                p->hp = p->type == U_KIT ? 4 : p->type == U_SQ ? 2 : 5;
+                p->hp = p->type == U_KIT ? 4 : p->type == U_SQ ? 2 : 8;
                 p->cx = p->nx = cxo[c2];
                 p->cy = p->ny = cyo[c2];
                 p->x = p->cx << 4; p->y = p->cy << 4;
@@ -255,7 +256,7 @@ static void friend_think(Unit *p, uint8_t idx) {
         for (i = 0; i < MAXU; i++) {
             w = &u[i];
             if (w->type == U_WOLF && adjacent(c, ucell(w))) {
-                if (++p->t >= (p->type == U_BADGER ? 34 : 50)) {
+                if (++p->t >= (p->type == U_BADGER ? 30 : 45)) {
                     p->t = 0;
                     sfx(SFX_CHOP);
                     if (w->hp) w->hp--;
@@ -268,16 +269,18 @@ static void friend_think(Unit *p, uint8_t idx) {
     }
 
     if (p->task == T_IDLE && p->type != U_SQ && ((fc + idx) & 15) == 0) {
-        /* guard: chase wolves that come within 3 tiles */
+        /* guard: chase wolves near us (badgers watch the whole den area), else return to post */
+        uint8_t range = p->type == U_BADGER ? 4 : 3, found = 0;
         for (i = 0; i < MAXU; i++) {
             w = &u[i];
             if (w->type == U_WOLF && w->x < 160) {
                 int8_t dx = (int8_t)w->cx - (int8_t)p->cx, dy = (int8_t)w->cy - (int8_t)p->cy;
                 if (dx < 0) dx = -dx;
                 if (dy < 0) dy = -dy;
-                if (dx + dy <= 3) { order(p, T_FIGHT, ucell(w)); p->target = i; break; }
+                if (dx + dy <= range) { order(p, T_FIGHT, ucell(w)); p->target = i; found = 1; break; }
             }
         }
+        if (!found && p->post != 255 && c != p->post) order(p, T_MOVE, p->post);
     }
 
     if (p->task == T_IDLE && p->state == 2 && (fc & 63) == 0) {
@@ -336,7 +339,7 @@ static void friend_think(Unit *p, uint8_t idx) {
                 sfx(SFX_BUILD);
                 p->refund = 0;
                 if (cur[p->tcell] == MT_MOUNTAINS_SITE_BRIDGE) set_cell(p->tcell, MT_MOUNTAINS_BRIDGE);
-                else { set_cell(p->tcell, MT_MOUNTAINS_BARRICADE); bhp[p->tcell] = 5; }
+                else { set_cell(p->tcell, MT_MOUNTAINS_BARRICADE); bhp[p->tcell] = 12; }
                 p->task = T_IDLE;
                 if (c == p->tcell) { /* step off the new barricade */
                     p->cx = p->nx = p->cx - 1; p->x = p->cx << 4;
@@ -383,7 +386,7 @@ static void wolf_think(Unit *p) {
     }
     if (adjacent(c, den_cell)) {
         p->flip = 1;
-        if (++p->t >= 90) {
+        if (++p->t >= 150) {
             p->t = 0;
             sfx(SFX_HURT);
             if (den_hp) den_hp--;
@@ -401,7 +404,7 @@ static void wolf_think(Unit *p) {
         /* chew through */
         p->nx = p->cx; p->ny = p->cy;
         p->flip = 1;
-        if (++p->t >= 40) {
+        if (++p->t >= 60) {
             p->t = 0;
             sfx(SFX_CHOP);
             if (bhp[n]) bhp[n]--;
@@ -539,9 +542,16 @@ static void setup(uint8_t m) {
         if (cur[i] == MT_MOUNTAINS_DEN) den_cell = i;
     }
     d = ms->units;
-    for (i = 0; d[0] != 255; i++, d += 3) place(&u[i], d[0] + 1, d[1], d[2]);
+    {
+        uint8_t posts = 0;
+        for (i = 0; d[0] != 255; i++, d += 3) {
+            place(&u[i], d[0] + 1, d[1], d[2]);
+            if (u[i].type == U_BADGER) u[i].post = den_cell + (posts++ ? MAP_W + 1 : 1 - MAP_W);
+        }
+    }
     wood = ms->wood;
     den_hp = 12;
+    tries++;
     sel = 0;
     ccx = u[0].cx; ccy = u[0].cy;
     frames_left = (uint16_t)ms->timer * 60;
@@ -567,7 +577,7 @@ uint8_t play_mission(uint8_t m) BANKED {
     if (m == 0)
         say("THE SQUIRRELS WANT TO HELP!\fD-PAD MOVES THE CURSOR. A ON A FRIEND SELECTS THEM, THEN A ON A PINE TO CHOP OR ANYWHERE TO WALK.\fSELECT HOPS BETWEEN FRIENDS. CHOP 6 WOOD, HAVE KIT BUILD THE BRIDGE, THEN WALK KIT TO THE FLAG!");
     else
-        say("WOLVES, FROM THE EAST! THE BADGERS WILL FIGHT.\fBUILD BARRICADES ON THE DOTTED SPOTS (3 WOOD EACH) AND KEEP THE DEN SAFE UNTIL THE STORM PASSES!");
+        say("WOLVES WILL COME FROM THE EAST. THE BADGERS GUARD THE DEN ON THEIR OWN.\fKEEP THE SQUIRRELS CHOPPING, AND BUILD BARRICADES ON THE DOTTED SPOTS (3 WOOD EACH, KIT OR A BADGER).\fHOLD OUT UNTIL THE STORM PASSES!");
     for (;;) {
         frame();
         read_keys();
@@ -606,8 +616,11 @@ uint8_t play_mission(uint8_t m) BANKED {
             if (frames_left) frames_left--;
             if ((frames_left % 60) == 0 && hud_draw) hud_draw();
             if (ms->waves[wave_i] != 255 && elapsed >= (uint16_t)ms->waves[wave_i] * 60) {
+                static char wmsg[] = "AWOOO! 0 WOLVES ARE COMING FROM THE EAST!";
                 pending += ms->waves[wave_i + 1];
+                wmsg[7] = '0' + ms->waves[wave_i + 1];
                 wave_i += 2;
+                say(wmsg);
                 say_hud("WOLVES! AWOOO!");
             }
             if (pending && ++spawn_t >= 45) {
