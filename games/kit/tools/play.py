@@ -238,6 +238,24 @@ for raw in lines:
         for _ in range(16):
             if pb.memory[SYM["_sel"]] == int(p[1]): break
             hold(["select"], 1); pb.tick(3, False)
+    elif cmd == "enemies":
+        b = SYM["_en"]
+        print("enemies:", [(pb.memory[b+16*k], pb.memory[b+16*k+1], pb.memory[b+16*k+5], pb.memory[b+16*k+7]) for k in range(6) if pb.memory[b+16*k]])
+    elif cmd == "hunt":
+        # chase the first enemy and pounce it when lined up
+        b = SYM["_en"]
+        for f in range(int(p[1])):
+            es = [k for k in range(6) if pb.memory[b + 16 * k]]
+            if not es: print(f"hunt: all clear after {f}"); break
+            k = es[0]
+            ex = pb.memory[b+16*k+5] | (pb.memory[b+16*k+6] << 8); ey = pb.memory[b+16*k+7] | (pb.memory[b+16*k+8] << 8)
+            if ex > 32767: ex -= 65536
+            if ey > 32767: ey -= 65536
+            x, y = pos()
+            if abs(ey - y) > 6: hold(["down" if ey > y else "up"], 1)
+            elif abs(ex - x) > 28: hold(["right" if ex > x else "left"], 1)
+            else: hold(["right" if ex > x else "left"], 1); hold(["a"], 2); pb.tick(12, False)
+        print(f"hunt end hearts {pb.memory[SYM['_hearts']]}")
     elif cmd == "push":
         hold([p[1]], int(p[2]) if len(p) > 2 else 30)
     elif cmd == "pos":

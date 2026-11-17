@@ -25,6 +25,7 @@ extern void (*hud_draw)(void);
 
 typedef struct {
     uint8_t type, task, tcell, state, t, hp, carry, acc, flip, ko, target, ver;
+    uint8_t refund;
     uint8_t cx, cy, nx, ny;
     int16_t x, y;
     uint8_t dist[80];
@@ -139,6 +140,7 @@ static uint8_t speed(uint8_t type) {
 }
 
 static void order(Unit *p, uint8_t task, uint8_t cell) {
+    if (p->refund) { wood += p->refund; p->refund = 0; if (hud_draw) hud_draw(); }
     p->task = task;
     p->tcell = cell;
     p->ver = 255; /* force path refresh */
@@ -211,6 +213,7 @@ static void ko(Unit *p) {
     }
     p->ko = 1;
     p->t = 0;
+    if (p->refund) { wood += p->refund; p->refund = 0; }
     p->task = T_IDLE;
     p->carry = 0;
     sfx(SFX_HURT);
@@ -324,9 +327,14 @@ static void friend_think(Unit *p, uint8_t idx) {
         }
         break;
     case T_BUILD:
+        if (cur[p->tcell] != MT_MOUNTAINS_SITE_BRIDGE && cur[p->tcell] != MT_MOUNTAINS_SITE_WALL) {
+            order(p, T_IDLE, c); /* someone else finished it: refund */
+            return;
+        }
         if (adjacent(c, p->tcell) || (c == p->tcell && cur[c] == MT_MOUNTAINS_SITE_WALL)) {
             if (++p->t >= (p->type == U_BADGER ? 100 : 150)) {
                 sfx(SFX_BUILD);
+                p->refund = 0;
                 if (cur[p->tcell] == MT_MOUNTAINS_SITE_BRIDGE) set_cell(p->tcell, MT_MOUNTAINS_BRIDGE);
                 else { set_cell(p->tcell, MT_MOUNTAINS_BARRICADE); bhp[p->tcell] = 5; }
                 p->task = T_IDLE;
@@ -350,7 +358,7 @@ static void friend_think(Unit *p, uint8_t idx) {
     }
     if (!next_step(p, p->dist, 0)) {
         if (p->task == T_MOVE || p->task == T_FIGHT) p->task = T_IDLE;
-        else if (p->task == T_BUILD && c != p->tcell) { p->task = T_IDLE; say_hud("CAN'T REACH THAT!"); }
+        else if (p->task == T_BUILD && c != p->tcell) { order(p, T_IDLE, c); say_hud("CAN'T REACH THAT!"); }
     }
 }
 
@@ -449,8 +457,9 @@ static void command(void) {
         uint8_t cost = m == MT_MOUNTAINS_SITE_BRIDGE ? ms->bridge_cost : ms->wall_cost;
         if (p->type == U_SQ) { say_hud("SQUIRRELS CAN'T BUILD."); return; }
         if (wood < cost) { say_hud("NEED MORE WOOD!"); return; }
-        wood -= cost;
         order(p, T_BUILD, c);
+        wood -= cost;
+        p->refund = cost;
         if (hud_draw) hud_draw();
     } else if (m == MT_MOUNTAINS_DEN || !(mflags[m] & F_SOLID)) {
         order(p, T_MOVE, c);
@@ -532,7 +541,7 @@ static void setup(uint8_t m) {
     d = ms->units;
     for (i = 0; d[0] != 255; i++, d += 3) place(&u[i], d[0] + 1, d[1], d[2]);
     wood = ms->wood;
-    den_hp = 10;
+    den_hp = 12;
     sel = 0;
     ccx = u[0].cx; ccy = u[0].cy;
     frames_left = (uint16_t)ms->timer * 60;
