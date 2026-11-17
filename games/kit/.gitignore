@@ -1,0 +1,9 @@
+build/
+src/gfx.c
+src/gfx_tiles.c
+src/gfx.h
+src/rooms.c
+src/missions.c
+src/rooms.h
+src/music.c
+tools/__pycache__/
