@@ -12,7 +12,7 @@ About 20 minutes, Game Boy Color only.
 
 Controls: D-pad moves, A pounces (breaks cracked rock, stuns foes, toggles crystals), B reads signs,
 SELECT resets a room, START pauses. In the RTS: A selects a friend and gives orders, B deselects,
-SELECT cycles friends. Progress saves at the start of each act.
+SELECT cycles friends. Progress saves at the start of each act, and each act's story screen shows a password (SELECT on the title screen to enter one) in case a reflash wipes the save.
 
 ## Build
 

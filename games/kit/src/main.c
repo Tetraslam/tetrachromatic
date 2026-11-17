@@ -19,15 +19,18 @@ static const char INTRO[] =
     "THUMP. KIT LANDED IN THE WOODS, FAR BELOW.\nSOMEWHERE UP THE MOUNTAIN, TETRA IS LOOKING FOR HIM.";
 static const char CAVE_TXT[] =
     "THE OWL'S CAVE WINDS DEEP UNDER THE MOUNTAIN.\f"
-    "KIT CAN SMELL SNOW SOMEWHERE ABOVE. AND, VERY FAINTLY, TETRA'S HOODIE.";
+    "KIT CAN SMELL SNOW SOMEWHERE ABOVE. AND, VERY FAINTLY, TETRA'S HOODIE.\f"
+    "PASSWORD FOR THIS ACT:\n\nMOSS";
 static const char BRIDGE_TXT[] =
     "KIT CLIMBS OUT ONTO THE SNOWY SLOPES.\f"
     "A CHASM CUTS THE TRAIL IN TWO. TWO SQUIRRELS PEEK OUT FROM THE PINES.\f"
-    "'A FOX WITH A PLAN? WE'RE IN!'";
+    "'A FOX WITH A PLAN? WE'RE IN!'\f"
+    "PASSWORD FOR THIS ACT:\n\nPINE";
 static const char STORM_TXT[] =
     "ACROSS THE BRIDGE, TWO BADGERS KEEP A LITTLE MOUNTAIN CAMP.\f"
     "'A STORM IS COMING, AND THE WOLVES WITH IT.\f"
-    "HOLD THE DEN WITH US, AND WE'LL SHOW YOU THE WAY TO THE SUMMIT CABIN.'";
+    "HOLD THE DEN WITH US, AND WE'LL SHOW YOU THE WAY TO THE SUMMIT CABIN.'\f"
+    "PASSWORD FOR THIS ACT:\n\nHOWL";
 
 /* ------------------------------------------------------------------ save */
 
@@ -64,6 +67,39 @@ static void wait_frames(uint8_t n) {
     while (n--) frame();
 }
 
+/* ------------------------------------------------------------------ passwords */
+
+static const char *const passwords[] = {"MOSS", "PINE", "HOWL"}; /* scenes 1..3 */
+
+/* returns a scene, or 255 if cancelled */
+static uint8_t enter_password(void) {
+    char w[5] = "AAAA";
+    uint8_t pos = 0, i, j, t = 0, a = UI_ARROW, z = 0;
+    banner(14, "ENTER PASSWORD");
+    banner(15, "");
+    banner(16, "UP/DOWN A:OK B:BACK");
+    banner(17, "");
+    for (;;) {
+        frame();
+        read_keys();
+        t++;
+        if (pressed & J_UP) w[pos] = w[pos] == 'Z' ? 'A' : w[pos] + 1;
+        if (pressed & J_DOWN) w[pos] = w[pos] == 'A' ? 'Z' : w[pos] - 1;
+        if ((pressed & J_RIGHT) && pos < 3) pos++;
+        if ((pressed & J_LEFT) && pos > 0) pos--;
+        bkg_print(8, 15, w);
+        for (i = 0; i < 4; i++) set_bkg_tiles(8 + i, 17, 1, 1, (i == pos && (t & 16)) ? &a : &z);
+        if (pressed & J_B) { sfx(SFX_BLIP); return 255; }
+        if (pressed & J_A) {
+            for (j = 0; j < 3; j++) {
+                const char *p = passwords[j];
+                if (p[0] == w[0] && p[1] == w[1] && p[2] == w[2] && p[3] == w[3]) { sfx(SFX_WIN); return j + 1; }
+            }
+            sfx(SFX_HURT);
+        }
+    }
+}
+
 /* ------------------------------------------------------------------ title */
 
 static uint8_t title(void) {
@@ -79,7 +115,7 @@ static uint8_t title(void) {
     banner(5, "");
     banner(14, "");
     banner(15, saved != 255 ? "  CONTINUE  NEW GAME" : "PRESS START");
-    banner(16, "");
+    banner(16, "SELECT: PASSWORD");
     banner(17, "");
     music_play(SONG_TITLE);
     fade_in();
@@ -96,6 +132,17 @@ static uint8_t title(void) {
             if (pressed & (J_LEFT | J_RIGHT)) { choice ^= 1; sfx(SFX_BLIP); }
             set_bkg_tiles(1, 15, 1, 1, choice == 0 ? &a : &b);
             set_bkg_tiles(11, 15, 1, 1, choice == 1 ? &a : &b);
+        }
+        if (pressed & J_SELECT) {
+            uint8_t sc;
+            sfx(SFX_BLIP);
+            sc = enter_password();
+            if (sc != 255) { hide_all_sprites(); return sc; }
+            banner(14, "");
+            banner(15, saved != 255 ? "  CONTINUE  NEW GAME" : "PRESS START");
+            banner(16, "SELECT: PASSWORD");
+            banner(17, "");
+            continue;
         }
         if (pressed & (J_START | J_A)) {
             sfx(SFX_WIN);
