@@ -1,6 +1,7 @@
 #include <string.h>
 #include "game.h"
 #include "gfx.h"
+#include "pics.h"
 
 #define ATTR_UI 0x0F    /* palette 7, VRAM bank 1 */
 #define ATTR_NIGHT 0x0E /* palette 6, VRAM bank 1 */
@@ -106,6 +107,9 @@ static void box(void) {
     set_win_tiles(0, 5, 20, 1, row);
 }
 
+#define NO_ART 255
+static uint8_t art = NO_ART; /* the panel showing, in an illustrated story */
+
 /* Typewriter with word wrap. Shared by dialog (window) and story (background). */
 static void typeset(const char *s, uint8_t win, uint8_t x0, uint8_t y0, uint8_t lines, uint8_t step,
                     uint8_t ax, uint8_t ay) {
@@ -113,7 +117,14 @@ static void typeset(const char *s, uint8_t win, uint8_t x0, uint8_t y0, uint8_t 
     while (*s) {
         if (*s == '\f') {
             wait_ab(ax, ay, win);
-            if (win) fill_win_rect(1, 1, 18, 4, 0); else fill_bkg_rect(0, 1, 20, 16, 0);
+            if (win) fill_win_rect(1, 1, 18, 4, 0);
+            else if (art != NO_ART) {
+                /* a new page of an illustrated story brings its own panel */
+                fade_out();
+                fill_bkg_rect(0, 10, 20, 8, 0);
+                show_pic(++art);
+                fade_in();
+            } else fill_bkg_rect(0, 1, 20, 16, 0);
             x = x0; y = 0; s++;
             continue;
         }
@@ -123,7 +134,9 @@ static void typeset(const char *s, uint8_t win, uint8_t x0, uint8_t y0, uint8_t 
         if (x + l > x0 + 18) { x = x0; y++; }
         if (y >= lines) {
             wait_ab(ax, ay, win);
-            if (win) fill_win_rect(1, 1, 18, 4, 0); else fill_bkg_rect(0, 1, 20, 16, 0);
+            if (win) fill_win_rect(1, 1, 18, 4, 0);
+            else if (art != NO_ART) fill_bkg_rect(0, 10, 20, 8, 0);
+            else fill_bkg_rect(0, 1, 20, 16, 0);
             y = 0;
         }
         for (i = 0; i < l; i++) {
@@ -151,6 +164,13 @@ void say(const char *s) {
     pressed = 0;
 }
 
+/* Story pages with a picture above each: page k shows panel first + k. */
+void story_art(const char *s, uint8_t first) {
+    art = first;
+    story(s);
+    art = NO_ART;
+}
+
 void story(const char *s) {
     fade_out();
     hide_all_sprites();
@@ -161,8 +181,10 @@ void story(const char *s) {
     VBK_REG = 0;
     fill_bkg_rect(0, 0, 20, 18, 0);
     line[19] = 0;
+    if (art != NO_ART) show_pic(art);
     fade_in();
     do { frame(); read_keys(); } while (keys & (J_A | J_B));
-    typeset(s, 0, 1, 3, 6, 2, 18, 16);
+    if (art != NO_ART) typeset(s, 0, 1, 11, 3, 2, 18, 16);
+    else typeset(s, 0, 1, 3, 6, 2, 18, 16);
     fade_out();
 }

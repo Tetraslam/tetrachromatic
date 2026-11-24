@@ -26,6 +26,9 @@ Art, rooms, and music are Python sources in `tools/` that generate C:
 - `tools/content.py`: room maps, enemies, signs, RTS missions. Every puzzle room is checked by a BFS
   solver at build time; the build fails if one is unsolvable. Solutions go to `build/solutions.json`.
 - `tools/music.py`: the six songs
+- `tools/pics.py`: the intro's cutscene panels, from `art/intro-N.png` (160x80). `tools/picture.py` fits each one to
+  what a Game Boy Color background can show: every 8x8 tile picks one of six four-colour palettes, chosen together.
+  Needs numpy and pillow, so it runs with the emulator venv's python (`PICPY` in the Makefile)
 
 `python3 tools/preview.py` renders the art to PNG sheets.
 
@@ -39,6 +42,12 @@ replay a room's solver solution in the real engine, `owlbot` to fight the boss, 
 ```sh
 PY=~/.local/share/modretro-chromatic/toolchain/.local/pyboy-venv/bin/python
 $PY -I tools/play.py build/kit.gbc /tmp/shots.png "wait 200" "tap start 150" "shot"
+```
+
+`tools/record.py` records a scripted run as video, every frame at 60 a second with the game's own sound:
+
+```sh
+$PY -I tools/record.py build/kit.gbc intro.mp4 --skip 125 "wait 250" "tap start 160" "tap a 200"
 ```
 
 Save states break whenever the ROM is rebuilt (the RAM layout moves), so regenerate them from boot.

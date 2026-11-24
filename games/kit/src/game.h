@@ -79,6 +79,7 @@ void bkg_print(uint8_t x, uint8_t y, const char *s);
 void win_clear(uint8_t y0, uint8_t rows);
 void say(const char *s);   /* dialog box, waits for A/B */
 void story(const char *s); /* full screen text pages on black */
+void story_art(const char *s, uint8_t first); /* the same, with a cutscene panel above each page */
 void print_num(uint8_t x, uint8_t y, uint8_t n, uint8_t win);
 void hud_hide(void);
 void hud_show(void);

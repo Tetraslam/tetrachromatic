@@ -165,7 +165,7 @@ void main(void) {
         scene = title();
         for (;;) {
             save_scene(scene);
-            if (scene == SCENE_WOODS) { story(INTRO); play_act(ACT_WOODS); }
+            if (scene == SCENE_WOODS) { story_art(INTRO, 0); play_act(ACT_WOODS); }
             else if (scene == SCENE_CAVES) { story(CAVE_TXT); play_act(ACT_CAVES); }
             else if (scene == SCENE_BRIDGE) { story(BRIDGE_TXT); while (!play_mission(0)) ; }
             else if (scene == SCENE_STORM) { story(STORM_TXT); while (!play_mission(1)) ; }

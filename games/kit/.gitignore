@@ -6,4 +6,6 @@ src/rooms.c
 src/missions.c
 src/rooms.h
 src/music.c
+src/pics.c
+src/pics.h
 tools/__pycache__/
