@@ -18,6 +18,7 @@ src/gfx.c src/gfx_tiles.c src/gfx.h: tools/gfx.py tools/art.py
 	$(PY) tools/gfx.py
 
 src/rooms.c src/missions.c src/rooms.h: tools/content.py tools/art.py
+	mkdir -p build
 	$(PY) tools/content.py
 
 src/music.c: tools/music.py
