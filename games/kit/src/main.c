@@ -19,18 +19,15 @@ static const char INTRO[] =
     "THUMP. KIT LANDED IN THE WOODS, FAR BELOW.\nSOMEWHERE UP THE MOUNTAIN, TETRA IS LOOKING FOR HIM.";
 static const char CAVE_TXT[] =
     "THE OWL'S CAVE WINDS DEEP UNDER THE MOUNTAIN.\f"
-    "KIT CAN SMELL SNOW SOMEWHERE ABOVE. AND, VERY FAINTLY, TETRA'S HOODIE.\f"
-    "PASSWORD FOR THIS ACT:\n\nMOSS";
+    "KIT CAN SMELL SNOW SOMEWHERE ABOVE. AND, VERY FAINTLY, TETRA'S HOODIE.";
 static const char BRIDGE_TXT[] =
     "KIT CLIMBS OUT ONTO THE SNOWY SLOPES.\f"
     "A CHASM CUTS THE TRAIL IN TWO. TWO SQUIRRELS PEEK OUT FROM THE PINES.\f"
-    "'A FOX WITH A PLAN? WE'RE IN!'\f"
-    "PASSWORD FOR THIS ACT:\n\nPINE";
+    "'A FOX WITH A PLAN? WE'RE IN!'";
 static const char STORM_TXT[] =
     "ACROSS THE BRIDGE, TWO BADGERS KEEP A LITTLE MOUNTAIN CAMP.\f"
     "'A STORM IS COMING, AND THE WOLVES WITH IT.\f"
-    "HOLD THE DEN WITH US, AND WE'LL SHOW YOU THE WAY TO THE SUMMIT CABIN.'\f"
-    "PASSWORD FOR THIS ACT:\n\nHOWL";
+    "HOLD THE DEN WITH US, AND WE'LL SHOW YOU THE WAY TO THE SUMMIT CABIN.'";
 
 /* ------------------------------------------------------------------ save */
 
@@ -115,7 +112,7 @@ static uint8_t title(void) {
     banner(5, "");
     banner(14, "");
     banner(15, saved != 255 ? "  CONTINUE  NEW GAME" : "PRESS START");
-    banner(16, "SELECT: PASSWORD");
+    banner(16, "");
     banner(17, "");
     music_play(SONG_TITLE);
     fade_in();
@@ -140,7 +137,7 @@ static uint8_t title(void) {
             if (sc != 255) { hide_all_sprites(); return sc; }
             banner(14, "");
             banner(15, saved != 255 ? "  CONTINUE  NEW GAME" : "PRESS START");
-            banner(16, "SELECT: PASSWORD");
+            banner(16, "");
             banner(17, "");
             continue;
         }
