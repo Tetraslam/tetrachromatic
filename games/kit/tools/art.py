@@ -425,6 +425,24 @@ LAPTOP = S(
     "....3333333333",
     "",
 )
+# a stray mouse pointer (Kit's collectible), gold glint on the tip
+POINTER = S(
+    "....3",
+    "....33",
+    "....323",
+    "....3213",
+    "....31113",
+    "....311113",
+    "....3111113",
+    "....31111113",
+    "....311111113",
+    "....311113333",
+    "....3113113",
+    "....313.3113",
+    "....33..3113",
+    ".........3113",
+    ".........333",
+)
 
 SPRITES = [
     ("KIT_SIT", 0, KIT_SIT),
@@ -458,6 +476,7 @@ SPRITES = [
     ("HUMAN_BOT", 7, HUMAN_BOT),
     ("HUMAN_WAVE_TOP", 7, HUMAN_WAVE_TOP),
     ("LAPTOP", 3, LAPTOP),
+    ("POINTER", 6, POINTER),
 ]
 
 SPRITE_PALETTES = [

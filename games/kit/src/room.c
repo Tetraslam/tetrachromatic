@@ -196,17 +196,87 @@ static void spawn(uint8_t type, uint8_t cx, uint8_t cy, uint8_t param) {
     if (type == E_BOAR_V) { e->dx = 0; e->dy = 1; }
     if (type == E_BAT) e->state = ES_SLEEP;
     if (type == E_OWL) { e->state = ES_HOVER; e->t = 0; e->hp = 3; e->y = 8; }
+    if (type == E_CURSOR) { e->state = ES_HOVER; e->hp = param; e->dx = cx; e->dy = cy; e->frame = SPR_POINTER; }
 }
 
+static uint8_t poof_spr = SPR_POOF;
+
 static void poof(int16_t x, int16_t y) {
-    poof_x = x; poof_y = y; poof_t = 20;
+    poof_x = x; poof_y = y; poof_t = 20; poof_spr = SPR_POOF;
+}
+
+/* ------------------------------------------------------------------ stray cursors */
+
+static char cmsg[] = "GOT IT! 0 OF 6 STRAY CURSORS.";
+
+static void catch_cursor(Enemy *e) {
+    uint8_t n;
+    cursors |= 1 << e->hp;
+    save_cursors();
+    e->type = E_NONE;
+    hide16(2 + (uint8_t)(e - en) * 2);
+    poof_x = e->x; poof_y = e->y; poof_t = 0; poof_spr = SPR_SPARK;
+    sfx(SFX_WIN);
+    n = cursor_count();
+    pounce_t = 0;
+    /* a beat of sparkle before the dialog */
+    spr16(0, (uint8_t)kx, (uint8_t)ky, SPR_KIT_HAPPY, SPAL_KIT_SIT | (flip ? S_FLIPX : 0));
+    for (poof_t = 0; poof_t < 24; poof_t++) {
+        spr16(14, (uint8_t)poof_x, (uint8_t)poof_y - (poof_t >> 2), SPR_SPARK, SPAL_SPARK);
+        frame();
+    }
+    hide16(14);
+    poof_t = 0;
+    if (n == 1)
+        say("A STRAY CURSOR! TETRA MUST HAVE BEEN WIGGLING THE MOUSE, LOOKING FOR KIT.\f"
+            "IT FELL ALL THE WAY DOWN HERE. KIT TUCKS IT INTO HIS FUR.\f"
+            "THERE ARE 6 OUT THERE. THEY SKITTER OFF IF KIT WALKS UP, SO POUNCE!");
+    else if (n == CURSOR_TOTAL)
+        say("THAT'S ALL 6 STRAY CURSORS! KIT'S TAIL WILL NOT STOP SWISHING.");
+    else {
+        cmsg[8] = '0' + n;
+        cmsg[13] = '0' + CURSOR_TOTAL;
+        say(cmsg);
+    }
+}
+
+/* hop to a free neighbouring cell, staying within one cell of home and away from Kit */
+static void cursor_flee(Enemy *e) {
+    uint8_t d, c, best = 255, cx = (uint8_t)(e->x >> 4), cy = (uint8_t)(e->y >> 4);
+    int16_t bd, dist, ox, oy;
+    int8_t hx, hy;
+    ox = kx - e->x; if (ox < 0) ox = -ox;
+    oy = ky - e->y; if (oy < 0) oy = -oy;
+    bd = ox + oy;
+    for (d = 0; d < 4; d++) {
+        if ((d == DIR_W && cx == 0) || (d == DIR_E && cx == MAP_W - 1) ||
+            (d == DIR_N && cy == 0) || (d == DIR_S && cy == MAP_H - 1)) continue;
+        c = (cy + ddy[d]) * MAP_W + cx + ddx[d];
+        if (f_at(c) & (F_SOLID | F_WATER | F_ICE | F_PUSH | F_PICKUP | F_EXIT | F_POUNCE)) continue;
+        hx = (int8_t)(cx + ddx[d]) - e->dx; if (hx < 0) hx = -hx;
+        hy = (int8_t)(cy + ddy[d]) - e->dy; if (hy < 0) hy = -hy;
+        if (hx + hy > 1) continue;
+        ox = kx - (((int16_t)c % MAP_W) << 4); if (ox < 0) ox = -ox;
+        oy = ky - (((int16_t)c / MAP_W) << 4); if (oy < 0) oy = -oy;
+        dist = ox + oy;
+        if (dist > bd) { bd = dist; best = c; }
+    }
+    if (best == 255) return;
+    e->a = (best % MAP_W) << 4;
+    e->b = (best / MAP_W) << 4;
+    e->state = ES_SWOOP;
+    e->t = 0;
+    sfx(SFX_BLIP);
 }
 
 static uint8_t enemy_blocked(int16_t x, int16_t y) {
     return box_hit(x, y) != 0 || x < 0 || x > 144 || y < 0 || y > 112;
 }
 
+static void catch_cursor(Enemy *e);
+
 static void hit_enemy(Enemy *e) {
+    if (e->type == E_CURSOR) { catch_cursor(e); return; }
     if (e->type == E_OWL) {
         if (e->state == ES_LANDED) {
             e->hp--;
@@ -358,6 +428,22 @@ static void update_enemy(Enemy *e) {
             break;
         }
         break;
+    case E_CURSOR:
+        if (e->state == ES_SWOOP) {
+            /* skitter to the chosen cell, 2px a frame */
+            if (e->x < e->a) e->x += 2; else if (e->x > e->a) e->x -= 2;
+            if (e->y < e->b) e->y += 2; else if (e->y > e->b) e->y -= 2;
+            if (e->x == e->a && e->y == e->b) { e->state = ES_LANDED; e->t = 0; }
+        } else if (e->state == ES_LANDED) {
+            /* catching its breath: this is the moment to pounce */
+            if (e->t > 45) { e->state = ES_HOVER; e->t = 0; }
+        } else if (!pounce_t) {
+            tx = kx - e->x; ty = ky - e->y;
+            if (tx < 0) tx = -tx;
+            if (ty < 0) ty = -ty;
+            if (tx + ty < 22) cursor_flee(e);
+        }
+        break;
     }
 
     if (pounce_t && overlap(kx, ky, e->x, e->y)) {
@@ -365,7 +451,7 @@ static void update_enemy(Enemy *e) {
         return;
     }
     if (e->type && overlap(kx, ky, e->x, e->y)) {
-        uint8_t harmless = (e->state == ES_STUN) || (e->state == ES_SLEEP) ||
+        uint8_t harmless = (e->type == E_CURSOR) || (e->state == ES_STUN) || (e->state == ES_SLEEP) ||
                            (e->type == E_OWL && e->state != ES_SWOOP);
         if (!harmless) hurt_kit(e->x, e->y);
     }
@@ -387,18 +473,20 @@ static void hud(void) {
 
 static void load_room(uint8_t ri) {
     const Room *r = &rooms[ri];
-    uint8_t i, m, f;
+    uint8_t i, m, f, b;
     room_i = ri;
     crystal = 0;
     flags = cur_act == ACT_WOODS ? woods_flags : caves_flags;
     for (i = 0; i < 80; i++) {
         m = r->map[i];
         f = flags[m];
+        /* one store per array: SDCC 4.6.0 (GBDK 4.6.0) miscompiled the old
+           "base[i] = m; if (...) base[i] = mt_floor();" into a write to the stack */
+        b = m;
+        if (f & (F_PUSH | F_PICKUP | F_POUNCE)) b = mt_floor();
+        if ((f & F_PUSH) && m == MT_CAVES_BOULDERICE && cur_act == ACT_CAVES) b = MT_CAVES_ICE;
         cur[i] = m;
-        base[i] = m;
-        if (f & F_PUSH) base[i] = (m == MT_CAVES_BOULDERICE && cur_act == ACT_CAVES) ? MT_CAVES_ICE : mt_floor();
-        if (f & F_PICKUP) base[i] = mt_floor();
-        if (f & F_POUNCE) base[i] = mt_floor();
+        base[i] = b;
     }
     for (i = 0; i < 80; i++) {
         if (cur_act == ACT_CAVES && (cur[i] == MT_CAVES_CRYSTAL_A || cur[i] == MT_CAVES_CRYSTAL_B)) base[i] = cur[i];
@@ -406,6 +494,7 @@ static void load_room(uint8_t ri) {
     memset(en, 0, sizeof(en));
     for (i = 0; r->objs[i] != 255; i += 4) {
         if (r->objs[i] == E_OWL && owl_beaten) continue;
+        if (r->objs[i] == E_CURSOR && (cursors & (1 << r->objs[i + 3]))) continue;
         spawn(r->objs[i], r->objs[i + 1], r->objs[i + 2], r->objs[i + 3]);
     }
     hide_all_sprites();
@@ -683,6 +772,12 @@ static void draw_all(void) {
     for (i = 0; i < MAXE; i++) {
         e = &en[i];
         if (!e->type) { hide16(2 + i * 2); continue; }
+        if (e->type == E_CURSOR) {
+            /* bob while idle, wiggle while skittering */
+            spr16(2 + i * 2, (uint8_t)e->x + (e->state == ES_SWOOP ? (fc & 2) : 0),
+                  (uint8_t)e->y - ((e->t >> 4) & 1), SPR_POINTER, SPAL_POINTER);
+            continue;
+        }
         prop = (e->type == E_WASP_H || e->type == E_WASP_V) ? SPAL_WASP_A :
                (e->type == E_BAT) ? SPAL_BAT_A : SPAL_BOAR_A;
         if (e->flip) prop |= S_FLIPX;
@@ -691,7 +786,7 @@ static void draw_all(void) {
     }
     if (poof_t) {
         poof_t--;
-        spr16(14, (uint8_t)poof_x, (uint8_t)poof_y, SPR_POOF, SPAL_POOF);
+        spr16(14, (uint8_t)poof_x, (uint8_t)poof_y, poof_spr, SPAL_POOF);
     } else hide16(14);
 }
 
@@ -701,8 +796,12 @@ static void reset_room(void) {
     enter_room(room_i);
 }
 
+static char pmsg[] = "PAUSED. STRAY CURSORS: 0/6\fA: POUNCE (BREAKS CRACKED ROCK, STUNS FOES)\nB: READ SIGNS\nSELECT: RESET THIS ROOM";
+
 static void pause_menu(void) {
-    say("PAUSED.\fA: POUNCE (BREAKS CRACKED ROCK, STUNS FOES)\nB: READ SIGNS\nSELECT: RESET THIS ROOM");
+    pmsg[23] = '0' + cursor_count();
+    pmsg[25] = '0' + CURSOR_TOTAL;
+    say(pmsg);
 }
 
 void draw_title_bg(void) BANKED {

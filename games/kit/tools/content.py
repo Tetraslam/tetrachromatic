@@ -28,9 +28,11 @@ LEGEND = {
 ACT_ID = {"woods": 0, "caves": 1, "mountains": 2}
 
 # enemy types (keep in sync with src/game.h)
-E_WASP_H, E_WASP_V, E_BOAR_H, E_BOAR_V, E_BAT, E_OWL = 1, 2, 3, 4, 5, 6
+E_WASP_H, E_WASP_V, E_BOAR_H, E_BOAR_V, E_BAT, E_OWL, E_CURSOR = 1, 2, 3, 4, 5, 6, 7
 
 # goal: ("edge", dir) where dir in NESW, or ("exit",) for an EXIT tile, or None (no check)
+# cursor: (x, y) of the room's stray cursor; the solver checks Kit can reach it.
+# Each one gets a bit in the save (in room order), so keep the total <= 8.
 ROOMS = [
     # ---------------------------------------------------------------- woods
     dict(name="KIT'S LANDING", act="woods", exits={"E": 1}, map=[
@@ -43,7 +45,7 @@ ROOMS = [
         "T,.*..*..T",
         "TTTTTTTTTT"],
         sign="A SIGN, IN TETRA'S HANDWRITING:\fIF FOUND, RETURN THIS FOX TO THE SUMMIT CABIN.\fD-PAD TO MOVE. A TO POUNCE. B TO READ OR TALK. START TO PAUSE.",
-        objs=[], start=(2, 4)),
+        objs=[], start=(2, 4), cursor=(6, 5)),
     dict(name="WASP HOLLOW", act="woods", exits={"W": 0, "E": 2}, map=[
         "TTTTTTTTTT",
         "TS.*..T.bT",
@@ -54,7 +56,8 @@ ROOMS = [
         "T,..*.T*.T",
         "TTTTTTTTTT"],
         sign="THAT ROCK LOOKS CRACKED. A GOOD POUNCE MIGHT DO IT.\fPOUNCING STUNS WASPS TOO. BZZT.",
-        objs=[(E_WASP_H, 1, 2, 4), (E_WASP_V, 7, 1, 5), (E_WASP_H, 1, 5, 3)], goal=("edge", "E"), entry=(0, 3)),
+        objs=[(E_WASP_H, 1, 2, 4), (E_WASP_V, 7, 1, 5), (E_WASP_H, 1, 5, 3)], goal=("edge", "E"), entry=(0, 3),
+        cursor=(8, 6)),
     dict(name="LOG RIVER", act="woods", exits={"W": 1, "E": 3}, map=[
         "TTTT~~TTTT",
         "TS..~~...T",
@@ -77,7 +80,7 @@ ROOMS = [
         "TTTTTTTTTT"],
         sign=None,
         intro="SNORT! BOARS CHARGE IN STRAIGHT LINES. MAKE THEM BONK A TREE, THEN POUNCE.",
-        objs=[(E_BOAR_V, 8, 1, 0), (E_BOAR_H, 3, 5, 0)], goal=("edge", "E"), entry=(0, 3)),
+        objs=[(E_BOAR_V, 8, 1, 0), (E_BOAR_H, 3, 5, 0)], goal=("edge", "E"), entry=(0, 3), cursor=(6, 1)),
     dict(name="OWL'S CLEARING", act="woods", exits={"W": 3}, map=[
         "TTTTTCTTTT",
         "TT...G..TT",
@@ -113,7 +116,7 @@ ROOMS = [
         "W......WGW",
         "WWWWWWWWEW"],
         sign=None,
-        objs=[(E_BAT, 7, 4, 0)], goal=("exit",), entry=(0, 3), next=7),
+        objs=[(E_BAT, 7, 4, 0)], goal=("exit",), entry=(0, 3), next=7, cursor=(1, 6)),
     dict(name="ICE RINK", act="caves", exits={"E": 8}, map=[
         "WWWWWWWWWW",
         "WW___W_W_W",
@@ -137,7 +140,7 @@ ROOMS = [
         "WWWWWWWWEW"],
         sign=None,
         intro="CRYSTALS HUM IN THE DARK. POUNCE ONE AND THE COLORED BLOCKS SWAP.",
-        objs=[(E_BAT, 6, 5, 0), (E_BAT, 8, 1, 0)], goal=("exit",), entry=(0, 5), next=9),
+        objs=[(E_BAT, 6, 5, 0), (E_BAT, 8, 1, 0)], goal=("exit",), entry=(0, 5), next=9, cursor=(8, 3)),
     dict(name="DEEP GATE", act="caves", exits={}, map=[
         "WWWWWWWWWW",
         "W.._____PW",
@@ -149,7 +152,7 @@ ROOMS = [
         "WWWWWWWWWW"],
         sign=None,
         intro="FRESH AIR! THE WAY UP THE MOUNTAIN MUST BE CLOSE.",
-        objs=[(E_BAT, 5, 5, 0)], start=(1, 1), goal=("exit",), entry=(1, 1)),
+        objs=[(E_BAT, 5, 5, 0)], start=(1, 1), goal=("exit",), entry=(1, 1), cursor=(3, 6)),
 ]
 
 # act starts: (room index)
@@ -203,7 +206,8 @@ def mt_flags(act):
 DIRS = {"N": (0, -1), "S": (0, 1), "E": (1, 0), "W": (-1, 0)}
 
 
-def solve(room):
+def solve(room, target=None):
+    """BFS to the room's goal, or (with target) to standing on cell target."""
     ract = room["act"]
     grid = [list(r) for r in room["map"]]
     blocks, plates, logs = set(), set(), set()
@@ -218,7 +222,7 @@ def solve(room):
                 grid[y][x] = "."
             if c == "P":
                 plates.add((x, y))
-    goal = room.get("goal")
+    goal = None if target else room.get("goal")
     start = room.get("entry") or room.get("start")
 
     def base_solid(c, x, y, crystal, broken, bridges, gate_open):
@@ -259,6 +263,12 @@ def solve(room):
     while q:
         state = q.popleft()
         kit, blk, crystal, broken, bridges = state
+        if target and kit == target:
+            out, s = [], state
+            while seen[s] is not None:
+                s, a = seen[s]
+                out.append(a)
+            return out[::-1]
         gate_open = bool(plates) and all(p in blk for p in plates)
         for dname, (dx, dy) in DIRS.items():
             nx, ny = kit[0] + dx, kit[1] + dy
@@ -307,7 +317,7 @@ def solve(room):
                 nkit = (nx, ny)
                 if c == "E" and goal == ("exit",):
                     return trail(state, ("move", dname, nkit))
-                if c == "C":
+                if c == "C" and not target:
                     return trail(state, ("move", dname, nkit))
                 while is_ice(grid[nkit[1]][nkit[0]]):
                     tx, ty = nkit[0] + dx, nkit[1] + dy
@@ -353,12 +363,24 @@ def main():
     h = ["#ifndef ROOMS_H\n#define ROOMS_H\n#include <stdint.h>\n#include \"game.h\"\n"]
     entries = []
     sols = {}
+    ncur = 0
     for i, r in enumerate(ROOMS):
         m = encode(r["act"], r["map"], r["name"])
         c.append(f"static const uint8_t room{i}_map[80] = {{{','.join(map(str, m))}}};\n")
         objs = []
         for o in r.get("objs", []):
             objs += list(o)
+        if r.get("cursor"):
+            cx, cy = r["cursor"]
+            assert r["map"][cy][cx] in ".,:*", f"{r['name']}: cursor must sit on open ground"
+            objs += [E_CURSOR, cx, cy, ncur]
+            res = solve(r, target=(cx, cy))
+            print(f"room {i:2} {r['name']:<16} cursor {ncur} at {cx},{cy} reachable: {res is not None}"
+                  f" ({len(res) if res is not None else 0} actions)")
+            ok &= res is not None
+            if res is not None:
+                sols[f"c{ncur}"] = res
+            ncur += 1
         objs.append(255)
         c.append(f"static const uint8_t room{i}_objs[] = {{{','.join(map(str, objs))}}};\n")
         ex = r.get("exits", {})
@@ -375,7 +397,8 @@ def main():
             if res:
                 sols[i] = res
     c.append("const Room rooms[] = {\n" + ",\n".join(entries) + "\n};\n")
-    h.append(f"#define ROOM_COUNT {len(ROOMS)}\nextern const Room rooms[];\n")
+    assert ncur <= 8, "cursor bits live in one save byte"
+    h.append(f"#define ROOM_COUNT {len(ROOMS)}\n#define CURSOR_TOTAL {ncur}\n#define CURSOR_ALL {(1 << ncur) - 1}\nextern const Room rooms[];\n")
     for act, ri in ACT_START.items():
         sx, sy = ROOMS[ri]["start"]
         h.append(f"#define START_{act.upper()}_ROOM {ri}\n#define START_{act.upper()}_X {sx}\n#define START_{act.upper()}_Y {sy}\n")
@@ -407,6 +430,7 @@ def main():
     with open(os.path.join(ROOT, "src", "rooms.h"), "w") as f:
         f.write("".join(h))
     import json
+    os.makedirs(os.path.join(ROOT, "build"), exist_ok=True)
     with open(os.path.join(ROOT, "build", "solutions.json"), "w") as f:
         json.dump(sols, f)
     if not ok:

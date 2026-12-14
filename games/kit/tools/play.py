@@ -5,6 +5,7 @@ one montage PNG of the requested screenshots.
 usage: play.py ROM OUT.png [script lines...] (or script on stdin)
 script: "wait N" | "hold BTN[+BTN] N" | "tap BTN [N]" (tap, then wait N) |
         "shot" | "save FILE" | "load FILE" | "a N" (tap A N times, 90f apart)
+        "catch" (line up with the room's stray cursor and pounce it) | "poke NAME VAL"
 """
 import sys, io
 from pyboy import PyBoy
@@ -202,9 +203,10 @@ for raw in lines:
                     break
                 here = tuple(cell)
         print(f"solve {p[1]} done: room {pb.memory[SYM['_room_i']]} pos {pos()} hearts {pb.memory[SYM['_hearts']]}")
-    elif cmd == "noen":
+    elif cmd == "noen":  # clear the room's foes (stray cursors stay)
         for k in range(6):
-            pb.memory[SYM["_en"] + 16 * k] = 0
+            if pb.memory[SYM["_en"] + 16 * k] != 7:
+                pb.memory[SYM["_en"] + 16 * k] = 0
     elif cmd == "trace":
         btns = [] if p[1] == "-" else p[1].split("+")
         for i in range(int(p[2])):
@@ -224,6 +226,8 @@ for raw in lines:
             if pb.memory[SYM[name]] >= val: break
             pb.tick(1, False)
         print(f"until {p[1]}>={val}: {pb.memory[SYM[name]]} after {i} frames")
+    elif cmd == "poke":  # poke NAME VAL: write a byte global, e.g. "poke won 1" to skip a mission
+        pb.memory[SYM["_" + p[1]]] = int(p[2])
     elif cmd == "mem":
         print(" ".join(f"{n}={pb.memory[SYM['_' + n]]}" for n in p[1:]))
     elif cmd == "units":
@@ -256,6 +260,34 @@ for raw in lines:
             elif abs(ex - x) > 28: hold(["right" if ex > x else "left"], 1)
             else: hold(["right" if ex > x else "left"], 1); hold(["a"], 2); pb.tick(12, False)
         print(f"hunt end hearts {pb.memory[SYM['_hearts']]}")
+    elif cmd == "catch":
+        # stalk the room's stray cursor: line up two cells away, face it, pounce
+        b = SYM["_en"]
+        before = pb.memory[SYM["_cursors"]]
+        for attempt in range(int(p[1]) if len(p) > 1 else 6):
+            ks = [k for k in range(6) if pb.memory[b + 16 * k] == 7]
+            if not ks:
+                break
+            k = ks[0]
+            pb.tick(50, False)  # let it settle if it just hopped
+            ex = pb.memory[b+16*k+5] | (pb.memory[b+16*k+6] << 8); ey = pb.memory[b+16*k+7] | (pb.memory[b+16*k+8] << 8)
+            cx, cy = ex >> 4, ey >> 4
+            spots = []
+            for dist in (2, 1):
+                for d, (dx, dy) in DIRS.items():
+                    pth = path(cx + dx * dist, cy + dy * dist)
+                    if pth is not None:
+                        spots.append((len(pth), cx + dx * dist, cy + dy * dist, {"up": "down", "down": "up", "left": "right", "right": "left"}[d]))
+                if spots:
+                    break
+            if not spots:
+                pb.tick(30, False)  # knocked somewhere odd: let things move, try again
+                continue
+            _, sx, sy, face = min(spots)
+            goto(sx, sy)
+            hold([face], 1); hold(["a"], 3); pb.tick(20, False)
+        after = pb.memory[SYM["_cursors"]]
+        print(f"catch: cursors {before:06b} -> {after:06b} room {pb.memory[SYM['_room_i']]}")
     elif cmd == "push":
         hold([p[1]], int(p[2]) if len(p) > 2 else 30)
     elif cmd == "pos":

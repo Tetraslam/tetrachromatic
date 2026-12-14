@@ -17,5 +17,5 @@ workspace root, so any project under `games/` can be selected by path.
 
 | game | origin | notes |
 | --- | --- | --- |
-| [kit](games/kit) | original, GBDK C | Kit's Way Home: woods, caves, RTS mountains. ~20 min |
+| [kit](games/kit) | original, GBDK C | Kit's Way Home: woods, caves, RTS mountains, 6 stray cursors. ~20 min |
 | [signal-lost](games/signal-lost) | plugin sample (`dogfood-signal-lost`) | pipeline test: build, emulator, flash |
