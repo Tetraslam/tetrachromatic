@@ -52,6 +52,30 @@ static void save_scene(uint8_t s) {
     DISABLE_RAM;
 }
 
+/* stray cursors: SRAM[4] holds the caught bits, SRAM[5] its complement as a check */
+uint8_t cursors;
+
+static void load_cursors(void) {
+    ENABLE_RAM;
+    SWITCH_RAM(0);
+    cursors = (SRAM[0] == 'K' && (uint8_t)(SRAM[4] ^ SRAM[5]) == 0xFF) ? SRAM[4] & CURSOR_ALL : 0;
+    DISABLE_RAM;
+}
+
+void save_cursors(void) {
+    ENABLE_RAM;
+    SWITCH_RAM(0);
+    SRAM[4] = cursors;
+    SRAM[5] = ~cursors;
+    DISABLE_RAM;
+}
+
+uint8_t cursor_count(void) {
+    uint8_t n = 0, m = cursors;
+    while (m) { n += m & 1; m >>= 1; }
+    return n;
+}
+
 /* ------------------------------------------------------------------ helpers */
 
 static void banner(uint8_t y, const char *s) {
@@ -149,6 +173,8 @@ static uint8_t title(void) {
             wait_frames(20);
             hide_all_sprites();
             if (saved != 255 && choice == 0) return saved;
+            cursors = 0; /* a new game starts the cursor hunt over */
+            save_cursors();
             return 0;
         }
     }
@@ -162,6 +188,7 @@ void main(void) {
     video_init();
     sound_init();
     for (;;) {
+        load_cursors();
         scene = title();
         for (;;) {
             save_scene(scene);

@@ -22,6 +22,7 @@
 #define E_BOAR_V 4
 #define E_BAT 5
 #define E_OWL 6
+#define E_CURSOR 7 /* a stray cursor: hops away from Kit, caught by a pounce */
 
 #define ACT_WOODS 0
 #define ACT_CAVES 1
@@ -114,6 +115,11 @@ void draw_title_bg(void) BANKED;      /* room.c */
 uint8_t play_mission(uint8_t m) BANKED; /* rts.c (bank 3): 1 when won */
 void play_ending(void) BANKED;          /* rts.c */
 extern void (*hud_draw)(void);
+
+/* stray cursors (main.c): one bit per cursor, kept in SRAM */
+extern uint8_t cursors;
+void save_cursors(void);
+uint8_t cursor_count(void);
 
 /* misc */
 extern uint8_t hearts;

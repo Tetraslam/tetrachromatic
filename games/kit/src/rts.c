@@ -654,7 +654,7 @@ uint8_t play_mission(uint8_t m) BANKED {
 /* ------------------------------------------------------------------ ending */
 
 void play_ending(void) BANKED {
-    uint8_t i, t;
+    uint8_t i, t, kit_x = 112, kit_f = 0;
     int16_t x;
     hud_draw = 0;
     fade_out();
@@ -685,6 +685,7 @@ void play_ending(void) BANKED {
     /* back on the bar */
     fade_out();
     hide_all_sprites();
+    hud_hide(); /* say() brings the HUD window back; it would cover rows 16-17 */
     for (i = 0; i < 80; i++) draw_mt(i % MAP_W, i / MAP_W, i < MAP_W ? MT_MOUNTAINS_BAR : MT_MOUNTAINS_BLACK);
     {
         static const uint16_t night[4] = {RGB8(0x1c, 0x1c, 0x2a), RGB8(0x3a, 0x3a, 0x50), RGB8(0xe0, 0x7b, 0x3c), RGB8(0xf4, 0xec, 0xd8)};
@@ -705,13 +706,55 @@ void play_ending(void) BANKED {
         frame();
         spr16(0, 112, 1, (t & 8) ? SPR_KIT_HAPPY : SPR_KIT_SIT, SPAL_KIT_SIT);
     }
-    bkg_print(6, 11, "THE END");
-    bkg_print(1, 14, "THANKS FOR PLAYING!");
+    if (cursors == CURSOR_ALL) {
+        /* the cursor wiggles past again. this time Kit is ready */
+        uint8_t px = 0, kxp = 112;
+        bkg_print(2, 10, "...THEN A CURSOR");
+        bkg_print(3, 11, "WIGGLES PAST.");
+        /* it glides in over the workspaces and wiggles; Kit watches, then crouches */
+        for (t = 0; t < 130; t++) {
+            frame();
+            if (px < 84) px++;
+            spr16(4, px + (px == 84 ? ((t >> 2) & 1) : 0), 2 + ((t >> 3) & 1), SPR_POINTER, SPAL_POINTER);
+            spr16(0, kxp, 1, t > 110 ? SPR_KIT_WALK : SPR_KIT_SIT, SPAL_KIT_SIT | S_FLIPX);
+        }
+        /* pounce, and land on the bar */
+        sfx(SFX_POUNCE);
+        for (t = 0; t < 16; t++) {
+            frame();
+            kxp -= (t & 1) ? 2 : 1;
+            spr16(0, kxp, 1 - (t < 8 ? t >> 1 : (16 - t) >> 1), SPR_KIT_POUNCE, SPAL_KIT_SIT | S_FLIPX);
+        }
+        sfx(SFX_WIN);
+        hide16(4);
+        spr16(6, px, 1, SPR_SPARK, SPAL_SPARK);
+        for (t = 0; t < 40; t++) {
+            frame();
+            spr16(0, kxp, (t & 8) ? 0 : 1, SPR_KIT_HAPPY, SPAL_KIT_SIT | S_FLIPX);
+        }
+        hide16(6);
+        kit_x = kxp; kit_f = S_FLIPX;
+        fill_bkg_rect(0, 10, 20, 2, 0);
+        bkg_print(1, 10, "THIS TIME, KIT GOT");
+        bkg_print(1, 11, "IT. AND STAYED PUT.");
+        for (t = 0; t < 90; t++) frame();
+        bkg_print(6, 13, "THE END");
+        bkg_print(1, 15, "THANKS FOR PLAYING!");
+        bkg_print(1, 17, "ALL 6 CURSORS FOUND");
+    } else {
+        bkg_print(6, 11, "THE END");
+        bkg_print(1, 14, "THANKS FOR PLAYING!");
+        bkg_print(1, 16, "STRAY CURSORS: 0/6");
+        {
+            uint8_t ch = font_tile('0' + cursor_count());
+            set_bkg_tiles(16, 16, 1, 1, &ch);
+        }
+    }
     for (;;) {
         frame();
         read_keys();
         t++;
-        spr16(0, 112, 1, (t & 16) ? SPR_KIT_SIT : SPR_KIT_HAPPY, SPAL_KIT_SIT);
+        spr16(0, kit_x, 1, (t & 16) ? SPR_KIT_SIT : SPR_KIT_HAPPY, SPAL_KIT_SIT | kit_f);
         if (pressed & (J_START | J_A)) break;
     }
 }
