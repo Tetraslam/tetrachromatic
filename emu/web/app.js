@@ -210,6 +210,17 @@ async function createCore({ wasmUrl = './chromatic.wasm', model = MODEL_AUTO } =
     if (model !== MODEL_AUTO && (!Number.isInteger(model) || model < 0 || model > 255)) {
       throw new RangeError(`model must be 0..255, got ${model}`);
     }
+    const label = name === undefined || name === null ? `rom-${bytes.length}` : String(name);
+
+    // This call invalidates any previously loaded cartridge immediately, even if gb_init
+    // later rejects or traps: the state below is about to be overwritten.
+    st.loaded = false;
+    st.romName = '';
+    st.romLen = 0;
+    st.lastSamples = 0;
+    st.stepCount = 0;
+    st.instructionSteps = 0;
+
     new Uint8Array(memory.buffer, st.romPtr, bytes.length).set(bytes);
     // Reset state/fb/audio before handing control to the core.
     new Uint8Array(memory.buffer, ptr.state, stateSize).fill(0);
@@ -219,17 +230,20 @@ async function createCore({ wasmUrl = './chromatic.wasm', model = MODEL_AUTO } =
     try {
       rc = ex.gb_init(ptr.state, 1, st.romPtr, bytes.length, model) | 0;
     } catch (e) {
+      // Trap: leave no half-initialised state behind; the core stays unloaded.
+      new Uint8Array(memory.buffer, ptr.state, stateSize).fill(0);
+      st.loaded = false;
       throw makeError('WASM_TRAP', `gb_init trapped: ${(e && e.message) || e}`, { cause: e });
     }
-    st.romName = name === undefined || name === null ? `rom-${bytes.length}` : String(name);
-    st.romLen = bytes.length;
-    st.loaded = rc === 0;
-    st.lastSamples = 0;
-    st.stepCount = 0;
-    st.instructionSteps = 0;
     if (rc !== 0) {
-      return { ok: false, code: rc, name: st.romName, len: st.romLen, error: `gb_init returned ${rc}` };
+      // Rejected cartridge: clear partial init and never leave a stale rom identity/loaded flag.
+      new Uint8Array(memory.buffer, ptr.state, stateSize).fill(0);
+      st.loaded = false;
+      return { ok: false, code: rc, name: label, len: bytes.length, error: `gb_init returned ${rc}` };
     }
+    st.romName = label;
+    st.romLen = bytes.length;
+    st.loaded = true;
     return { ok: true, code: 0, name: st.romName, len: st.romLen };
   }
 
@@ -277,13 +291,19 @@ async function createCore({ wasmUrl = './chromatic.wasm', model = MODEL_AUTO } =
 
   function getRegs() {
     assertAlive('getRegs');
-    const rc = ex.gb_get_regs(ptr.state, 1, ptr.scratch, SIZES.REGS) | 0;
+    let rc;
+    try {
+      rc = ex.gb_get_regs(ptr.state, 1, ptr.scratch, SIZES.REGS) | 0;
+    } catch (e) {
+      throw makeError('WASM_TRAP', `gb_get_regs trapped: ${(e && e.message) || e}`, { cause: e, op: 'gb_get_regs' });
+    }
     if (rc < 0) throw runtimeError('gb_get_regs', rc);
     return new Uint32Array(memory.buffer, ptr.scratch, SIZES.REGS).slice();
   }
 
   function regsObject() {
-    const raw = getRegs();
+    let raw;
+    try { raw = getRegs(); } catch (err) { return null; }
     const out = {};
     for (let i = 0; i < SIZES.REGS; i++) out[REG_NAMES[i]] = raw[i];
     out.raw = raw;
@@ -548,8 +568,12 @@ const { Runtime } = (() => {
 //             while running/paused inside the rAF loop and on scrub drags.
 //
 // TIMELINE MODEL:
-//   Entries are frame-boundary snapshots { frameNo, state, fb } in a fixed-capacity ring pool
-//   (each entry is one packed Uint8Array(stateSize + 92160): state at [0,stateSize), fb after).
+//   Entries are frame-boundary snapshots { frameNo, state, buttons, hasStep } in a fixed-capacity
+//   ring of state-only slots (185 KB each; the 92 KB framebuffer is NOT stored per slot). One
+//   shared _currentFb holds the displayed pixels, and a slot's pixels are rebuilt bit-exactly by
+//   replaying one core.stepFrame(prevState, slot.buttons, color) on restore (or served from a
+//   bounded 36-entry keyframe thumbnail cache). _beforeHeadState keeps the state preceding the
+//   evicted oldest slot so logical index 0 stays replayable after the ring wraps.
 //   Logical index 0..count-1; physical slot = (head + index) % capacity. cursor is the displayed
 //   snapshot; cursor === count-1 is "live". Appending while rewound truncates the future branch
 //   first; appending while full & live drops the oldest entry by advancing head (O(1)).
@@ -573,6 +597,10 @@ const MAX_RUN_UNTIL_INSTR = 2_000_000;
 const MAX_RUN_UNTIL_FRAMES = 4; // stop when the core frame counter advances by more than this
 const EMPTY_I16 = new Int16Array(0);
 const EMPTY_FB = new Uint8Array(FB_BYTES); // returned by getFb() only before any ROM is loaded
+const DEFAULT_CAPACITY = 300; // 5 seconds at 59.7275 Hz
+const MAX_CAPACITY = 4096; // hard ceiling so a bad option cannot allocate the heap away
+const KEYFRAME_STRIDE = 10; // cache a thumbnail copy every N frames
+const THUMB_LIMIT = 36; // bounded runtime thumbnail cache entries (~3.2 MiB)
 
 const BUTTON_BITS = Object.freeze({
   right: 0, left: 1, up: 2, down: 3, a: 4, b: 5, select: 6, start: 7,
@@ -583,8 +611,8 @@ class Runtime {
     if (!core || typeof core !== 'object') throw new TypeError('Runtime requires a core object');
     this.core = core;
 
-    const cap = Number.isFinite(options.capacity) ? Math.floor(options.capacity) : 720;
-    this.capacity = Math.max(1, cap);
+    const cap = Number.isFinite(options.capacity) ? Math.floor(options.capacity) : DEFAULT_CAPACITY;
+    this.capacity = Math.max(1, Math.min(MAX_CAPACITY, cap));
 
     // --- public state ---
     this.state = 'idle'; // 'idle' | 'running' | 'paused' | 'rewinding' | 'empty' | 'error'
@@ -598,13 +626,17 @@ class Runtime {
     this.breakpoints = new Set();
     this.watchpoints = new Map(); // addr -> { value, pauseOnHit, hits, changed }
 
-    // --- timeline ring ---
+    // --- timeline ring (state-only slots; see the section comment above) ---
     this._slots = new Array(this.capacity).fill(null);
     this._head = 0; // physical slot of logical index 0
     this._count = 0; // valid entries
     this._cursor = 0; // logical index of displayed snapshot
     this.stateSize = 0;
     this._rom = null; // private copy of the loaded ROM bytes
+    this._currentFb = new Uint8Array(FB_BYTES); // currently displayed framebuffer (one copy)
+    this._beforeHeadState = new Uint8Array(0); // state preceding logical slot 0 (after ring wrap)
+    this._scratchState = new Uint8Array(0); // live-state save slot for non-destructive thumbnail replay
+    this._thumbCache = new Map(); // frameNo -> Uint8Array(FB_BYTES); insertion order = LRU
 
     // --- event listeners ---
     this._listeners = new Map();
@@ -727,12 +759,12 @@ class Runtime {
   }
 
   _newSlot(stateSize) {
-    const buf = new Uint8Array(stateSize + FB_BYTES);
     return {
-      state: buf.subarray(0, stateSize),
-      fb: buf.subarray(stateSize),
-      buf, // packed state + fb, returned by getSnapshotAt()
+      state: new Uint8Array(stateSize),
+      buttons: 0,
+      hasStep: false, // true when state == stepFrame(prevSlot.state, buttons) and pixels replayable
       frameNo: 0,
+      directFb: null, // exact pixels for non-replayable slots (boot frame, instruction-stepped)
     };
   }
 
@@ -741,40 +773,135 @@ class Runtime {
     return this._slots[(this._head + index) % this.capacity];
   }
 
-  // Copy wasm state + framebuffer into a slot. Must be called right after a core step (or loadRom).
+  _ensureBuffers() {
+    const s = this.stateSize;
+    if (!this._beforeHeadState || this._beforeHeadState.length !== s) this._beforeHeadState = new Uint8Array(s);
+    else this._beforeHeadState.fill(0);
+    if (!this._scratchState || this._scratchState.length !== s) this._scratchState = new Uint8Array(s);
+    if (!this._currentFb || this._currentFb.length !== FB_BYTES) this._currentFb = new Uint8Array(FB_BYTES);
+    else this._currentFb.fill(0);
+    this._thumbCache.clear();
+  }
+
+  _loadStateFrom(src) {
+    if (!src || !src.length) return;
+    const sv = this._stateView();
+    if (!sv) return;
+    const n = Math.min(sv.length, src.length);
+    if (n > 0) sv.set(src.length === n ? src : src.subarray(0, n));
+  }
+
+  _copyWasmFbInto(dest) {
+    if (!dest) return false;
+    try {
+      const fb = this.core.framebuffer();
+      if (!fb || !fb.length) return false;
+      if (fb.length >= dest.length) dest.set(fb.subarray(0, dest.length));
+      else dest.set(fb.subarray(0, fb.length));
+      return true;
+    } catch (e) { return false; }
+  }
+
+  _writeWasmFb(src) {
+    if (!src) return;
+    try {
+      const fb = this.core.framebuffer();
+      if (!fb || !fb.length) return;
+      if (fb.length >= src.length) fb.set(src.subarray(0, fb.length));
+      else fb.set(src.subarray(0, fb.length));
+    } catch (e) { /* best-effort */ }
+  }
+
+  _putThumb(frameNo, bytes) {
+    if (!Number.isFinite(frameNo) || !bytes) return;
+    this._thumbCache.delete(frameNo);
+    this._thumbCache.set(frameNo, bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
+    while (this._thumbCache.size > THUMB_LIMIT) {
+      const oldest = this._thumbCache.keys().next().value;
+      this._thumbCache.delete(oldest);
+    }
+  }
+
+  _cacheThumb(frameNo) {
+    this._putThumb(frameNo, this._currentFb.slice());
+  }
+
+  _touchThumb(frameNo) {
+    const hit = this._thumbCache.get(frameNo);
+    if (!hit) return null;
+    this._thumbCache.delete(frameNo);
+    this._thumbCache.set(frameNo, hit);
+    return hit;
+  }
+
+  _dropFutureThumbs(maxFrameNo) {
+    if (!this._thumbCache.size) return;
+    for (const k of Array.from(this._thumbCache.keys())) {
+      if (k > maxFrameNo) this._thumbCache.delete(k);
+    }
+  }
+
+  // Copy wasm state -> slot.state and wasm fb -> this._currentFb. Call right after a core step.
   _copyCoreInto(slot) {
     const sv = this._stateView();
-    if (sv && slot.state.length) {
+    if (sv && slot && slot.state.length) {
       if (sv.length === slot.state.length) slot.state.set(sv);
       else slot.state.set(sv.subarray(0, Math.min(sv.length, slot.state.length)));
     }
-    try {
-      const fb = this.core.framebuffer();
-      if (fb && fb.length) {
-        if (fb.length >= slot.fb.length) slot.fb.set(fb.subarray(0, slot.fb.length));
-        else slot.fb.set(fb);
-      }
-    } catch (e) { /* keep whatever fb we had */ }
+    this._copyWasmFbInto(this._currentFb);
   }
 
-  // Restore wasm state (and framebuffer, so a subsequent stepInstruction starts from the right
-  // pixels) from a slot. Only a bounded memcpy: safe for continuous scrub drags.
-  _restoreSlot(slot) {
+  // Restore wasm state + displayed framebuffer for logical index (does NOT move _cursor).
+  // Replayable slots rebuild pixels bit-exactly: load prevState, replay one stepFrame with the
+  // buttons recorded for this slot and the current color -> wasm state == slot.state, fb exact.
+  _restoreSlot(index) {
+    const slot = this._slotAt(index);
     if (!slot) return;
-    const sv = this._stateView();
-    const n = sv && slot.state.length ? Math.min(sv.length, slot.state.length) : 0;
-    if (n) sv.set(slot.state.subarray(0, n));
-    try {
-      const fb = this.core.framebuffer();
-      if (fb && fb.length >= slot.fb.length) fb.set(slot.fb);
-      else if (fb && fb.length) fb.set(slot.fb.subarray(0, fb.length));
-    } catch (e) { /* fb sync is best-effort */ }
+    if (slot.hasStep && this.stateSize > 0) {
+      const prev = index > 0
+        ? (this._slots[(this._head + index - 1) % this.capacity] || {}).state
+        : this._beforeHeadState;
+      if (prev && prev.length === this.stateSize) {
+        this._loadStateFrom(prev);
+        let ok = true;
+        try {
+          this.core.stepFrame(slot.buttons, this.color, this.muteMask);
+        } catch (e) { ok = false; }
+        if (ok) {
+          if (!this._copyWasmFbInto(this._currentFb)) {
+            const cached = this._touchThumb(slot.frameNo);
+            if (cached) this._currentFb.set(cached);
+          }
+          return;
+        }
+        // Trap: wasm state may be mid-step; load the exact saved state instead.
+        this._loadStateFrom(slot.state);
+        const cached = this._touchThumb(slot.frameNo);
+        if (cached) this._currentFb.set(cached);
+        return;
+      }
+    }
+    // Non-replayable slot (boot frame / instruction-stepped): exact state + exact pixels.
+    this._loadStateFrom(slot.state);
+    if (slot.directFb) this._currentFb.set(slot.directFb);
+    else {
+      const cached = this._touchThumb(slot.frameNo);
+      if (cached) this._currentFb.set(cached);
+    }
   }
 
-  // Append a snapshot of the current wasm state + fb as a new timeline entry at cursor+1.
-  // Truncates the future branch if rewound; drops the oldest entry when the ring is full & live.
-  _writeSlotFromCore(frameNo) {
-    if (this._cursor < this._count - 1) this._count = this._cursor + 1; // drop future branch
+  // Append a snapshot of the current wasm state as a new timeline entry at cursor+1.
+  // Truncates the future branch if rewound; evicts the oldest entry when the ring is full & live,
+  // preserving its state in _beforeHeadState so the new head stays replayable.
+  _writeSlotFromCore(frameNo, opts = {}) {
+    const hasStep = opts.hasStep !== undefined ? !!opts.hasStep : true;
+    const buttons = opts.buttons !== undefined ? ((Number(opts.buttons) | 0) & 0xff) : (this.buttons & 0xff);
+    if (this._cursor < this._count - 1) {
+      const cur = this._slotAt(this._cursor);
+      const curFrameNo = cur ? cur.frameNo : frameNo;
+      this._count = this._cursor + 1; // drop future branch
+      this._dropFutureThumbs(curFrameNo);
+    }
     let next;
     if (this._count === 0) {
       this._head = 0;
@@ -782,7 +909,11 @@ class Runtime {
     } else {
       next = this._cursor + 1;
       if (next >= this.capacity) {
-        // Full and live: discard the oldest entry and write into the freed physical slot.
+        // Full and live: preserve logical slot 0's post-step state as prevState, then evict it.
+        const evicted = this._slots[this._head];
+        if (evicted && evicted.state && this._beforeHeadState && evicted.state.length === this._beforeHeadState.length) {
+          this._beforeHeadState.set(evicted.state);
+        }
         this._head = (this._head + 1) % this.capacity;
         this._count -= 1;
         next = this._count; // capacity - 1
@@ -794,10 +925,27 @@ class Runtime {
       slot = this._slots[phys] = this._newSlot(this.stateSize);
     }
     slot.frameNo = frameNo;
-    this._copyCoreInto(slot);
+    slot.buttons = buttons;
+    slot.hasStep = hasStep;
+    slot.directFb = null;
+    this._copyCoreInto(slot); // state -> slot.state, fb -> _currentFb
     this._cursor = next;
     this._count = next + 1;
+    this._thumbCache.delete(frameNo); // overwrite any stale branch entry for this frame number
+    if (hasStep && (frameNo % KEYFRAME_STRIDE === 0 || frameNo <= 1)) this._cacheThumb(frameNo);
     return slot;
+  }
+
+  // The cursor snapshot was replaced by an exact mid-frame state (stepInstruction / runUntil):
+  // it is no longer reproducible by one stepFrame replay, so keep exact pixels in directFb.
+  _markSlotExact(slot) {
+    if (!slot) return;
+    slot.buttons = this.buttons & 0xff;
+    slot.hasStep = false;
+    this._copyCoreInto(slot); // slot.state + _currentFb from wasm
+    if (!slot.directFb) slot.directFb = new Uint8Array(FB_BYTES);
+    slot.directFb.set(this._currentFb);
+    this._thumbCache.delete(slot.frameNo); // drop any stale keyframe pixels for this frameNo
   }
 
   _nextFrameNo() {
@@ -843,13 +991,13 @@ class Runtime {
   }
 
   _emitFrame(slot, audio, isInstruction) {
-    this._emit('frame', { fb: slot.fb, audio, info: this._makeInfo(), isInstruction: !!isInstruction });
+    this._emit('frame', { fb: this._currentFb, audio, info: this._makeInfo(), isInstruction: !!isInstruction });
   }
 
   _emitRewind() {
     const slot = this._count ? this._slots[(this._head + this._cursor) % this.capacity] : null;
     if (!slot) return;
-    this._emit('rewind', { fb: slot.fb, info: this._makeInfo(), index: this._cursor, frame: slot.frameNo });
+    this._emit('rewind', { fb: this._currentFb, info: this._makeInfo(), index: this._cursor, frame: slot.frameNo });
   }
 
   // ===========================================================================================
@@ -868,6 +1016,8 @@ class Runtime {
     this._count = 0;
     this._cursor = 0;
     if (this._slots.length !== this.capacity) this._slots = new Array(this.capacity).fill(null);
+    if (this._beforeHeadState && this._beforeHeadState.length) this._beforeHeadState.fill(0);
+    if (this._thumbCache) this._thumbCache.clear();
   }
 
   // loadRom(uint8, name) -> { ok, error? }. Stops the loop, clears the timeline, initialises the
@@ -879,6 +1029,10 @@ class Runtime {
     else if (bytes instanceof ArrayBuffer) u8 = new Uint8Array(bytes);
     else if (bytes && bytes.buffer instanceof ArrayBuffer) u8 = new Uint8Array(bytes.buffer, bytes.byteOffset || 0, bytes.byteLength);
     else return { ok: false, error: new TypeError('loadRom expects a Uint8Array or ArrayBuffer') };
+
+    // Give listeners (ROM panel) a synchronous chance to flush pending SRAM while the outgoing
+    // cartridge and its core state are still live. loadRom() wipes the machine immediately below.
+    this._emit('beforeload', { name: String(name || '') });
 
     const romBytes = u8.slice(); // private copy so reset() can replay it
     let ok = true;
@@ -894,8 +1048,10 @@ class Runtime {
     if (!ok) {
       this.hasRom = false;
       this.romName = '';
+      this._rom = null; // a failed load must not let reset() resurrect the previous ROM
       this._loopWanted = false;
       this._resetTimeline();
+      this._currentFb.fill(0);
       this.state = 'error';
       this._emit('state', { state: this.state });
       this._emit('rom', { name, ok: false, error });
@@ -909,6 +1065,7 @@ class Runtime {
     if (!this.stateSize && typeof this.core.stateBytes === 'function') {
       try { const v = this.core.stateBytes(); if (v) this.stateSize = v.length; } catch (e) { /* ignore */ }
     }
+    this._ensureBuffers(); // fresh _beforeHeadState/_scratchState/_currentFb + empty thumb cache
     this._resetTimeline();
     this.buttons = 0;
     this._clearBpResume();
@@ -924,10 +1081,16 @@ class Runtime {
     }
 
     // Seed frame: one frame renders a displayable picture; its audio is discarded on purpose.
+    // Boot frame 0 is not replayable from a previous step (hasStep:false); its exact pixels are
+    // kept in directFb, and the seed step's pre-state is the reference for slot 1 onward.
     let n = 0;
     try { n = this.core.stepFrame(0, this.color, this.muteMask) || 0; } catch (e) { n = 0; }
     void n;
-    const slot = this._writeSlotFromCore(1);
+    const slot = this._writeSlotFromCore(1, { buttons: 0, hasStep: false });
+    if (slot) {
+      slot.directFb = this._currentFb.slice();
+      this._cacheThumb(1);
+    }
     this.state = 'paused';
 
     this._emit('rom', { name: this.romName, ok: true });
@@ -1016,14 +1179,15 @@ class Runtime {
     if (this.state !== 'paused') return null;
     this._clearBpResume();
     const frameNo = this._nextFrameNo();
+    const btns = this.buttons & 0xff;
     let n = 0;
     try {
-      n = this.core.stepFrame(this.buttons, this.color, this.muteMask) || 0;
+      n = this.core.stepFrame(btns, this.color, this.muteMask) || 0;
     } catch (e) {
       this._fail(e);
       return null;
     }
-    const slot = this._writeSlotFromCore(frameNo);
+    const slot = this._writeSlotFromCore(frameNo, { buttons: btns, hasStep: true });
     const audio = this._pullAudio(n);
     if (this.watchpoints.size) this._pollWatchpoints(); // record changes; already paused
     this._emitFrame(slot, audio, false);
@@ -1047,9 +1211,14 @@ class Runtime {
       this._fail(e);
       return null;
     }
-    if (this._cursor < this._count - 1) this._count = this._cursor + 1; // drop future branch
+    if (this._cursor < this._count - 1) {
+      const cur = this._slotAt(this._cursor);
+      const curFrameNo = cur ? cur.frameNo : 0;
+      this._count = this._cursor + 1; // drop future branch
+      this._dropFutureThumbs(curFrameNo);
+    }
     const slot = this._slots[(this._head + this._cursor) % this.capacity];
-    this._copyCoreInto(slot); // frameNo untouched
+    this._markSlotExact(slot); // frameNo untouched; exact mid-frame state + directFb
     const audio = this._pullAudio(n);
     if (this.watchpoints.size) this._pollWatchpoints();
     this._emitFrame(slot, audio, true);
@@ -1126,9 +1295,14 @@ class Runtime {
     if (stopped === 'breakpoint') this._lastBpHitAddr = pc;
 
     // Replace the cursor snapshot (truncating the future branch); frameNo is unchanged.
-    if (this._cursor < this._count - 1) this._count = this._cursor + 1;
+    if (this._cursor < this._count - 1) {
+      const cur = this._slotAt(this._cursor);
+      const curFrameNo = cur ? cur.frameNo : 0;
+      this._count = this._cursor + 1;
+      this._dropFutureThumbs(curFrameNo);
+    }
     const slot = this._slots[(this._head + this._cursor) % this.capacity];
-    this._copyCoreInto(slot);
+    this._markSlotExact(slot); // exact burst state + directFb
 
     this._emitFrame(slot, EMPTY_I16, true);
     if (stopped === 'watchpoint' && hit) {
@@ -1147,9 +1321,16 @@ class Runtime {
   _runningStep() {
     const core = this.core;
     if (this.breakpoints.size) {
-      const pc = core.getRegs()[5] >>> 0;
+      let pc = null;
+      try {
+        const r = core.getRegs();
+        if (r) pc = r[5] >>> 0;
+      } catch (e) {
+        this._fail(e);
+        return false;
+      }
       // The first check after resuming from a breakpoint is skipped once, so play() makes progress.
-      const skip = pc === this._bpReArmPc;
+      const skip = pc == null || pc === this._bpReArmPc;
       this._bpReArmPc = -1;
       if (!skip && this.breakpoints.has(pc)) {
         this._lastBpHitAddr = pc;
@@ -1160,14 +1341,15 @@ class Runtime {
       this._bpReArmPc = -1;
     }
     const frameNo = this._nextFrameNo();
+    const btns = this.buttons & 0xff;
     let n = 0;
     try {
-      n = core.stepFrame(this.buttons, this.color, this.muteMask) || 0;
+      n = core.stepFrame(btns, this.color, this.muteMask) || 0;
     } catch (e) {
       this._fail(e);
       return false;
     }
-    const slot = this._writeSlotFromCore(frameNo);
+    const slot = this._writeSlotFromCore(frameNo, { buttons: btns, hasStep: true });
     const audio = this._pullAudio(n);
     const hit = this.watchpoints.size ? this._pollWatchpoints() : null;
     this._emitFrame(slot, audio, false);
@@ -1235,7 +1417,7 @@ class Runtime {
   _rewindTick() {
     if (this._cursor <= 0) return; // oldest reached: stay in 'rewinding' until rewindStop()
     this._cursor -= 1;
-    this._restoreSlot(this._slots[(this._head + this._cursor) % this.capacity]);
+    this._restoreSlot(this._cursor);
     this._emitDebug(false);
     this._emitRewind();
   }
@@ -1269,18 +1451,20 @@ class Runtime {
     return true;
   }
 
-  // Restore the snapshot at logical index i (clamped). Pauses if running. Emits 'rewind' + throttled
-  // 'debug'. Only a state/fb memcpy — no debugger work — so it is safe for pointer dragging.
+  // Restore the snapshot at logical index i (clamped). Cancels auto-rewind and pauses if running.
+  // Emits 'rewind' + throttled 'debug'. One replay/restore — no debugger work — safe for dragging.
   scrubToIndex(i) {
     if (this._count === 0) return this.frameInfo;
     let idx = Math.floor(Number(i));
     if (!Number.isFinite(idx)) return this.frameInfo;
     if (idx < 0) idx = 0;
     else if (idx > this._count - 1) idx = this._count - 1;
+    // Manual scrub must win over the auto-rewind rAF loop before restoring state.
+    if (this.state === 'rewinding') this.rewindStop();
     if (this.state === 'running') this.pause('scrub');
     if (idx !== this._cursor) {
       this._cursor = idx;
-      this._restoreSlot(this._slots[(this._head + idx) % this.capacity]);
+      this._restoreSlot(idx);
     }
     this._emitRewind();
     this._emitDebug(false);
@@ -1307,7 +1491,7 @@ class Runtime {
     if (this._cursor <= 0) return this.frameInfo;
     this._clearBpResume();
     this._cursor -= 1;
-    this._restoreSlot(this._slots[(this._head + this._cursor) % this.capacity]);
+    this._restoreSlot(this._cursor);
     this._emitRewind();
     this._emitDebug(true);
     return this.frameInfo;
@@ -1322,7 +1506,7 @@ class Runtime {
     if (this.state === 'running') this.pause('step');
     this._clearBpResume();
     this._cursor += 1;
-    this._restoreSlot(this._slots[(this._head + this._cursor) % this.capacity]);
+    this._restoreSlot(this._cursor);
     this._emitRewind();
     this._emitDebug(true);
     return this.frameInfo;
@@ -1357,11 +1541,47 @@ class Runtime {
     return slot ? slot.frameNo : -1;
   }
 
-  // Uint8Array view of snapshot i's framebuffer (160x144 RGBA). Null if out of range.
-  // The view is live: it changes only when that ring slot is overwritten (capacity frames later).
+  // Uint8Array of snapshot i's framebuffer (160x144 RGBA), or null if out of range.
+  // - cursor: the live displayed buffer (no work)
+  // - cached keyframe / exact-pixel direct slot: instant cache hit
+  // - otherwise: non-destructive replay from prevState, restoring live wasm state + fb afterwards
   getSnapshotFb(i) {
     const slot = this._slotAt(i);
-    return slot ? slot.fb : null;
+    if (!slot) return null;
+    if (i === this._cursor) return this._currentFb;
+    const cached = this._touchThumb(slot.frameNo);
+    if (cached) return cached;
+    if (!slot.hasStep) {
+      if (slot.directFb) {
+        this._putThumb(slot.frameNo, slot.directFb.slice());
+        return slot.directFb;
+      }
+      return null;
+    }
+    if (this.stateSize <= 0 || !this._scratchState) return null;
+    const sv = this._stateView();
+    if (!sv) return null;
+    const prev = i > 0
+      ? (this._slots[(this._head + i - 1) % this.capacity] || {}).state
+      : this._beforeHeadState;
+    if (!prev || prev.length !== this.stateSize) return null;
+    const n = Math.min(sv.length, this._scratchState.length);
+    this._scratchState.set(sv.subarray(0, n));
+    let out = null;
+    try {
+      this._loadStateFrom(prev);
+      this.core.stepFrame(slot.buttons, this.color, this.muteMask);
+      out = new Uint8Array(FB_BYTES);
+      this._copyWasmFbInto(out);
+      this._putThumb(slot.frameNo, out);
+    } catch (e) {
+      out = null;
+    } finally {
+      // Live emulator state and displayed pixels must be byte-for-byte untouched by the peek.
+      this._loadStateFrom(this._scratchState);
+      this._writeWasmFb(this._currentFb);
+    }
+    return out;
   }
 
   getSnapshotStateBytes(i) {
@@ -1369,18 +1589,23 @@ class Runtime {
     return slot ? slot.state : null;
   }
 
-  // Uint8Array view of packed state + fb for snapshot i (state first, then 92160 fb bytes).
+  // Back-compat: packed state + fb for snapshot i (state first, then 92160 fb bytes). Built on
+  // demand; no live shared buffer is kept per slot anymore.
   getSnapshotAt(i) {
     const slot = this._slotAt(i);
-    return slot ? slot.buf : null;
+    if (!slot) return null;
+    const fb = this.getSnapshotFb(i);
+    if (!fb) return null;
+    const buf = new Uint8Array(slot.state.length + FB_BYTES);
+    buf.set(slot.state, 0);
+    buf.set(fb.subarray(0, FB_BYTES), slot.state.length);
+    return buf;
   }
 
-  // Uint8Array view of the currently displayed framebuffer (snapshot at cursor). Valid until that
-  // ring slot is overwritten. Returns a shared zeroed buffer only before the first loadRom.
+  // Uint8Array of the currently displayed framebuffer (snapshot at cursor). Shared buffer, valid
+  // until the next step/restore. Returns a shared zeroed buffer only before any ROM is loaded.
   getFb() {
-    if (this._count === 0) return EMPTY_FB;
-    const slot = this._slots[(this._head + this._cursor) % this.capacity];
-    return slot ? slot.fb : EMPTY_FB;
+    return this._count === 0 ? EMPTY_FB : this._currentFb;
   }
 
   // ===========================================================================================
@@ -1402,26 +1627,25 @@ class Runtime {
   }
 
   // Changing colour while paused re-renders the displayed frame so the display updates at once:
-  // restore the state BEFORE the step that produced snapshot[cursor] (snapshot cursor-1), replay
-  // one frame with the new colour (current buttons, audio discarded), overwrite snapshot[cursor]'s
-  // state + fb with the replay result, and emit 'state' + 'rewind'. Timeline count/frameNo are
-  // unchanged. At cursor 0, while running, or while rewinding only the colour changes.
+  // replay snapshot[cursor] from snapshot[cursor-1]'s state with the new colour (recorded slot
+  // buttons, audio discarded), refreshing _currentFb without changing timeline count/frameNo/
+  // cursor. All cached pixels are colour-dependent, so the runtime thumbnail cache is dropped.
+  // Non-replayable cursor slots (boot frame, instruction-stepped) keep their pixels.
   setColor(value) {
     let v = Number(value) | 0;
     if (v < 0) v = 0;
     else if (v > 3) v = 3;
     if (v === this.color) return;
     this.color = v;
+    this._thumbCache.clear();
 
-    if (this.state === 'paused' && this.hasRom && this._count > 1 && this._cursor > 0) {
-      const prev = this._slots[(this._head + this._cursor - 1) % this.capacity];
-      const slot = this._slots[(this._head + this._cursor) % this.capacity];
-      if (prev && slot) {
-        this._restoreSlot(prev);
-        let replayed = true;
-        try { this.core.stepFrame(this.buttons, this.color, this.muteMask); } catch (e) { replayed = false; }
-        if (replayed) this._copyCoreInto(slot); // wasm state now equals the updated slot.state
-        else this._restoreSlot(slot); // trap: keep the original snapshot and re-sync wasm to it
+    if (this.state === 'paused' && this.hasRom && this._count > 0) {
+      const slot = this._slotAt(this._cursor);
+      if (slot && slot.hasStep) {
+        try {
+          this._restoreSlot(this._cursor); // replays with new color; wasm state stays == slot.state
+          if (slot.frameNo % KEYFRAME_STRIDE === 0 || slot.frameNo <= 1) this._cacheThumb(slot.frameNo);
+        } catch (e) { /* keep previous pixels; the colour field is still updated */ }
         this._emit('state', { state: this.state });
         this._emitRewind();
         this._emitDebug(true);
@@ -1600,6 +1824,9 @@ class Runtime {
     this._listeners.clear();
     this._onAny = null;
     this._slots.fill(null);
+    if (this._thumbCache) this._thumbCache.clear();
+    this._beforeHeadState = new Uint8Array(0);
+    this._scratchState = new Uint8Array(0);
     this._count = 0;
     this._cursor = 0;
     this._head = 0;
@@ -1793,14 +2020,14 @@ const SKELETON = `
     </div>
     <div class="dbg-vram-grid">
       <figure class="dbg-frame dbg-frame-bank is-focus" data-bankframe="0">
-        <figcaption class="dbg-frame-cap"><span class="dbg-kicker">Tiles · bank 0</span><span class="dbg-addr">8000–8FFF</span></figcaption>
+        <figcaption class="dbg-frame-cap"><span class="dbg-kicker">Tiles · bank 0</span><span class="dbg-addr">8000–97FF</span></figcaption>
         <div class="dbg-canvas-box dbg-ratio-tiles">
           <canvas data-ref="cv0" width="128" height="192" aria-label="Tile data, VRAM bank 0, 128 by 192 pixels"></canvas>
           <canvas class="dbg-overlay" data-ref="ov0" width="256" height="384" aria-hidden="true"></canvas>
         </div>
       </figure>
       <figure class="dbg-frame dbg-frame-bank" data-bankframe="1">
-        <figcaption class="dbg-frame-cap"><span class="dbg-kicker">Tiles · bank 1</span><span class="dbg-cap-right"><span class="dbg-tag">CGB</span><span class="dbg-addr">8000–8FFF</span></span></figcaption>
+        <figcaption class="dbg-frame-cap"><span class="dbg-kicker">Tiles · bank 1</span><span class="dbg-cap-right"><span class="dbg-tag">CGB</span><span class="dbg-addr">8000–97FF</span></span></figcaption>
         <div class="dbg-canvas-box dbg-ratio-tiles">
           <canvas data-ref="cv1" width="128" height="192" aria-label="Tile data, VRAM bank 1, 128 by 192 pixels"></canvas>
           <canvas class="dbg-overlay" data-ref="ov1" width="256" height="384" aria-hidden="true"></canvas>
@@ -1814,7 +2041,7 @@ const SKELETON = `
         </div>
       </figure>
     </div>
-    <p class="dbg-note">Tile data 8000–8FFF (16 × 24 tiles) · tilemap 9800 / 9C00 (32 × 32 tiles) · viewport outline 160 × 144 at SCX/SCY, wrapped at 256. Bank 1 is CGB only.</p>
+    <p class="dbg-note">Tile data 8000–97FF (384 tiles · 16 × 24) · tilemap 9800 / 9C00 (32 × 32 tiles) · viewport outline 160 × 144 at SCX/SCY, wrapped at 256. Bank 1 is CGB only.</p>
   </section>
 
   <section class="dbg-panel" id="dbg-panel-objects" role="tabpanel" aria-labelledby="dbg-tab-objects" data-panel="objects" tabindex="0" hidden>
@@ -1828,7 +2055,7 @@ const SKELETON = `
             <tbody data-ref="oam-body"></tbody>
           </table>
         </div>
-        <p class="dbg-note">On screen when raw Y is 1–160 and raw X is 1–168. Screen coordinates are raw − 16 (Y) and raw − 8 (X).</p>
+        <p class="dbg-note">On screen when raw X is 1–167 and raw Y is 9–159 (8×8) or 1–159 (8×16). Screen coordinates are raw − 16 (Y) and raw − 8 (X).</p>
       </section>
       <section class="dbg-card dbg-pal-card" aria-label="Palettes">
         <header class="dbg-card-head"><span class="dbg-kicker">Palettes · RGB555</span><span class="dbg-meta">gb_debug_palettes(0) · rgba</span></header>
@@ -2097,11 +2324,11 @@ function createDebugger({ mount, runtime } = {}) {
       '<td data-f="x">··</td><td data-f="sx" class="dbg-dim">—</td>' +
       '<td data-f="tile">··</td>' +
       '<td><div class="dbg-attr-wrap">' +
-        '<span class="dbg-attr-chip" data-a="prio" title="Attribute bit 7: BG/OBJ priority (CGB)">PRI</span>' +
+        '<span class="dbg-attr-chip" data-a="prio" title="Attribute bit 7: BG/OBJ priority (OBJ: DMG+CGB; BG: CGB)">PRI</span>' +
         '<span class="dbg-attr-chip" data-a="yf" title="Attribute bit 6: Y flip">YF</span>' +
         '<span class="dbg-attr-chip" data-a="xf" title="Attribute bit 5: X flip">XF</span>' +
         '<span class="dbg-attr-chip dbg-attr-pal" data-a="pal" title="Attribute bits 2-0: CGB palette">PAL 0</span>' +
-        '<span class="dbg-attr-chip dbg-attr-bank" data-a="bank" title="Attribute bit 4: CGB VRAM bank (DMG: OBJ palette 0/1)">BNK 0</span>' +
+        '<span class="dbg-attr-chip dbg-attr-bank" data-a="bank" title="Attribute bit 3: CGB VRAM bank (0 or 1)">BNK 0</span>' +
       '</div></td>';
     refs['oam-body'].append(tr);
     const cell = (f) => tr.querySelector('[data-f="' + f + '"]');
@@ -2721,7 +2948,7 @@ function createDebugger({ mount, runtime } = {}) {
       const x = oam[i * 4 + 1] & 0xFF;
       const tile = oam[i * 4 + 2] & 0xFF;
       const attr = oam[i * 4 + 3] & 0xFF;
-      const on = y >= 1 && y <= 160 && x >= 1 && x <= 168;
+      const on = y >= 1 && y <= 159 && x >= 1 && x <= 167;
       if (on) visible++;
       rec.tr.classList.toggle('is-on', on);
       rec.tr.classList.toggle('is-off', !on);
@@ -2733,7 +2960,7 @@ function createDebugger({ mount, runtime } = {}) {
       rec.prio.classList.toggle('is-on', !!(attr & 0x80));
       rec.yf.classList.toggle('is-on', !!(attr & 0x40));
       rec.xf.classList.toggle('is-on', !!(attr & 0x20));
-      const bankBit = (attr >> 4) & 1;
+      const bankBit = (attr >> 3) & 1;
       setText(rec.pal, 'PAL ' + (attr & 7));
       setText(rec.bank, 'BNK ' + bankBit);
       rec.bank.classList.toggle('is-on', !!bankBit);
@@ -2867,6 +3094,7 @@ function createDebugger({ mount, runtime } = {}) {
   });
 
   tablistEl.addEventListener('keydown', (e) => {
+    e.stopPropagation(); // keep tablist keys scoped to the tabs (never game/transport hotkeys)
     const cur = TABS.findIndex((t) => t.id === activeTab);
     let next = -1;
     if (e.key === 'ArrowRight') next = (cur + 1) % TABS.length;
@@ -3189,22 +3417,34 @@ function resolveKey(event) {
   return null;
 }
 
-// IME / form fields keep their keys. The volume range input is not editable
-// for this purpose: arrow keys keep driving the game even while it has focus.
-function isEditableTarget(target) {
-  if (!target || target.nodeType !== 1) return false;
-  const tag = target.tagName;
-  if (tag === 'INPUT') return target.type !== 'range';
-  if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
-  if (target.isContentEditable) return true;
-  if (typeof target.closest === 'function') {
-    const editable = target.closest('[contenteditable]');
+// Native controls keep their keys. A keydown whose target or focused element
+// is an interactive control must never become an emulator button or transport
+// action: Enter/Space activate it and arrows/Home/End belong to it.
+const CONTROL_SELECTOR = [
+  'input', 'textarea', 'select', 'button', 'a[href]', 'summary',
+  '[role="tab"]', '[role="slider"]', '[role="button"]', '[role="switch"]',
+  '[role="checkbox"]', '[role="radio"]', '[role="menuitem"]', '[role="option"]',
+  '[role="tabpanel"]',
+].join(',');
+
+function isControlElement(node) {
+  if (!node || node.nodeType !== 1) return false;
+  if (node.isContentEditable) return true;
+  if (typeof node.closest === 'function') {
+    if (node.closest(CONTROL_SELECTOR)) return true;
+    const editable = node.closest('[contenteditable]');
     if (editable) {
       const value = (editable.getAttribute('contenteditable') || '').toLowerCase();
       return value !== 'false';
     }
   }
   return false;
+}
+
+function isEditableTarget(target) {
+  const active = (target && target.ownerDocument && target.ownerDocument.activeElement) ||
+    (typeof document !== 'undefined' ? document.activeElement : null);
+  return isControlElement(target) || isControlElement(active);
 }
 
 function buildPanelHtml(uid) {
@@ -3311,6 +3551,7 @@ function createControls({ mount, runtime } = {}) {
     if (unlocked || audioFailed) return;
     unlocked = true;
     try {
+      callAudio('flush'); // drop any pre-gesture backlog so playback starts from now
       const pending = audio.resume?.();
       if (pending && typeof pending.catch === 'function') pending.catch(() => {});
     } catch (err) {
@@ -3586,6 +3827,33 @@ function createControls({ mount, runtime } = {}) {
     if (target.closest('#console [data-btn], #dpad [data-btn]')) event.preventDefault();
   }
 
+  // Pointer clicks focus buttons/tabs/switches; blur them so the next key press drives the
+  // emulator instead of being scoped to the clicked control. Text fields and the timeline
+  // scrubber keep focus. Keyboard activation (no pointerup) is untouched.
+  function isPointerBlurControl(el) {
+    if (!el || el.nodeType !== 1 || el === doc.body) return false;
+    if (el.isContentEditable) return false;
+    if (el.matches('[role="slider"], textarea, select')) return false;
+    if (el.tagName === 'INPUT') {
+      const t = (el.type || 'text').toLowerCase();
+      return t === 'checkbox' || t === 'radio' || t === 'range' || t === 'file' ||
+        t === 'button' || t === 'submit' || t === 'reset';
+    }
+    return el.matches('button, a[href], summary, [role="tab"], [role="tabpanel"], [role="button"], [role="switch"], [role="checkbox"], [role="radio"]');
+  }
+  function blurPointerControl(event) {
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    const active = doc.activeElement;
+    if (active && isPointerBlurControl(active)) {
+      try { active.blur(); } catch { /* ignore */ }
+    }
+    const label = event.target && event.target.closest ? event.target.closest('label') : null;
+    const ctl = label && label.control;
+    if (ctl && isPointerBlurControl(ctl)) {
+      win.setTimeout(() => { try { ctl.blur(); } catch { /* ignore */ } }, 0);
+    }
+  }
+
   function releaseAll() {
     for (const [id, name] of Array.from(keySources)) {
       keySources.delete(id);
@@ -3663,6 +3931,7 @@ function createControls({ mount, runtime } = {}) {
   win.addEventListener('keydown', onKeyDown, { signal });
   win.addEventListener('keyup', onKeyUp, { signal });
   win.addEventListener('pointerup', onPointerRelease, { signal });
+  win.addEventListener('pointerup', blurPointerControl, { signal });
   win.addEventListener('pointercancel', onPointerRelease, { signal });
   win.addEventListener('lostpointercapture', onPointerRelease, { signal });
   doc.addEventListener('pointerdown', onPointerDown, { passive: false, signal });
@@ -3674,7 +3943,10 @@ function createControls({ mount, runtime } = {}) {
   doc.addEventListener(
     'visibilitychange',
     () => {
-      if (doc.visibilityState === 'hidden') releaseAll();
+      if (doc.visibilityState === 'hidden') {
+        releaseAll();
+        callAudio('flush');
+      }
     },
     { signal },
   );
@@ -3864,7 +4136,7 @@ const TEMPLATE = `
       <span class="rom-pill-led" aria-hidden="true"></span>
       <span class="rom-pill-text">
         <span class="rom-pill-name">Signal Lost</span>
-        <span class="rom-pill-meta">GB · 128 KiB</span>
+        <span class="rom-pill-meta">GBC · 128 KiB</span>
       </span>
     </button>
   </div>
@@ -4402,6 +4674,19 @@ function createRomPanel({ mount, runtime, autoLoad = true } = {}) {
     return doSave({ manual: true });
   }
 
+  // Synchronous flush: cancel the pending autosave window and persist SRAM right now while the
+  // outgoing cartridge and its core state are still loaded. Never throws.
+  function flushSram() {
+    framesSinceSave = 0;
+    lastSaveAt = now();
+    if (destroyed || !runtime.hasRom || !cart) return { ok: false, reason: 'no-cartridge' };
+    try {
+      return doSave({ manual: false });
+    } catch {
+      return { ok: false, reason: 'flush-failed' };
+    }
+  }
+
   /* ---------- cartridge load plumbing ---------- */
 
   function matchPreset(info, hashHex, explicit) {
@@ -4509,10 +4794,14 @@ function createRomPanel({ mount, runtime, autoLoad = true } = {}) {
     loading = false;
     loadingPresetId = null;
     pendingLoad = null;
-    currentState = cart ? 'ready' : 'error';
-    setBadge(cart ? 'ready' : 'error', cart ? 'cartridge ready' : 'no cartridge');
+    const live = !!(cart && runtime.hasRom);
+    currentState = live ? 'ready' : 'error';
+    setBadge(live ? 'ready' : 'error', live ? 'cartridge ready' : 'no cartridge');
     setError(message);
-    setStatus(cart ? `still running ${cart.name} — ${statusText}` : statusText);
+    setStatus(live ? `still running ${cart.name} — ${statusText}` : statusText);
+    renderCart();
+    renderSaved();
+    refreshSram();
     updatePills();
     report();
   }
@@ -4537,7 +4826,12 @@ function createRomPanel({ mount, runtime, autoLoad = true } = {}) {
     if (!ok) {
       const detail = result && typeof result === 'object' && result.error ? `: ${result.error}` : '';
       const msg = `emulator refused the cartridge${detail}`;
-      failLoad(msg);
+      // core.loadRom() wiped the outgoing machine before rejecting: nothing is loaded now.
+      cart = null;
+      savedStamp = null;
+      lastStored = null;
+      framesSinceSave = 0;
+      failLoad(msg, { statusText: 'cartridge refused' });
       return { ok: false, error: msg };
     }
 
@@ -4875,8 +5169,24 @@ function createRomPanel({ mount, runtime, autoLoad = true } = {}) {
 
   /* ---------- runtime event wiring ---------- */
 
-  function handleRomEvent() {
+  function handleRomEvent(ev) {
     if (destroyed) return;
+    if (ev && ev.ok === false) {
+      // Rejected gb_init: the core is unloaded and wiped; never adopt the failed cartridge.
+      pendingLoad = null;
+      if (!runtime.hasRom) {
+        cart = null;
+        savedStamp = null;
+        lastStored = null;
+        framesSinceSave = 0;
+        renderCart();
+        renderSaved();
+        refreshSram();
+        updatePills();
+        report();
+      }
+      return;
+    }
     if (pendingLoad && !pendingLoad.applied) {
       applyLoadedCart(pendingLoad);
       return;
@@ -4901,6 +5211,9 @@ function createRomPanel({ mount, runtime, autoLoad = true } = {}) {
   }
 
   bindRuntime('rom', handleRomEvent);
+  // Runtime emits 'beforeload' before overwriting core state: flush pending SRAM while the old
+  // cartridge is still live (covers panel loads, presets, drops and runtime.reset()).
+  bindRuntime('beforeload', () => { flushSram(); });
   bindRuntime('frame', () => {
     if (destroyed) return;
     sawFrameEvent = true;
@@ -5066,15 +5379,15 @@ function createRomPanel({ mount, runtime, autoLoad = true } = {}) {
   /* ---------- persistence lifecycle hooks ---------- */
 
   function onVisibilityChange() {
-    if (document.visibilityState === 'hidden') doSave({ manual: false });
+    if (document.visibilityState === 'hidden') flushSram();
   }
 
   function onPageHide() {
-    doSave({ manual: false });
+    flushSram();
   }
 
   function onBeforeUnload() {
-    doSave({ manual: false });
+    flushSram();
   }
 
   /* ---------- attach listeners ---------- */
@@ -5129,6 +5442,7 @@ function createRomPanel({ mount, runtime, autoLoad = true } = {}) {
 
   function destroy() {
     if (destroyed) return;
+    flushSram(); // persist any pending SRAM before the panel (and its cart binding) goes away
     destroyed = true;
     loadSeq++;
     for (const id of timers) clearInterval(id);
@@ -5263,7 +5577,7 @@ const TEMPLATE = `
         <span class="tl-ico" aria-hidden="true">${ICON_BACK}</span>
         <span class="tl-key-label">BACK 1F</span>
       </button>
-      <button type="button" class="tl-key" data-act="toggle" data-playing="false" aria-label="Play" title="Play · Space">
+      <button type="button" class="tl-key tl-key--primary" data-act="toggle" data-playing="false" aria-label="Play" title="Play · Space">
         <span class="tl-ico" aria-hidden="true" data-toggle-icon>${ICON_PLAY}</span>
         <span class="tl-key-label" data-toggle-label>PLAY</span>
         <kbd class="tl-kbd">space</kbd>
@@ -6058,11 +6372,13 @@ function createTimeline({ mount, settingsMount, runtime } = {}) {
     listen(btn, 'keydown', (e) => {
       if (e.key !== ' ' && e.key !== 'Enter') return;
       e.preventDefault();
+      e.stopPropagation();
       if (!e.repeat) rewindPress();
     });
     listen(btn, 'keyup', (e) => {
       if (e.key !== ' ' && e.key !== 'Enter') return;
       e.preventDefault();
+      e.stopPropagation();
       rewindRelease();
     });
     listen(btn, 'blur', () => rewindRelease());
@@ -6269,6 +6585,7 @@ function createTimeline({ mount, settingsMount, runtime } = {}) {
   window.addEventListener('pointercancel', onWindowPointerCancel);
 
   listen(elCanvas, 'keydown', (e) => {
+    e.stopPropagation(); // keep scrubber keys scoped to the slider (never game/transport hotkeys)
     const v = (view = readView());
     if (v.count < 1) return;
     const big = e.shiftKey ? 10 : 1;
@@ -6307,12 +6624,11 @@ function createTimeline({ mount, settingsMount, runtime } = {}) {
     if (destroyed) return;
     const st = stateName(getFrameInfo());
     if (st !== lastStateName) { lastStateName = st; needsStatic = true; }
-    // setColor() while paused replays and overwrites the cursor snapshot in place.
+    // setColor() re-renders frames in the new colour mode: every cached filmstrip canvas is
+    // colour-dependent, so drop them all rather than only the cursor key.
     if (runtime.color !== lastColor) {
       lastColor = runtime.color;
-      const cur = readView();
-      const fno = snapNo(cur.tl, cur.cursor);
-      if (Number.isFinite(fno)) invalidateKey(fno);
+      clearThumbs();
     }
     syncAll();
     schedule(0);
@@ -6472,6 +6788,10 @@ const __TETRA_BOOT__ = (() => {
     let display = null;
     try { display = createDisplay(canvas); } catch (err) { console.warn('[tetra] shader display failed, using 2D fallback', err); }
     if (!display || typeof display.draw !== 'function') display = fallbackDisplay(canvas);
+    // shader.js may swap in a fresh <canvas> node when falling back to Canvas2D; always resolve
+    // the live node through getCanvas() instead of assuming the original element stayed mounted.
+    let liveCanvas = canvas;
+    try { liveCanvas = (display && typeof display.getCanvas === 'function' && display.getCanvas()) || canvas; } catch (_) { liveCanvas = canvas; }
 
     let core = null;
     let controls = null;
@@ -6502,30 +6822,55 @@ const __TETRA_BOOT__ = (() => {
     }
     setOverlay('standby', 'insert a cartridge', 'loading');
 
-    const runtime = new Runtime(core, { capacity: 720 });
-    window.__TETRA = { core, runtime, display, diagnostics: diag };
+    const runtime = new Runtime(core); // default ring capacity 300 frames (5 s at 59.7275 Hz)
+    window.__TETRA = { core, runtime, display, canvas: liveCanvas, diagnostics: diag };
 
     const draw = (fb) => {
       if (!fb || fb.length < 92160) return;
       try { display.draw(fb, runtime.grid); } catch (err) { /* never let a draw error kill emulation */ }
     };
 
+    // Drop queued PCM at every execution/state boundary so stale audio never bleeds across
+    // ROM switches, rewind/scrub/step, pause, or play.
+    const flushAudio = () => {
+      const a = controls && controls.audio;
+      if (a && typeof a.flush === 'function') {
+        try { a.flush(); } catch (_) { /* audio is optional */ }
+      }
+    };
+    const resumeAudio = () => {
+      const a = controls && controls.audio;
+      if (a && typeof a.resume === 'function') {
+        try {
+          const p = a.resume();
+          if (p && typeof p.catch === 'function') p.catch(() => {});
+        } catch (_) { /* audio is optional */ }
+      }
+    };
+
     runtime.on('frame', (e) => {
       draw(e.fb);
       hideOverlay();
       const a = controls && controls.audio;
-      if (a && e.audio && e.audio.length) {
+      // Only stream PCM while running; paused single-step frames also emit audio chunks.
+      if (a && runtime.state === 'running' && e.audio && e.audio.length) {
         try { a.push(e.audio); } catch (err) { /* audio is optional */ }
       }
     });
-    runtime.on('rewind', (e) => { draw(e.fb); });
+    runtime.on('rewind', (e) => { draw(e.fb); flushAudio(); });
+    let bootState = runtime.state;
     runtime.on('state', () => {
+      const st = runtime.state;
+      if (st === 'running' && bootState !== 'running') { flushAudio(); resumeAudio(); }
+      bootState = st;
       draw(runtime.getFb());
-      document.documentElement.dataset.state = runtime.state || '';
+      document.documentElement.dataset.state = st || '';
     });
     runtime.on('pause', () => {
+      flushAudio();
       document.documentElement.dataset.state = runtime.state || '';
     });
+    runtime.on('rom', flushAudio); // ROM load/switch/reset: drop outgoing audio queue
     runtime.on('rom', (e) => {
       if (e && e.ok !== false) {
         const name = String(e.name || runtime.romName || 'cartridge');
@@ -6577,6 +6922,9 @@ const __TETRA_BOOT__ = (() => {
     window.__TETRA.debugger = debuggerUI;
     window.__TETRA.rom = romPanel;
     window.__TETRA.shader = display.name || 'shader';
+    window.__TETRA.canvas = (() => {
+      try { return (display && typeof display.getCanvas === 'function' && display.getCanvas()) || liveCanvas; } catch (_) { return liveCanvas; }
+    })();
     window.__TETRA_READY__ = true;
     document.documentElement.dataset.ready = '1';
   }

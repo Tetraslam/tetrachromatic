@@ -1,8 +1,18 @@
 # Chromatic web studio
 
 Run `python3 emu/web/serve.py` from the repository root and open
-<http://127.0.0.1:8000/emu/web/>. Pass a different port as the last argument
-if needed. The server only exposes the player and the two bundled cartridges.
+<http://127.0.0.1:8000/emu/web/>. Pass a different port as the first argument
+if needed. The server binds `127.0.0.1`, returns 403 unless the `Host` names
+localhost (`localhost`, `127.0.0.1`, `[::1]`; port optional), and sends CSP,
+COOP/COEP (for the `SharedArrayBuffer` audio ring), CORP, `nosniff` and
+`no-referrer` headers. It only exposes the player and the two bundled
+cartridges; open the page through it, not `index.html` from disk.
+
+The player renders with WebGL2 and falls back to Canvas2D when WebGL2 is
+unavailable or its context cannot be restored, keeping the last frame across
+resizes and restores. The Grid switch controls all LCD effects (subpixel
+triad, pixel gaps, scanlines, bloom) and the 2D grid overlay; off is an exact
+RGB preview.
 
 ## Rebuild and verify
 

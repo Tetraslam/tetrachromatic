@@ -17,10 +17,10 @@
     <div class="masthead-inner">
       <div class="brand">
         <span class="brand-sigil" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
-        <span class="brand-words">
+        <div class="brand-words">
           <h1 class="brand-name">TETRACHROMATIC</h1>
           <span class="brand-sub">chromatic hardware studio</span>
-        </span>
+        </div>
       </div>
       <div class="masthead-meta">
         <span class="pill pill--abi" id="abi-badge">ABI —</span>
@@ -59,7 +59,7 @@
 
         <div class="bezel">
           <div class="screen-frame">
-            <canvas id="screen" width="160" height="144" aria-label="Game Boy screen"></canvas>
+            <canvas id="screen" width="160" height="144" role="img" aria-label="Game Boy screen"></canvas>
             <div id="screen-overlay" class="screen-overlay" role="status" aria-live="polite">
               <span class="overlay-kicker">standby</span>
               <span id="overlay-text" class="overlay-text">insert a cartridge</span>
@@ -79,7 +79,7 @@
 
         <div class="controls">
 
-          <div class="dpad" role="group" aria-label="directional pad">
+          <div class="dpad" id="dpad" role="group" aria-label="directional pad">
             <button type="button" class="ctrl-btn dpad-up" data-btn="up" aria-label="up">
               <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M6 1.8 11 9H1Z"/></svg>
             </button>

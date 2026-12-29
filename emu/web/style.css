@@ -373,6 +373,9 @@ kbd {
   text-transform: uppercase;
   color: var(--ink);
   white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .brand-sub {
@@ -2440,6 +2443,7 @@ table td.strong {
   --dbg-ink: var(--ink, #f2f0ea);
   --dbg-dim: var(--ink-dim, #9a9890);
   --dbg-faint: var(--ink-faint, #66655f);
+  --dbg-muted: var(--ink-muted, #8a887f);
   --dbg-line: var(--line, #2a2c30);
   --dbg-line2: var(--line-strong, #3c3f45);
   --dbg-accent: var(--accent, #ff5a1f);
@@ -2850,7 +2854,7 @@ table td.strong {
   color: var(--dbg-dim);
 }
 #debugger .dbg-flag b { font-weight: 700; }
-#debugger .dbg-flag i { font-style: normal; font-weight: 600; opacity: .75; }
+#debugger .dbg-flag i { font-style: normal; font-weight: 600; }
 #debugger .dbg-flag.is-on {
   background: var(--dbg-accent2);
   border-color: var(--dbg-accent2);
@@ -2959,7 +2963,7 @@ table td.strong {
   color: var(--dbg-faint);
   letter-spacing: 0;
 }
-#debugger .dbg-bit.is-on i { color: inherit; opacity: .7; }
+#debugger .dbg-bit.is-on i { color: inherit; opacity: .9; }
 
 /* pending interrupt flags read orange; cosmetic/config bits read amber */
 #debugger .dbg-bits[data-group="if"] .dbg-bit.is-on {
@@ -3054,7 +3058,7 @@ table td.strong {
   text-transform: uppercase;
   outline: none;
 }
-#debugger .dbg-input::placeholder { color: var(--dbg-faint); opacity: .75; }
+#debugger .dbg-input::placeholder { color: var(--dbg-dim); opacity: 1; }
 #debugger .dbg-input:focus-visible { outline: none; }
 #debugger .dbg-input.is-invalid { color: var(--dbg-danger); }
 
@@ -3087,7 +3091,7 @@ table td.strong {
   box-shadow: inset 0 1px 2px rgba(0, 0, 0, .65);
   border-bottom-color: var(--dbg-line2);
 }
-#debugger .dbg-btn:disabled { opacity: .4; cursor: default; transform: none; }
+#debugger .dbg-btn:disabled { opacity: .55; cursor: default; transform: none; }
 
 #debugger .dbg-btn-sq { border: none; border-left: 1px solid var(--dbg-line); border-radius: 0; box-shadow: none; padding: 6px 9px 5px; }
 #debugger .dbg-btn-sq:active { transform: none; background: #101214; }
@@ -3141,6 +3145,8 @@ table td.strong {
   border-radius: 3px;
   overflow: hidden;
   font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1, "liga" 0, "calt" 0;
 }
 
 #debugger .dbg-dis-row {
@@ -3160,6 +3166,9 @@ table td.strong {
   color: var(--dbg-ink);
   font-family: inherit;
   font-size: inherit;
+  font-variant-numeric: tabular-nums;
+  font-kerning: none;
+  font-feature-settings: "tnum" 1, "liga" 0, "calt" 0;
   text-align: left;
   cursor: pointer;
 }
@@ -3194,7 +3203,9 @@ table td.strong {
 #debugger .dbg-dis-addr {
   color: var(--dbg-dim);
   font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1, "liga" 0, "calt" 0;
   letter-spacing: .04em;
+  text-align: left;
 }
 #debugger .dbg-dis-row.is-pc .dbg-dis-addr { color: var(--dbg-ink); }
 
@@ -3208,10 +3219,15 @@ table td.strong {
 #debugger .dbg-dis-row.is-pc .dbg-dis-pc { visibility: visible; }
 
 #debugger .dbg-dis-text {
+  display: block;
   white-space: pre;
   overflow: hidden;
   text-overflow: ellipsis;
-  letter-spacing: .01em;
+  letter-spacing: 0;
+  font-variant-numeric: tabular-nums;
+  font-variant-ligatures: none;
+  font-kerning: none;
+  font-feature-settings: "tnum" 1, "liga" 0, "calt" 0;
 }
 #debugger .dbg-dis-row.has-bp .dbg-dis-text { color: var(--dbg-ink); }
 
@@ -3581,8 +3597,15 @@ table td.strong {
 
 #debugger .dbg-oam-row.is-on td:first-child { border-left-color: var(--dbg-accent); }
 #debugger .dbg-oam-row.is-on .dbg-idx { color: var(--dbg-ink); }
-#debugger .dbg-oam-row.is-off { opacity: .5; }
-#debugger .dbg-oam-row.is-off:hover { opacity: .82; }
+/* inactive sprites read muted (>= 4.5:1) instead of opacity-dimmed */
+#debugger .dbg-oam-row.is-off { color: var(--dbg-muted); }
+#debugger .dbg-oam-row.is-off .dbg-idx,
+#debugger .dbg-oam-row.is-off .dbg-dim { color: var(--dbg-muted); }
+#debugger .dbg-oam-row.is-off .dbg-attr-chip:not(.is-on) { color: var(--dbg-muted); }
+#debugger .dbg-oam-row.is-off .dbg-attr-chip.is-on { color: #c2a135; }
+#debugger .dbg-oam-row.is-off:hover { color: var(--dbg-dim); }
+#debugger .dbg-oam-row.is-off:hover .dbg-idx,
+#debugger .dbg-oam-row.is-off:hover .dbg-dim { color: var(--dbg-dim); }
 #debugger .dbg-oam-row:hover { background: rgba(255, 255, 255, .03); }
 
 #debugger .dbg-idx { color: var(--dbg-faint); }
@@ -5075,7 +5098,8 @@ table td.strong {
   justify-content: center;
   gap: 4px;
   height: 44px;
-  padding: 0 3px;
+  min-width: 0;
+  padding: 0 2px;
   margin: 0;
   font-family: inherit;
   font-size: 10.5px;
@@ -5115,6 +5139,10 @@ table td.strong {
 
 #timeline-root .tl-key-label {
   display: inline-block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   transform: translateY(0.5px);
 }
 
@@ -5172,11 +5200,11 @@ table td.strong {
     inset 0 0 0 1px rgba(255, 90, 31, 0.25);
 }
 
-/* primary play / pause key */
+/* primary play / pause key: fills one grid cell, never widens the track */
 #timeline-root .tl-key--primary {
-  min-width: 116px;
-  height: 46px;
-  padding: 0 14px;
+  min-width: 0;
+  height: 44px;
+  padding: 0 8px;
   font-size: 11.5px;
   letter-spacing: 0.14em;
   color: #150b06;
@@ -5200,16 +5228,11 @@ table td.strong {
   color: #150b06;
 }
 
-#timeline-root .tl-key--primary:active:not(:disabled),
-#timeline-root .tl-key--primary[data-playing="true"] {
-  color: #150b06;
-  background: var(--accent, #ff5a1f);
-  border-color: #ff7a45;
-}
-
 #timeline-root .tl-key--primary:active:not(:disabled) {
   transform: translateY(1px);
+  color: #150b06;
   background: #e64e18;
+  border-color: #ff7a45;
   box-shadow:
     inset 0 2px 4px rgba(80, 20, 0, 0.5),
     inset 0 1px 0 rgba(255, 255, 255, 0.12);
@@ -5227,6 +5250,13 @@ table td.strong {
 #timeline-root .tl-key--primary[data-playing="true"]:hover:not(:disabled) {
   background: #ffdb62;
   border-color: #ffe89a;
+}
+
+#timeline-root .tl-key--primary:disabled {
+  color: var(--ink-dim, #9a9890);
+  background: var(--panel-2, #1d1f22);
+  border-color: var(--line-strong, #3c3f45);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
 }
 
 #timeline-root .tl-key--ghost {
@@ -5533,7 +5563,11 @@ table td.strong {
   }
 
   #timeline-root .tl-key--primary {
-    min-width: 96px;
+    min-width: 0;
+    height: 42px;
+    padding: 0 8px;
+    font-size: 10px;
+    letter-spacing: 0.1em;
   }
 
   #timeline-root .tl-kbd {
@@ -5851,3 +5885,172 @@ table td.strong {
   }
 }
 
+/* ==========================================================================
+   25 compact desktop heights
+   The full editorial handheld stack (3x LCD) stands ~1199px tall. On shorter
+   desktop viewports we tighten the vertical rhythm so the whole console and
+   the rewind timeline sit above the fold, keeping an exact integer LCD scale
+   at every tier (480x432 = 3x, 320x288 = 2x).
+   ========================================================================== */
+
+/* up to ~1209px tall: compact chrome, full 480x432 (3x) display */
+@media (min-width: 1081px) and (max-height: 1209px) {
+  .masthead-inner { padding: 8px var(--page-x); }
+  .stage { padding-top: 10px; }
+  .console-col { gap: 10px; }
+  .figure-head { padding-bottom: 4px; }
+  .console { padding-block: 12px; gap: 9px; }
+  .console-top { min-height: 14px; }
+  .bezel { padding: 10px 16px 8px; gap: 6px; }
+  .controls { padding: 8px 3px 2px; }
+  .dpad { --dp: 42px; }
+  #timeline-root .tl { gap: 8px; }
+  #timeline-root .tl-bar { padding: 8px 12px; gap: 8px 20px; }
+  #timeline-root .tl-key { height: 40px; font-size: 10px; letter-spacing: 0; gap: 3px; }
+  #timeline-root .tl-key--primary { padding: 0 6px; font-size: 10.5px; letter-spacing: 0.08em; }
+  #timeline-root .tl-frame-num { font-size: 26px; }
+  #timeline-root .tl-bezel { padding: 4px; }
+  #timeline-root .tl-canvas { height: 64px; }
+  #timeline-root .tl-strip { gap: 5px; }
+}
+
+/* <=1021px tall (e.g. 1440x900): keep FULL 480x432 (3x) LCD so the triad grid
+   shines at DPR=1, while tightening handheld & timeline vertical rhythm so
+   the ENTIRE console + rewind scrubber sit cleanly above the 900px fold */
+@media (min-width: 1081px) and (max-height: 1021px) {
+  .masthead-inner { padding: 5px var(--page-x); }
+  .brand-name { font-size: 14px; }
+  .brand-sub { font-size: 9px; }
+  .stage { padding-top: 8px; padding-bottom: 16px; }
+  .console-col { gap: 7px; }
+  .figure-head { padding-bottom: 2px; }
+  .figure-head .mono-label { font-size: 9.5px; line-height: 1.25; }
+  .console { padding-block: 8px; gap: 5px; }
+  .console-top { min-height: 12px; }
+  .bezel { padding: 7px 16px 5px; gap: 3px; }
+  .bezel-foot { line-height: 1.1; }
+  .console-plate { font-size: 9px; line-height: 1.1; }
+  .controls { padding: 3px 2px 0; min-height: 0; }
+  .dpad { --dp: 29px; }
+  .ab-keys { gap: 10px; }
+  .round-btn { width: 42px; height: 42px; }
+  .console-foot { min-height: 12px; padding-top: 0; }
+  .speaker-slots { height: 12px; }
+  .speaker-slots i { height: 11px; }
+  #timeline-root .tl { gap: 5px; }
+  #timeline-root .tl-bar { padding: 6px 10px; gap: 5px 14px; }
+  #timeline-root .tl-key { height: 34px; font-size: 9.5px; gap: 3px; }
+  #timeline-root .tl-key--primary { height: 34px; font-size: 10px; }
+  #timeline-root .tl-readout { gap: 10px; }
+  #timeline-root .tl-frame-num { font-size: 19px; line-height: 1; }
+  #timeline-root .tl-stat-val { font-size: 11px; }
+  #timeline-root .tl-bezel { padding: 3px; }
+  #timeline-root .tl-canvas { height: 42px; }
+  #timeline-root .tl-strip { gap: 3px; }
+  #timeline-root .tl-foot { font-size: 8.5px; line-height: 1.1; }
+}
+
+/* <=820px tall (1280x800, 1366x768): step down to exact 2x 320x288 LCD */
+@media (min-width: 1081px) and (max-height: 820px) {
+  .bezel { align-self: center; width: 354px; max-width: 100%; }
+  .screen-frame { width: 320px; margin-inline: auto; }
+  .dpad { --dp: 38px; }
+}
+
+/* ==========================================================================
+   26 narrow phone refinements
+   ========================================================================== */
+
+/* pin the LCD frame to an integer CSS box: 320x288 = 2x at DPR1,
+   4x at DPR2 (640x576), 6x at DPR3 (960x864); shrinks proportionally on
+   narrower phones without ever overflowing */
+@media (max-width: 460px) {
+  .screen-frame {
+    width: 320px;
+    max-width: 100%;
+    height: auto;
+    aspect-ratio: 10 / 9;
+    margin-inline: auto;
+  }
+
+  #screen,
+  .screen-frame canvas {
+    width: 100%;
+    height: auto;
+    aspect-ratio: 10 / 9;
+  }
+
+  #timeline-root .tl-key { padding: 0 6px; gap: 4px; }
+}
+
+@media (max-width: 380px) {
+  #timeline-root .tl-keys { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 340px) {
+  .dpad { --dp: 40px; }
+}
+
+/* compact rail cards on compact-height desktops (see section 25) */
+@media (min-width: 1081px) and (max-height: 1209px) {
+  .rail { gap: 10px; }
+
+  #rom-panel .rom-shell { padding: 10px 12px; gap: 7px; }
+  #rom-panel .rom-head { padding-bottom: 7px; align-items: center; }
+  #rom-panel .rom-heading { display: flex; align-items: baseline; gap: 8px; }
+  #rom-panel .rom-label { padding: 8px 11px 8px 10px; gap: 5px; }
+  #rom-panel .rom-cart-name { font-size: 13.5px; line-height: 1.2; }
+  #rom-panel .rom-cart-file { line-height: 1.25; }
+  #rom-panel .rom-specs { grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px 8px; padding-top: 6px; }
+  #rom-panel .rom-spec:nth-child(2) { grid-column: span 2; }
+  #rom-panel .rom-spec { gap: 1px; }
+  #rom-panel .rom-spec dt { line-height: 1.15; }
+  #rom-panel .rom-spec dd { font-size: 10.5px; line-height: 1.2; }
+  #rom-panel .rom-pill { min-height: 32px; padding: 4px 9px; }
+  #rom-panel .rom-pill-name { line-height: 1.15; }
+  #rom-panel .rom-pill-meta { line-height: 1.1; }
+  #rom-panel .rom-actions { gap: 6px; }
+  #rom-panel .rom-btn { min-height: 28px; }
+  #rom-panel .rom-ram { gap: 4px; }
+  #rom-panel .rom-foot { padding-top: 6px; gap: 3px; }
+  #rom-panel .rom-status { min-height: 0; }
+
+  #audio-panel { padding: 10px 12px 9px; }
+  #audio-panel .ap-head { padding-bottom: 6px; }
+  #audio-panel .ap-scope { margin-top: 7px; }
+  #audio-panel .scope-canvas { aspect-ratio: 640 / 72; min-height: 38px; }
+  #audio-panel .ap-row { padding: 6px 0; }
+  #audio-panel .ap-chips { gap: 4px; }
+  #audio-panel .ap-chip { padding: 3px 6px 2px; }
+  #audio-panel .ap-foot { padding-top: 6px; }
+  #audio-panel .ap-legend { line-height: 1.5; }
+  #audio-panel .ap-legend kbd { font-size: 8.5px; padding: 0 3px; line-height: 1.3; }
+
+  #settings-panel .ds-card { padding: 9px 11px; gap: 8px; }
+  #settings-panel .ds-head { padding-bottom: 6px; }
+  #settings-panel .ds-field { gap: 5px; }
+  #settings-panel .ds-seg { grid-template-columns: repeat(4, minmax(0, 1fr)); padding: 3px; gap: 3px; }
+  #settings-panel .ds-seg-opt { min-height: 26px; padding: 4px 2px; font-size: 8.5px; letter-spacing: 0.02em; }
+  #settings-panel .ds-row { gap: 8px; }
+  #settings-panel .ds-row-text { gap: 4px; }
+  #settings-panel .ds-desc { font-size: 10px; line-height: 1.5; letter-spacing: 0; }
+  #settings-panel .ds-specs { padding-top: 6px; gap: 5px 8px; }
+  #settings-panel .ds-spec { gap: 2px; }
+  #settings-panel .ds-spec dt { line-height: 1.15; }
+  #settings-panel .ds-spec dd { line-height: 1.1; }
+}
+
+/* dense rail trim for <=860px tall desktops */
+@media (min-width: 1081px) and (max-height: 860px) {
+  .rail { gap: 8px; }
+  #rom-panel .rom-shell { padding: 8px 12px; gap: 6px; }
+  #rom-panel .rom-pill { min-height: 30px; }
+  #rom-panel .rom-btn { min-height: 26px; }
+  #rom-panel .rom-foot { padding-top: 4px; }
+  #audio-panel { padding: 8px 12px 7px; }
+  #audio-panel .ap-scope { margin-top: 5px; }
+  #audio-panel .scope-canvas { min-height: 34px; }
+  #settings-panel .ds-card { padding: 8px 11px; gap: 6px; }
+  #settings-panel .ds-head { padding-bottom: 5px; }
+  #settings-panel .ds-specs { padding-top: 4px; }
+}

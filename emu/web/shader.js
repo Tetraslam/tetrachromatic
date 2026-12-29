@@ -1,16 +1,21 @@
 // web/shader.js — display output for the emulator.
 //
-// createDisplay(canvas) -> { draw(rgbaUint8Array, gridBoolean), destroy() }
+// createDisplay(canvas) -> { draw(rgbaUint8Array, gridBoolean), destroy(), getCanvas() }
 //
 // Primary path: WebGL2 fullscreen pass rendering the 160x144 RGBA framebuffer
 // with crisp integer-aligned nearest sampling and a ModRetro Chromatic style
-// LCD simulation: RGB subpixel triad stripes, subpixel / pixel gap darkening,
-// subtle scanlines, backlight bloom and a faint vertical backlight gradient.
+// LCD simulation: a subtle luminance-neutral RGB subpixel triad (15-18%,
+// tapered by channel headroom so white stays pure white), square pixel-gap
+// darkening, gentle scanlines, backlight bloom and a faint vertical gradient.
 // Turning the grid off bypasses all effects for an exact RGB preview.
 //
-// Fallback path: Canvas2D when WebGL2 is unavailable (an offscreen 160x144
-// canvas scaled with imageSmoothingEnabled = false, plus a cached 1px overlay
-// for the optional grid / scanline lines).
+// Fallback path: Canvas2D when WebGL2 is unavailable or shader setup fails (an
+// offscreen 160x144 canvas scaled with imageSmoothingEnabled = false, plus a
+// cached 1px overlay for the optional grid / scanline lines). Because a canvas
+// that has returned a webgl2 context can never return a 2d one, the fallback
+// swaps in a fresh <canvas> element with the same identity; use getCanvas() if
+// you need the live node. Grid off draws the exact RGB bytes with no effects.
+// The last uploaded frame is cached and repainted after webglcontextrestored.
 //
 // Colour transforms happen in the core; this file only displays RGBA bytes.
 
@@ -75,11 +80,19 @@ void main() {
   float detail = clamp((sf - 1.0) / 2.0, 0.0, 1.0); // 0 @1x, 0.5 @2x, 1 @>=3x
   float gapOn = grid * detail;
   float triOn = grid * clamp(sf - 2.0, 0.0, 1.0);   // triad only at >=3x
+  // Triad depth: 15% at 3x, rising smoothly to 18% at >=4x.
+  float triStr = triOn * mix(0.15, 0.18, clamp(sf - 3.0, 0.0, 1.0));
 
-  // --- RGB subpixel triad stripes -------------------------------------
-  // Three vertical stripes per emulator pixel; each stripe favours its own
-  // channel while keeping some cross-talk, with a gain that keeps mid-tones
-  // and saturated colours bright.
+  // --- RGB subpixel triad (luminance-neutral, headroom-safe) ----------
+  // Three vertical subpixel columns per emulator pixel. c is each column's
+  // share of the pixel, normalized to sum 1 so subpixel gaps cannot bias the
+  // mean; w = 3c - 1 is a zero-mean weight per channel: +2 in the channel's
+  // own column, -1 in the other two. Depth is tapered by each channel's
+  // remaining headroom (1 - base), so:
+  //   * white (base == 1) is untouched: pure crisp white, no chroma cast;
+  //   * the mean gain across the three columns is exactly 1.0 per channel;
+  //   * the peak gain never pushes base above 1.0 for any base in [0, 1],
+  //     so there is no overbright clipping at any scale or colour.
   vec3 cov;
   float hw = 0.5 / sf;
   const float SUB_GAP = 0.10;
@@ -88,11 +101,14 @@ void main() {
     float b = (float(k + 1) - SUB_GAP * 0.5) / 3.0;
     cov[k] = smoothstep(a - hw, a + hw, f.x) * (1.0 - smoothstep(b - hw, b + hw, f.x));
   }
-  vec3 col = base * mix(vec3(1.0), cov, 0.54 * triOn) * mix(1.0, 1.75, triOn);
+  vec3 c = cov / max(cov.r + cov.g + cov.b, 1e-3);
+  vec3 triadW = 3.0 * c - 1.0;
+  vec3 col = base * (1.0 + triStr * triadW * (1.0 - base));
 
-  // Subpixel gap darkening between the three stripes (visible at high scale).
+  // Subpixel gap darkening between the three columns: kept faint so the
+  // triad reads as LCD texture, not as stripes.
   float slotF = fract(f.x * 3.0);
-  float subGap = mix(0.62, 1.0, edgeMask(slotF, 0.36));
+  float subGap = mix(0.90, 1.0, edgeMask(slotF, 0.34));
   col *= mix(1.0, subGap, triOn);
 
   // --- emulator pixel gap (black matrix) darkening --------------------
@@ -105,23 +121,26 @@ void main() {
   float insideX = smoothstep(gapHalf, gapHalf + 1.0, dpx.x);
   float insideY = smoothstep(gapHalf, gapHalf + 1.0, dpx.y);
   float gapFactor = mix(gapDark, 1.0, min(insideX, insideY));
-  col *= mix(1.0, gapFactor * 1.02, gapOn);
+  col *= mix(1.0, gapFactor, gapOn);
 
   // --- subtle scanline (row seam modulation) --------------------------
+  // The mid-row compensation is capped at 1.0 so white never overbrightens.
   float scanStr = mix(0.045, 0.075, grid);
   float seam = 0.5 + 0.5 * cos(TAU * f.y); // 1 at row seam, 0 mid-row
-  col *= (1.0 - scanStr * seam) * (1.0 + 0.5 * scanStr);
+  col *= min(1.0, (1.0 - scanStr * seam) * (1.0 + 0.5 * scanStr));
 
-  // Faint vertical backlight gradient: slightly brighter top.
+  // Faint vertical backlight gradient: slightly brighter top, never > 1.
   float vpos = clamp(float(py + uOrigin.y) / float(144 * s), 0.0, 1.0);
-  col *= 1.0 + 0.02 * (0.5 - vpos);
+  col *= 1.0 - 0.02 * vpos;
 
   // --- subtle additive backlight bloom from 4 neighbours --------------
   // Added after darkening so gaps still glow from their own pixel's light;
-  // additive only, so edges never blur.
+  // additive only, so edges never blur. Gated by remaining headroom so
+  // near-white pixels cannot clip or pick up a neighbour's chroma.
   vec3 halo = 0.26 * (fetchCell(ip + ivec2(-1, 0)) + fetchCell(ip + ivec2(1, 0)))
             + 0.12 * (fetchCell(ip + ivec2(0, -1)) + fetchCell(ip + ivec2(0, 1)));
-  col += halo * 0.085;
+  float headroom = 1.0 - clamp(max(col.r, max(col.g, col.b)), 0.0, 1.0);
+  col += halo * 0.085 * headroom;
 
   fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
 }
@@ -203,6 +222,9 @@ export function createDisplay(canvas) {
   let intrinsicMode = false;
   let prevImageRendering = null;
   let styleTouched = false;
+  let webglContextCreated = false; // this node has been bound to WebGL
+  let deadGL = null; // context from a failed GL path, released on swap
+  let lastFrame = null; // private copy of the last frame uploaded to GL
 
   // Cache for non-Uint8Array / subarray views of the framebuffer.
   let viewBuf = null;
@@ -252,8 +274,9 @@ export function createDisplay(canvas) {
   function syncSize() {
     const w = canvas.width, h = canvas.height;
     measure();
-    // A backing-store resize clears even a paused screen. Reuse the texture.
-    if (w !== canvas.width || h !== canvas.height) draw(null, lastGrid);
+    // A backing-store resize clears even a paused screen. Redraw the cached
+    // frame (or leave the retained texture/offscreen untouched when none yet).
+    if (w !== canvas.width || h !== canvas.height) draw(lastFrame, lastGrid);
   }
 
   function measure() {
@@ -344,6 +367,135 @@ export function createDisplay(canvas) {
     }
   }
 
+  // --- canvas node replacement (WebGL -> Canvas2D fallback) -------------
+  // Once getContext('webgl2') succeeds on a canvas element it is permanently
+  // bound to WebGL and can never return a 2d context. Fall back on a fresh
+  // element; every closure below reads the rebound `canvas` binding.
+  function copyCanvasIdentity(old, fresh) {
+    try {
+      if (typeof old.id === 'string' && old.id) fresh.id = old.id;
+      if (typeof old.className === 'string' && old.className) fresh.className = old.className;
+    } catch (_) { /* ignore */ }
+    let iterated = false;
+    try {
+      const attrs = old.attributes;
+      if (attrs && typeof attrs.length === 'number' && typeof fresh.setAttribute === 'function') {
+        for (let i = 0; i < attrs.length; i++) {
+          const a = attrs[i];
+          if (!a || typeof a.name !== 'string') continue;
+          const name = a.name;
+          if (name === 'style' || name === 'width' || name === 'height' ||
+              name === 'id' || name === 'class') continue;
+          try { fresh.setAttribute(name, a.value); } catch (_) { /* ignore */ }
+        }
+        iterated = true;
+      }
+    } catch (_) { /* ignore */ }
+    try {
+      if (typeof old.getAttribute === 'function' && typeof fresh.setAttribute === 'function') {
+        const label = old.getAttribute('aria-label');
+        if (label != null) fresh.setAttribute('aria-label', label);
+        if (!iterated) {
+          for (const name of ['role', 'title', 'tabindex']) {
+            const val = old.getAttribute(name);
+            if (val != null) fresh.setAttribute(name, val);
+          }
+        }
+      }
+    } catch (_) { /* ignore */ }
+    try {
+      if (old.dataset && typeof old.dataset === 'object') {
+        for (const k of Object.keys(old.dataset)) {
+          try { fresh.dataset[k] = old.dataset[k]; } catch (_) { /* ignore */ }
+        }
+      }
+    } catch (_) { /* ignore */ }
+  }
+
+  function makeFreshCanvas() {
+    const old = canvas;
+    let fresh = null;
+    let dom = false;
+    if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+      try {
+        fresh = document.createElement('canvas');
+        dom = !!fresh;
+      } catch (_) {
+        fresh = null;
+      }
+    }
+    if (!fresh && typeof OffscreenCanvas === 'function') {
+      try {
+        fresh = new OffscreenCanvas(Math.max(1, old.width | 0), Math.max(1, old.height | 0));
+      } catch (_) {
+        fresh = null;
+      }
+    }
+    if (!fresh) return null;
+    if (!dom) return fresh; // OffscreenCanvas (worker): no attributes/style/parent
+
+    copyCanvasIdentity(old, fresh);
+
+    try {
+      fresh.width = Math.max(1, old.width | 0);
+      fresh.height = Math.max(1, old.height | 0);
+    } catch (_) { /* ignore */ }
+
+    // Copy inline style (including any imageRendering already applied) and keep
+    // crisp CSS scaling on the fresh node.
+    try {
+      if (fresh.style) {
+        if (old.style && typeof old.style.cssText === 'string' && old.style.cssText) {
+          fresh.style.cssText = old.style.cssText;
+        }
+        if (fresh.style.imageRendering !== 'pixelated') {
+          fresh.style.imageRendering = 'pixelated';
+          styleTouched = true;
+        }
+      }
+    } catch (_) { /* ignore */ }
+    return fresh;
+  }
+
+  function replaceCanvasForFallback(oldGL) {
+    let fresh = null;
+    try { fresh = makeFreshCanvas(); } catch (_) { fresh = null; }
+    if (!fresh) return false;
+
+    const old = canvas;
+    let parent = null;
+    try { parent = old.parentNode || null; } catch (_) { parent = null; }
+    if (parent) {
+      if (typeof parent.replaceChild !== 'function') return false;
+      try { parent.replaceChild(fresh, old); } catch (_) { return false; }
+    }
+    // Detached canvas (parent === null): skip replaceChild, still rebind.
+
+    // Release the old node's WebGL bindings only after a safe swap.
+    try {
+      if (typeof old.removeEventListener === 'function') {
+        old.removeEventListener('webglcontextlost', onContextLost, false);
+        old.removeEventListener('webglcontextrestored', onContextRestored, false);
+      }
+    } catch (_) { /* ignore */ }
+    try {
+      if (oldGL && typeof oldGL.getExtension === 'function') {
+        const ext = oldGL.getExtension('WEBGL_lose_context');
+        if (ext && typeof ext.loseContext === 'function') ext.loseContext();
+      }
+    } catch (_) { /* ignore */ }
+
+    canvas = fresh; // rebind: all closures read this binding
+
+    if (resizeObserver) {
+      try {
+        resizeObserver.disconnect();
+        resizeObserver.observe(canvas);
+      } catch (_) { /* ignore */ }
+    }
+    return true;
+  }
+
   // --- WebGL2 ----------------------------------------------------------
   function buildGLResources() {
     if (!gl) return null;
@@ -422,6 +574,12 @@ export function createDisplay(canvas) {
         gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
         gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, PIXEL_W, PIXEL_H,
                          gl.RGBA, gl.UNSIGNED_BYTE, bytes);
+        // Private copy of the last uploaded frame so a context restore (or a
+        // cleared texture) can repaint without waiting for the next frame.
+        if (!lastFrame) {
+          try { lastFrame = new Uint8Array(PIXEL_BYTES); } catch (_) { lastFrame = null; }
+        }
+        if (lastFrame && bytes !== lastFrame) lastFrame.set(bytes);
       }
 
       gl.useProgram(res.program);
@@ -458,17 +616,19 @@ export function createDisplay(canvas) {
     const s = layout.scale;
     const detail = Math.max(0, Math.min(1, (s - 1) / 2));
 
-    // Always-subtle scanline rows on the bottom device row of each pixel row.
-    const lineAlpha = 0.06 * detail;
-    if (lineAlpha > 0) {
-      octx.fillStyle = `rgba(0,0,0,${lineAlpha.toFixed(3)})`;
-      for (let r = 1; r < PIXEL_H; r++) {
-        const y = layout.originY + r * s - 1;
-        if (y >= 0 && y < ch) octx.fillRect(layout.originX, y, layout.width, 1);
-      }
-    }
-    // Optional 1-device-pixel grid lines on emulator pixel boundaries.
+    // Grid and scanline overlay is drawn only when the grid is on:
+    // grid === false must be a 100% pure exact-RGB preview.
     if (grid && detail > 0) {
+      // Subtle scanline on the bottom device row of each pixel row.
+      const lineAlpha = 0.06 * detail;
+      if (lineAlpha > 0) {
+        octx.fillStyle = `rgba(0,0,0,${lineAlpha.toFixed(3)})`;
+        for (let r = 1; r < PIXEL_H; r++) {
+          const y = layout.originY + r * s - 1;
+          if (y >= 0 && y < ch) octx.fillRect(layout.originX, y, layout.width, 1);
+        }
+      }
+      // 1-device-pixel grid lines on emulator pixel boundaries.
       const gridAlpha = 0.17 * detail;
       octx.fillStyle = `rgba(0,0,0,${gridAlpha.toFixed(3)})`;
       for (let c = 1; c < PIXEL_W; c++) {
@@ -578,6 +738,25 @@ export function createDisplay(canvas) {
     } catch (_) {
       res = null;
     }
+    if (res) {
+      // The rebuilt texture is empty; repaint the last frame immediately.
+      draw(lastFrame, lastGrid);
+      return;
+    }
+    // Resource rebuild failed after restore: the GL path is unusable. Release
+    // the context, move to Canvas2D on a fresh node, then repaint.
+    const oldGL = gl;
+    gl = null;
+    if (replaceCanvasForFallback(oldGL)) {
+      try {
+        initFallback();
+      } catch (_) {
+        ctx2d = null;
+        fallback = null;
+      }
+      syncSize();
+      draw(lastFrame, lastGrid);
+    }
   }
 
   function onDprChange() {
@@ -636,6 +815,7 @@ export function createDisplay(canvas) {
   }
 
   if (gl) {
+    webglContextCreated = true;
     try {
       res = buildGLResources();
     } catch (_) {
@@ -652,13 +832,21 @@ export function createDisplay(canvas) {
         canvas.addEventListener('webglcontextrestored', onContextRestored, false);
       }
     } else {
+      deadGL = gl;
       gl = null;
     }
   }
 
   if (!gl) {
+    // If webgl2 was obtained above, this node is locked to WebGL and can never
+    // return a 2d context; swap in a fresh element before initFallback().
+    if (webglContextCreated) {
+      try { replaceCanvasForFallback(deadGL); } catch (_) { /* ignore */ }
+      deadGL = null;
+    }
     try {
       initFallback();
+      syncSize();
     } catch (_) {
       ctx2d = null;
       fallback = null;
@@ -729,13 +917,15 @@ export function createDisplay(canvas) {
     ctx2d = null;
     viewBuf = null;
     viewOut = null;
+    lastFrame = null;
+    deadGL = null;
 
     if (styleTouched && canvas.style && canvas.style.imageRendering === 'pixelated') {
       canvas.style.imageRendering = prevImageRendering;
     }
   }
 
-  return { draw, destroy };
+  return { draw, destroy, getCanvas: () => canvas };
 }
 
 export default createDisplay;

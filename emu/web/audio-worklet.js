@@ -22,6 +22,7 @@ const PROCESSOR_NAME = 'tetra-audio';
 /* Ring geometry. RING_FRAMES and SCOPE_FRAMES must be powers of two. */
 const RING_FRAMES = 32768; // ~0.74 s of stereo frames
 const RING_MASK = RING_FRAMES - 1;
+const RING_UNREAD_CAP = 2048; // ~46 ms latency ceiling: drop oldest beyond this
 const SCOPE_FRAMES = 2048;
 const SCOPE_MASK = SCOPE_FRAMES - 1;
 const SCOPE_COPY_FRAMES = 1536; // 512 trigger search + 1024 draw window
@@ -30,7 +31,7 @@ const SCOPE_TRIGGER_SPAN = 512;
 const SCOPE_POST_FRAMES = 512; // fallback scope batching (frames)
 
 /* Shared header: Int32Array, first 64 bytes of the SAB. */
-const H_READ = 0; // consumer-owned, monotonic frames consumed
+const H_READ = 0; // monotonic read floor: consumer consumed + producer drop-oldest (atomic max)
 const H_WRITE = 1; // producer-owned, monotonic frames written
 const H_VOL = 2; // producer, Q16 volume 0..65536
 const H_MUTE = 3; // producer, 0 or 1
@@ -46,16 +47,31 @@ const SAB_BYTES = SCOPE_OFFSET + SCOPE_BYTES;
 
 /* Ramps in samples at 44100 Hz. */
 const FADE_SAMPLES = 192; // ~4.4 ms playback gate (start / stop / flush)
-const ENV_STEP = 1 / FADE_SAMPLES;
 const GAIN_FADE_SAMPLES = 256; // ~5.8 ms volume / mute ramp
-const GAIN_STEP = 1 / GAIN_FADE_SAMPLES;
 const INV_I16 = 1 / 32768;
 
-/* Startup cushion: ~23 ms buffered before playback begins, so rAF-driven
- * pushes do not sit on an empty ring and underrun every frame. A stream that
- * only ever produces tiny pushes still starts after STARVE_TIMEOUT. */
+/* Output-rate geometry. The core emits 44100 Hz stereo, but an AudioWorklet
+ * renders at the context's device rate (often 48000 Hz). Resample in the
+ * worklet when the rates differ and scale every output-side timer/ramp so the
+ * wall-clock durations stay constant. */
+const OUTPUT_RATE =
+  typeof sampleRate === 'number' && sampleRate > 0 ? sampleRate : SAMPLE_RATE;
+const RESAMPLE_BYPASS = Math.abs(OUTPUT_RATE - SAMPLE_RATE) < 1;
+const RESAMPLE_STEP = RESAMPLE_BYPASS ? 1 : SAMPLE_RATE / OUTPUT_RATE;
+const OUT_FADE_SAMPLES = Math.max(16, Math.round((FADE_SAMPLES * OUTPUT_RATE) / SAMPLE_RATE));
+const ENV_STEP = 1 / OUT_FADE_SAMPLES;
+const OUT_GAIN_FADE_SAMPLES = Math.max(
+  16,
+  Math.round((GAIN_FADE_SAMPLES * OUTPUT_RATE) / SAMPLE_RATE)
+);
+const GAIN_STEP = 1 / OUT_GAIN_FADE_SAMPLES;
+
+/* Startup cushion: ~23 ms of source audio buffered before playback begins, so
+ * rAF-driven pushes do not sit on an empty ring and underrun every frame. A
+ * stream that only ever produces tiny pushes still starts after STARVE_TIMEOUT
+ * (measured in output frames). */
 const MIN_PREFILL_FRAMES = 1024;
-const STARVE_TIMEOUT = Math.round(SAMPLE_RATE * 0.035); // ~35 ms
+const STARVE_TIMEOUT = Math.round(OUTPUT_RATE * 0.035); // ~35 ms
 
 /* ------------------------------------------------------------------ */
 /* AudioWorkletProcessor side                                          */
@@ -82,6 +98,7 @@ if (typeof AudioWorkletProcessor !== 'undefined' && typeof registerProcessor ===
       this.primed = false;
       this.starveWait = 0;
       this.quiet = 0;
+      this.phase = 0; // resampler fractional input position, in [0, 1)
       this.postAcc = new Float32Array(SCOPE_POST_FRAMES * 2);
       this.postPos = 0;
 
@@ -90,8 +107,12 @@ if (typeof AudioWorkletProcessor !== 'undefined' && typeof registerProcessor ===
         this.hdr = new Int32Array(sab, 0, HEADER_INTS);
         this.ring = new Int16Array(sab, SAMPLE_OFFSET, RING_FRAMES * 2);
         this.scopeRing = new Float32Array(sab, SCOPE_OFFSET, SCOPE_FRAMES * 2);
-        this.rd = Atomics.load(this.hdr, H_READ) | 0;
+        // Honor a flush that happened before this node existed (boot/reconnect):
+        // H_READ is a read floor, and an epoch bump may sit beyond it.
         this.lastEpoch = Atomics.load(this.hdr, H_FLUSH_EPOCH) | 0;
+        const flushAt = Atomics.load(this.hdr, H_FLUSH_AT) | 0;
+        this.rd = Atomics.load(this.hdr, H_READ) | 0;
+        if (this.lastEpoch !== 0 && ((flushAt - this.rd) | 0) > 0) this.rd = flushAt;
         this.scopeW = Atomics.load(this.hdr, H_SCOPE_WRITE) | 0;
         this.volQ16 = Atomics.load(this.hdr, H_VOL) | 0;
         this.muted = Atomics.load(this.hdr, H_MUTE) | 0;
@@ -122,7 +143,8 @@ if (typeof AudioWorkletProcessor !== 'undefined' && typeof registerProcessor ===
           // flush() land in a ring that already dropped the old backlog.
           this.rd = 0;
           this.wr = 0;
-          if (this.env > 0) this.quiet = FADE_SAMPLES;
+          this.phase = 0;
+          if (this.env > 0) this.quiet = OUT_FADE_SAMPLES;
           this.primed = false;
           this.starveWait = 0;
           break;
@@ -133,13 +155,23 @@ if (typeof AudioWorkletProcessor !== 'undefined' && typeof registerProcessor ===
 
     appendFallback(src, frames) {
       const ring = this.ring;
-      const rd = this.rd;
+      let rd = this.rd;
       const wr = this.wr;
+      let skip = 0;
+      if (frames > RING_UNREAD_CAP) skip = frames - RING_UNREAD_CAP;
+      let count = frames - skip;
       const free = (RING_FRAMES - ((wr - rd) | 0)) | 0;
       if (free <= 0) return;
-      let skip = 0;
-      if (frames > free) skip = frames - free; // keep the newest frames
-      const count = frames - skip;
+      if (count > free) {
+        const extra = count - free;
+        skip += extra;
+        count -= extra;
+      }
+      if (count <= 0) return;
+      // Drop the oldest queued frames so unread stays within the latency cap.
+      if (((wr + count - rd) | 0) > RING_UNREAD_CAP) {
+        rd = (wr + count - RING_UNREAD_CAP) | 0;
+      }
       for (let f = 0; f < count; f++) {
         const dst = ((wr + f) & RING_MASK) << 1;
         const s = (skip + f) << 1;
@@ -147,6 +179,7 @@ if (typeof AudioWorkletProcessor !== 'undefined' && typeof registerProcessor ===
         ring[dst + 1] = src[s + 1] | 0;
       }
       this.wr = (wr + count) | 0;
+      this.rd = rd;
     }
 
     process(inputs, outputs) {
@@ -160,8 +193,15 @@ if (typeof AudioWorkletProcessor !== 'undefined' && typeof registerProcessor ===
 
       const sabMode = this.sabMode;
       const hdr = this.hdr;
+      const bypass = RESAMPLE_BYPASS;
+      const step = RESAMPLE_STEP;
       let volQ16;
       let muted;
+      let quiet = this.quiet;
+      let primed = this.primed;
+      let starveWait = this.starveWait;
+      let phase = this.phase;
+      let cut = false; // a flush/drop happened this block: fade before new audio
 
       if (sabMode) {
         const ep = Atomics.load(hdr, H_FLUSH_EPOCH) | 0;
@@ -170,9 +210,7 @@ if (typeof AudioWorkletProcessor !== 'undefined' && typeof registerProcessor ===
           // Drop everything queued up to the flush boundary; anything pushed
           // after flush() keeps playing.
           this.rd = Atomics.load(hdr, H_FLUSH_AT) | 0;
-          if (this.env > 0) this.quiet = FADE_SAMPLES;
-          this.primed = false;
-          this.starveWait = 0;
+          cut = true;
         }
         volQ16 = Atomics.load(hdr, H_VOL) | 0;
         muted = Atomics.load(hdr, H_MUTE) | 0;
@@ -194,15 +232,33 @@ if (typeof AudioWorkletProcessor !== 'undefined' && typeof registerProcessor ===
       const ring = this.ring;
       const scopeRing = this.scopeRing;
       let scopeW = this.scopeW;
-      let quiet = this.quiet;
-      let primed = this.primed;
-      let starveWait = this.starveWait;
       let postPos = this.postPos;
       const postAcc = this.postAcc;
 
+      // Drop-oldest safety net: skip forward to the newest RING_UNREAD_CAP
+      // frames if the producer (or a slow consumer) left a backlog behind.
+      if (sabMode) {
+        const floor = Atomics.load(hdr, H_READ) | 0;
+        if (((floor - rd) | 0) > 0) {
+          rd = floor;
+          cut = true;
+        }
+      }
+      if (((wr - rd) | 0) > RING_UNREAD_CAP) {
+        rd = (wr - RING_UNREAD_CAP) | 0;
+        cut = true;
+      }
+      if (cut) {
+        phase = 0;
+        if (env > 0) quiet = OUT_FADE_SAMPLES;
+        primed = false;
+        starveWait = 0;
+      }
+
+      const minAvail = bypass ? 1 : 2;
       if (!primed) {
         const avail = (wr - rd) | 0;
-        if (avail >= MIN_PREFILL_FRAMES || (avail > 0 && starveWait >= STARVE_TIMEOUT)) {
+        if (avail >= MIN_PREFILL_FRAMES || (avail >= minAvail && starveWait >= STARVE_TIMEOUT)) {
           primed = true;
           starveWait = 0;
         } else if (avail > 0) {
@@ -226,17 +282,58 @@ if (typeof AudioWorkletProcessor !== 'undefined' && typeof registerProcessor ===
         let r = 0;
         if (quiet > 0) {
           quiet--;
-        } else if (primed && ((wr - rd) | 0) > 0) {
-          const idx = (rd & RING_MASK) << 1;
-          l = ring[idx] * INV_I16;
-          r = ring[idx + 1] * INV_I16;
-          rd = (rd + 1) | 0;
-          holdL = l;
-          holdR = r;
-          have = true;
-          if (((wr - rd) | 0) <= 0) {
-            primed = false;
-            starveWait = 0;
+        } else if (primed) {
+          if (bypass) {
+            if (((wr - rd) | 0) > 0) {
+              const idx = (rd & RING_MASK) << 1;
+              l = ring[idx] * INV_I16;
+              r = ring[idx + 1] * INV_I16;
+              rd = (rd + 1) | 0;
+              holdL = l;
+              holdR = r;
+              have = true;
+              if (((wr - rd) | 0) <= 0) {
+                primed = false;
+                starveWait = 0;
+              }
+            } else {
+              primed = false;
+              starveWait = 0;
+            }
+          } else {
+            // Linear interpolation at fractional input position `phase`
+            // between ring[rd] and ring[rd + 1]; advance rd as phase wraps.
+            while (phase >= 1) {
+              if (((wr - rd) | 0) < 2) break;
+              phase -= 1;
+              rd = (rd + 1) | 0;
+            }
+            if (phase < 1 && ((wr - rd) | 0) >= 2) {
+              const i0 = (rd & RING_MASK) << 1;
+              const i1 = ((rd + 1) & RING_MASK) << 1;
+              const aL = ring[i0] * INV_I16;
+              const aR = ring[i0 + 1] * INV_I16;
+              const bL = ring[i1] * INV_I16;
+              const bR = ring[i1 + 1] * INV_I16;
+              l = aL + (bL - aL) * phase;
+              r = aR + (bR - aR) * phase;
+              holdL = l;
+              holdR = r;
+              have = true;
+              phase += step;
+              while (phase >= 1) {
+                if (((wr - rd) | 0) < 1) break;
+                phase -= 1;
+                rd = (rd + 1) | 0;
+              }
+              if (phase >= 1 || ((wr - rd) | 0) < 2) {
+                primed = false;
+                starveWait = 0;
+              }
+            } else {
+              primed = false;
+              starveWait = 0;
+            }
           }
         }
 
@@ -283,12 +380,20 @@ if (typeof AudioWorkletProcessor !== 'undefined' && typeof registerProcessor ===
       this.holdL = holdL;
       this.holdR = holdR;
       this.rd = rd;
+      this.phase = phase;
       this.quiet = quiet;
       this.primed = primed;
       this.starveWait = starveWait;
 
       if (sabMode) {
-        Atomics.store(hdr, H_READ, rd);
+        // H_READ is an atomic-max read floor shared with the producer, so a
+        // plain store could clobber a drop-oldest advance made mid-block.
+        let cur = Atomics.load(hdr, H_READ) | 0;
+        while (((rd - cur) | 0) > 0) {
+          const prev = Atomics.compareExchange(hdr, H_READ, cur, rd);
+          if (prev === cur) break;
+          cur = prev | 0;
+        }
         if (scopeW !== this.scopeW) {
           this.scopeW = scopeW;
           Atomics.store(hdr, H_SCOPE_WRITE, scopeW);
@@ -356,16 +461,34 @@ function localScopePush(st, src, frames) {
   st.localWrite = w;
 }
 
+/* Advance the shared read floor without ever moving it backwards. Both the
+ * producer (drop-oldest cap) and the consumer (frames consumed) raise it, so
+ * the update is an atomic max via compareExchange. */
+function raiseReadFloor(hdr, floor) {
+  let cur = Atomics.load(hdr, H_READ) | 0;
+  while (((floor - cur) | 0) > 0) {
+    const prev = Atomics.compareExchange(hdr, H_READ, cur, floor);
+    if (prev === cur) break;
+    cur = prev | 0;
+  }
+}
+
 function sabPush(st, src, frames) {
   const hdr = st.hdr;
   const ring = st.ring;
   const rd = Atomics.load(hdr, H_READ) | 0;
   let wr = st.writePos | 0;
+  // Keep only the newest RING_UNREAD_CAP frames of a large burst.
+  let skip = 0;
+  if (frames > RING_UNREAD_CAP) skip = frames - RING_UNREAD_CAP;
+  let count = frames - skip;
   const free = (RING_FRAMES - ((wr - rd) | 0)) | 0;
   if (free <= 0) return;
-  let skip = 0;
-  if (frames > free) skip = frames - free; // keep the newest frames
-  const count = frames - skip;
+  if (count > free) {
+    const extra = count - free; // keep the newest frames that fit
+    skip += extra;
+    count -= extra;
+  }
   if (count <= 0) return;
   const fast = isI16(src);
   for (let f = 0; f < count; f++) {
@@ -376,13 +499,16 @@ function sabPush(st, src, frames) {
   }
   wr = (wr + count) | 0;
   st.writePos = wr;
+  // Publish frames before moving any read boundary past them.
   Atomics.store(hdr, H_WRITE, wr);
+  const floor = (wr - RING_UNREAD_CAP) | 0;
+  if (((floor - rd) | 0) > 0) raiseReadFloor(hdr, floor);
 }
 
 function postChunk(st, src, frames) {
   if (!st.node) return;
   let skip = 0;
-  if (frames > RING_FRAMES) skip = frames - RING_FRAMES;
+  if (frames > RING_UNREAD_CAP) skip = frames - RING_UNREAD_CAP;
   const copy = copyFrames(src, skip, frames - skip);
   try {
     st.node.port.postMessage({ type: 'push', data: copy });
@@ -393,9 +519,9 @@ function postChunk(st, src, frames) {
 
 function queuePending(st, src, frames) {
   let skip = 0;
-  if (frames > RING_FRAMES) skip = frames - RING_FRAMES;
+  if (frames > RING_UNREAD_CAP) skip = frames - RING_UNREAD_CAP;
   const count = frames - skip;
-  while (st.pending.length && st.pendingFrames + count > RING_FRAMES) {
+  while (st.pending.length && st.pendingFrames + count > RING_UNREAD_CAP) {
     const old = st.pending.shift();
     st.pendingFrames -= old.length >> 1;
   }
@@ -414,6 +540,9 @@ function push(st, src) {
     localScopePush(st, src, frames);
     return;
   }
+  // A suspended/interrupted AudioContext never drains the ring, so anything
+  // pushed now would replay as stale audio on resume. Drop it.
+  if (!st.ctx || st.ctx.state !== 'running') return;
   if (st.sab && st.hdr && st.ring) {
     sabPush(st, src, frames);
     return;
@@ -433,8 +562,11 @@ function flush(st) {
     return;
   }
   if (st.sab && st.hdr) {
-    // Record the boundary first, then bump the epoch the worklet polls.
-    Atomics.store(st.hdr, H_FLUSH_AT, st.writePos | 0);
+    // Record the boundary first, lift the read floor, then bump the epoch the
+    // worklet polls.
+    const wr = st.writePos | 0;
+    Atomics.store(st.hdr, H_FLUSH_AT, wr);
+    raiseReadFloor(st.hdr, wr);
     Atomics.add(st.hdr, H_FLUSH_EPOCH, 1);
   }
   st.pending.length = 0;
@@ -692,6 +824,9 @@ function resumeAudio(st) {
   if (ctx) {
     try {
       if (ctx.state === 'suspended' || ctx.state === 'interrupted') {
+        // Drop anything queued before/during suspension so the first audible
+        // sound after resume is fresh, never a stale boot backlog.
+        flush(st);
         const p = ctx.resume();
         if (p && typeof p.catch === 'function') p.catch(() => {});
       }
@@ -703,6 +838,7 @@ function resumeAudio(st) {
       if (st.destroyed || !st.ctx) return false;
       if (st.ctx.state === 'running') return !!st.node;
       try {
+        flush(st);
         return Promise.resolve(st.ctx.resume()).then(
           () => !!(st.ctx && st.ctx.state === 'running' && st.node),
           () => false
@@ -766,9 +902,11 @@ function destroyAudio(st) {
 function addGestureListeners(st) {
   if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
   const onGesture = () => {
-    if (st.destroyed || !st.ctx) return;
+    if (st.destroyed || st.degraded || !st.ctx) return;
     const ctx = st.ctx;
     if (ctx.state === 'suspended' || ctx.state === 'interrupted') {
+      // Flush before resume so nothing queued while suspended survives.
+      flush(st);
       try {
         const p = ctx.resume();
         if (p && typeof p.catch === 'function') p.catch(() => {});
