@@ -57,7 +57,7 @@ pub struct GymEnv {
     pub done: u8
     pub pad: [u8; 7]
     pub last_reward: f32
-    pub fb: [u32; 23040]
+    pub fb: gb_core.FrameSink
 }
 
 /// Fresh post-boot DMG environment (no ROM mapped). gym_init_batch /
@@ -72,7 +72,7 @@ priv fn gym_empty_env() -> GymEnv {
         done: 0u8,
         pad: [0u8; 7],
         last_reward: 0.0f32,
-        fb: [0xFF000000u32; 23040],
+        fb: gb_core.FrameSink.new(),
     }
 }
 
@@ -342,6 +342,22 @@ priv fn gym_regs_encode(regs: gb_core.GbRegs) -> [u8; 512] {
     buf
 }
 
+// The C ABI exposes a writable byte buffer. Check all refinement constructors
+// and array cursors before any worker can mutate its lane.
+priv fn gym_regs_valid(buf: [u8; 512]) -> bool {
+    if buf[52] > 153 || buf[62] > 3 || buf[65] > 153 || buf[92] > 10 ||
+        buf[94] > 3 || buf[100] > 7 || buf[211] > 15 || gym_get_u16(buf, 213) > 511 ||
+        buf[242] > 1 || buf[243] > 7 || buf[266] > 2 { return false }
+    let dot = gym_get_u16(buf, 63)
+    let transfer = gym_get_u16(buf, 80)
+    if dot >= 456 || transfer > 289 || (buf[62] == 2 && dot >= 80) ||
+        (buf[62] == 3 && (dot < 80 || dot >= 80 + transfer)) { return false }
+    for i in 0..buf[92].to_u64() {
+        if buf[82 + i] >= 40 { return false }
+    }
+    buf[113] <= 7 && buf[131] <= 7 && buf[145] <= 31 && gym_get_u16(buf, 268) <= 4096
+}
+
 priv fn gym_regs_decode(buf: [u8; 512]) -> gb_core.GbRegs {
     let cpu = gb_core.CpuState {
         a: gym_get_u8(buf, 0),
@@ -604,7 +620,7 @@ priv fn gym_env_reset(mut env: GymEnv, rom: [u8], model: gb_core.HwModel) {
     env.done = 0u8
     env.pad = [0u8; 7]
     env.last_reward = 0.0f32
-    env.fb = [0xFF000000u32; 23040]
+    env.fb = gb_core.FrameSink.new()
 }
 
 pub fn gym_init_batch(mut envs: [GymEnv], rom: [u8], model_override: u8) -> i32 {
@@ -765,45 +781,21 @@ priv fn gym_step_env(mut env: GymEnv, rom: [u8], action: u8, frames: u32, render
     let pre_den: u8 = env.mem.wram[KITS_OFF_DEN_HP]
 
     let regs = gym_regs_decode(env.regs_buf)
-    let mem = gb_core.GbMem {
-        wram: env.mem.wram,
-        vram: env.mem.vram,
-        sram: env.mem.sram,
-        oam: env.mem.oam,
-        hram: env.mem.hram,
-        bg_pal: env.mem.bg_pal,
-        obj_pal: env.mem.obj_pal,
-        wave_ram: env.mem.wave_ram,
-        serial_buf: env.mem.serial_buf,
-    }
-    let gb = gb_core.Gb { regs: regs, mem: mem }
-    gb_core.bus_set_buttons(mut gb.regs.bus, action)
-    let fb_sink = gb_core.FrameSink.new()
+    gb_core.bus_set_buttons(mut regs.bus, action)
+    // A partially drawn frame starts black. Headless steps leave the last
+    // observation untouched and don't need a second framebuffer.
+    if render_last != 0 { env.fb = gb_core.FrameSink.new() }
     let audio_sink = gb_core.AudioSink.new()
     let total: u64 = frames.to_u64()
     let i: u64 = 0
     while i < total {
         let last: bool = (i + 1u64) == total
         let render: bool = last && render_last != 0u8
-        let _ = gb_core.emu_step_frame_headless(mut gb, rom, render, mut fb_sink, mut audio_sink)
+        let _ = gb_core.emu_step_frame_headless_parts(mut regs, mut env.mem, rom, render, mut env.fb, mut audio_sink)
         i = i + 1u64
     }
 
-    env.regs_buf = gym_regs_encode(gb.regs)
-    env.mem.wram = gb.mem.wram
-    env.mem.vram = gb.mem.vram
-    if gb.regs.mbc.has_ram || gb.regs.bus.blargg_sram_snoop {
-        env.mem.sram = gb.mem.sram
-    }
-    env.mem.oam = gb.mem.oam
-    env.mem.hram = gb.mem.hram
-    env.mem.bg_pal = gb.mem.bg_pal
-    env.mem.obj_pal = gb.mem.obj_pal
-    env.mem.wave_ram = gb.mem.wave_ram
-    env.mem.serial_buf = gb.mem.serial_buf
-    if render_last != 0u8 {
-        env.fb = fb_sink.pixels
-    }
+    env.regs_buf = gym_regs_encode(regs)
     if env.episode_steps < 0xFFFFFFFFu32 {
         env.episode_steps = env.episode_steps + 1u32
     }
@@ -857,20 +849,17 @@ priv fn gym_step_par(mut envs: [GymEnv], rom: [u8], actions: [u8], frames_per_st
 }
 
 @overflow(wrap)
-priv fn gym_step_outputs(mut envs: [GymEnv], render_last: u8, mut obs_fb: [u32], mut rewards: [f32], mut dones: [u8]) {
-    let k: u64 = 0
-    while k < envs.len() {
+priv fn gym_step_outputs(envs: [GymEnv], render_last: u8, mut obs_fb: [u32], mut rewards: [f32], mut dones: [u8]) needs { std.tasks.Tasks } {
+    for k in 0..envs.len() {
         rewards[k] = envs[k].last_reward
         dones[k] = envs[k].done
-        if render_last != 0u8 {
-            let base: u64 = k * GYM_FB_LEN
-            let j: u64 = 0
-            while j < GYM_FB_LEN {
-                obs_fb[base + j] = envs[k].fb[j]
-                j = j + 1u64
+    }
+    if render_last != 0 {
+        std.tasks.par_for_chunks_mut(mut obs_fb, GYM_FB_LEN, { lane, mut pixels => {
+            if lane < envs.len() {
+                for j in 0..GYM_FB_LEN { pixels[j] = envs[lane].fb.pixels[j] }
             }
-        }
-        k = k + 1u64
+        }})
     }
 }
 
@@ -881,8 +870,11 @@ pub fn gym_step_batch(mut envs: [GymEnv], rom: [u8], actions: [u8], frames_per_s
     if rc != 0 {
         return rc
     }
+    for lane in envs {
+        if !gym_regs_valid(lane.regs_buf) { return GYM_ERR_BUFFER }
+    }
     gym_step_par(mut envs, rom, actions, frames_per_step, render_last, reward_mode)
-    gym_step_outputs(mut envs, render_last, mut obs_fb, mut rewards, mut dones)
+    gym_step_outputs(envs, render_last, mut obs_fb, mut rewards, mut dones)
     0
 }
 
@@ -906,7 +898,7 @@ priv fn gym_copy_env(src: [GymEnv], si: u64, mut dst: [GymEnv], di: u64) {
     dst[di].done = src[si].done
     dst[di].pad = src[si].pad
     dst[di].last_reward = src[si].last_reward
-    dst[di].fb = src[si].fb
+    dst[di].fb.pixels = src[si].fb.pixels
 }
 
 pub fn gym_snapshot_save(envs: [GymEnv], idx: u64, mut slots: [GymEnv], slot: u64) -> i32 {
@@ -927,6 +919,7 @@ pub fn gym_snapshot_load(mut envs: [GymEnv], idx: u64, slots: [GymEnv], slot: u6
     if slots.len() == 0u64 || slot >= slots.len() {
         return GYM_ERR_SLOT
     }
+    if !gym_regs_valid(slots[slot].regs_buf) { return GYM_ERR_BUFFER }
     gym_copy_env(slots, slot, mut envs, idx)
     0
 }

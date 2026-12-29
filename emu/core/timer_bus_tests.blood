@@ -24,6 +24,35 @@ priv fn l4a_edge_timer() -> TimerState {
     t
 }
 
+// Slow 4-step reference used to pin the O(1) falling-edge tick.
+@overflow(wrap)
+priv fn l4a_ref_tick(mut timer: TimerState, mut bus: BusState, double_speed: bool) -> bool {
+    timer.reload_cycle = false
+    if timer.overflow_pending {
+        timer.overflow_pending = false
+        timer.reload_cycle = true
+        timer.tima = timer.tma
+        bus.if_reg = bus.if_reg | IRQ_TIMER
+    }
+    let old_counter = timer.sys_counter
+    for _s in 0..4 {
+        timer.sys_counter = timer.sys_counter + 1
+        let sel: u8 = timer.tac & 3
+        let bit: u16 = if sel == 0 { 9 } else if sel == 1 { 3 } else if sel == 2 { 5 } else { 7 }
+        let and_bit = ((timer.sys_counter >> bit) & 1) != 0 && (timer.tac & 4) != 0
+        if timer.prev_and_bit && !and_bit {
+            let was_max = timer.tima == 0xFF
+            timer.tima = timer.tima + 1
+            if was_max { timer.overflow_pending = true }
+        }
+        timer.prev_and_bit = and_bit
+    }
+    let apu_bit: u16 = if double_speed { 13 } else { 12 }
+    let old_high = ((old_counter >> apu_bit) & 1) != 0
+    let new_high = ((timer.sys_counter >> apu_bit) & 1) != 0
+    old_high && !new_high
+}
+
 priv fn l4b_ppu(mut gb: Gb, mode: PpuMode, dot: u16, lcdc: u8) {
     gb.regs.ppu.lcdc = lcdc
     gb.regs.ppu.mode = mode
@@ -2158,4 +2187,48 @@ test "plain timer_write TAC enable at falling edge has no natural tick" {
     let _ = timer_write(mut post, mut bus, false, 0xFF07, 0x05)
     assert post.tima == 0x00
     assert post.tac == 0xFD
+}
+
+test "timer O(1) tick matches 4-step reference across edges and reload states" {
+    let masks: [u16; 4] = [0x3FF, 0x0F, 0x3F, 0xFF]
+    assert masks[0] == 0x3FF && masks[1] == 0x0F && masks[2] == 0x3F && masks[3] == 0xFF
+    for tac_i in 0..8u64 {
+        let tac: u8 = (tac_i.to_u8() & 7) | 0xF8
+        let mask: u16 = masks[(tac & 3).to_u64()]
+        for prev_i in 0..2u64 {
+            for tima_i in 0..2u64 {
+                for ov_i in 0..2u64 {
+                    for rl_i in 0..2u64 {
+                        for ds_i in 0..2u64 {
+                            let count: u64 = 0
+                            while count < 14 {
+                                let c: u16 = if count < 9 {
+                                    mask - 4 + count.to_u16()
+                                } else {
+                                    0xFFFB + (count - 9).to_u16()
+                                }
+                                let t1 = l4a_timer()
+                                t1.sys_counter = c
+                                t1.tima = if tima_i == 0 { 0xFF } else { 0xFE }
+                                t1.tma = 0x42
+                                t1.tac = tac
+                                t1.prev_and_bit = prev_i != 0
+                                t1.overflow_pending = ov_i != 0
+                                t1.reload_cycle = rl_i != 0
+                                let t2 = t1
+                                let b1 = BusState.post_boot(HwModel(MODEL_CGB))
+                                let b2 = b1
+                                b1.if_reg = 0xA5
+                                b2.if_reg = 0xA5
+                                let f1 = timer_tick_m_cycle(mut t1, mut b1, ds_i != 0)
+                                let f2 = l4a_ref_tick(mut t2, mut b2, ds_i != 0)
+                                assert f1 == f2 && t1 == t2 && b1.if_reg == b2.if_reg
+                                count = count + 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

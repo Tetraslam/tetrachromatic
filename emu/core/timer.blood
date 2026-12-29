@@ -17,19 +17,10 @@ priv fn timer_inc_tima(mut timer: TimerState) {
     }
 }
 
-/// Advance one CPU T-cycle; detect a falling edge on the TAC-gated counter bit.
-@overflow(wrap)
-priv fn timer_step_t_cycle(mut timer: TimerState) {
-    timer.sys_counter = timer.sys_counter + 1
-    let and_bit = timer_mux_bit(timer.sys_counter, timer.tac) && ((timer.tac & 0x04) != 0)
-    if timer.prev_and_bit && !and_bit {
-        timer_inc_tima(mut timer)
-    }
-    timer.prev_and_bit = and_bit
-}
-
 /// Advance one CPU M-cycle (4 T-cycles) including delayed TIMA reload and IRQ.
 /// Returns true when the DIV-APU bit (12 normal, 13 double speed) falls.
+@inline(always)
+@overflow(wrap)
 pub fn timer_tick_m_cycle(mut timer: TimerState, mut bus: BusState, double_speed: bool) -> bool {
     timer.reload_cycle = false
     if timer.overflow_pending {
@@ -39,16 +30,20 @@ pub fn timer_tick_m_cycle(mut timer: TimerState, mut bus: BusState, double_speed
         bus.if_reg = bus.if_reg | IRQ_TIMER
     }
 
-    let old_counter = timer.sys_counter
-    timer_step_t_cycle(mut timer)
-    timer_step_t_cycle(mut timer)
-    timer_step_t_cycle(mut timer)
-    timer_step_t_cycle(mut timer)
-
-    let apu_bit: u16 = if double_speed { 13 } else { 12 }
-    let old_apu_high = ((old_counter >> apu_bit) & 1) != 0
-    let new_apu_high = ((timer.sys_counter >> apu_bit) & 1) != 0
-    old_apu_high && !new_apu_high
+    let old = timer.sys_counter
+    let next = old + 4
+    // The fastest selected bit stays high/low for eight T-cycles. Sample
+    // the first T-cycle separately to honor a latched (possibly stale) input.
+    let mask: u16 = if (timer.tac & 4) == 0 { 0 } else {
+        match timer.tac & 3 { 0 => 512, 1 => 8, 2 => 32, _ => 128 }
+    }
+    let first = ((old + 1) & mask) != 0
+    let last = (next & mask) != 0
+    if (timer.prev_and_bit && !first) || (first && !last) { timer_inc_tima(mut timer) }
+    timer.sys_counter = next
+    timer.prev_and_bit = last
+    let apu_mask: u16 = if double_speed { 0x2000 } else { 0x1000 }
+    (old & ~next & apu_mask) != 0
 }
 
 /// Read DIV, TIMA, TMA or TAC.

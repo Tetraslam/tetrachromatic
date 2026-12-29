@@ -1,0 +1,57 @@
+namespace gb_core
+
+// With no mode IRQs the CGB can sleep through multiple
+// scanlines. PPU still processes every mode edge (including OAM search).
+// Stop on the first possible coincidence or VBlank, and *before* DIV-APU
+// and TIMA overflow so the bus retains their usual within-cycle ordering.
+@overflow(wrap)
+priv fn halt_lines(mut r: GbRegs, mem: GbMem, mut fb: FrameSink, mut audio: AudioSink, budget: u64) -> bool {
+    if !r.cpu.halted || r.cpu.stopped || r.bus.model != MODEL_CGB ||
+        (r.bus.ie_reg & r.bus.if_reg & 31) != 0 || r.apu.audio_enabled ||
+        r.bus.oam_dma_pending || r.bus.oam_dma_active || r.bus.hdma_active ||
+        r.bus.serial_bits_left != 0 || r.timer.overflow_pending || r.timer.reload_cycle ||
+        (r.ppu.lcdc & 128) == 0 || (r.ppu.phys_line == 0 && r.ppu.mode == 1) ||
+        (r.ppu.stat & 0x38) != 0 || r.ppu.stat_write_glitch { return false }
+
+    let line = r.ppu.phys_line.to_u64()
+    let target: u64 = if line < 144 { 144 } else { 154 }
+    if (r.ppu.stat & 0x40) != 0 {
+        if r.ppu.ly == r.ppu.lyc && !r.ppu.stat_irq_line { return false }
+        let lyc = r.ppu.lyc.to_u64()
+        if lyc > line && lyc < target { target = lyc }
+    }
+    let dots = (target - line) * 456 - r.ppu.dot.to_u64()
+    // LY becomes zero on dot 4 of line 153, ahead of the frame wrap.
+    if target == 154 && r.ppu.lyc == 0 && (r.ppu.stat & 0x40) != 0 && dots > 452 {
+        dots -= 452
+    }
+    let cycles = if r.cpu.double_speed { (dots + 1) >> 1 } else { (dots + 3) >> 2 }
+    if cycles > budget { cycles = budget }
+    let old = r.timer.sys_counter.to_u64()
+    let div_mask: u64 = if r.cpu.double_speed { 16383 } else { 8191 }
+    let until_div = (div_mask - (old & div_mask)) >> 2
+    if cycles > until_div { cycles = until_div }
+    let shift: u64 = 0
+    if (r.timer.tac & 4) != 0 {
+        shift = match r.timer.tac & 3 { 0 => 10, 1 => 4, 2 => 6, _ => 8 }
+        let period: u64 = 1 << shift
+        if r.timer.prev_and_bit != ((old & (period >> 1)) != 0) { return false }
+        let until_overflow = (((256 - r.timer.tima.to_u64()) << shift) - (old & (period - 1)) - 1) >> 2
+        if cycles > until_overflow { cycles = until_overflow }
+    } else if r.timer.prev_and_bit { return false }
+    if cycles == 0 { return false }
+    let next = old + cycles * 4
+    if shift != 0 {
+        let edges = (next >> shift) - (old >> shift)
+        r.timer.tima += edges.to_u8()
+        r.timer.prev_and_bit = ((next >> (shift - 1)) & 1) != 0
+    }
+    r.timer.sys_counter = next.to_u16()
+    r.cpu.total_m_cycles += cycles
+    r.cpu.total_t_cycles += cycles * 4
+    let elapsed = if r.cpu.double_speed { cycles * 2 } else { cycles * 4 }
+    ppu_tick(mut r.ppu, mut r.bus, mem, elapsed.to_u16(), mut fb)
+    apu_tick(mut r.apu, mem, elapsed.to_u32(), mut audio)
+    mbc_tick_rtc(mut r.mbc, elapsed.to_u32())
+    true
+}

@@ -385,3 +385,178 @@ test "APU headless hardware state matches audio path across timer and sequencer 
     }
     assert silent.len == 0 && sink.len > 0
 }
+
+priv fn apu_same(a: ApuState, b: ApuState) -> bool {
+    a.enabled == b.enabled && a.nr50 == b.nr50 && a.nr51 == b.nr51
+        && a.frame_seq_step == b.frame_seq_step && a.prev_div_apu_bit == b.prev_div_apu_bit
+        && a.ch1_enabled == b.ch1_enabled && a.ch1_dac == b.ch1_dac
+        && a.ch1_nr10 == b.ch1_nr10 && a.ch1_nr11 == b.ch1_nr11 && a.ch1_nr12 == b.ch1_nr12
+        && a.ch1_nr13 == b.ch1_nr13 && a.ch1_nr14 == b.ch1_nr14
+        && a.ch1_length == b.ch1_length && a.ch1_timer == b.ch1_timer
+        && a.ch1_duty_pos == b.ch1_duty_pos && a.ch1_vol == b.ch1_vol
+        && a.ch1_env_timer == b.ch1_env_timer && a.ch1_sweep_enabled == b.ch1_sweep_enabled
+        && a.ch1_sweep_timer == b.ch1_sweep_timer && a.ch1_sweep_shadow == b.ch1_sweep_shadow
+        && a.ch1_sweep_neg_used == b.ch1_sweep_neg_used
+        && a.ch2_enabled == b.ch2_enabled && a.ch2_dac == b.ch2_dac
+        && a.ch2_nr21 == b.ch2_nr21 && a.ch2_nr22 == b.ch2_nr22
+        && a.ch2_nr23 == b.ch2_nr23 && a.ch2_nr24 == b.ch2_nr24
+        && a.ch2_length == b.ch2_length && a.ch2_timer == b.ch2_timer
+        && a.ch2_duty_pos == b.ch2_duty_pos && a.ch2_vol == b.ch2_vol
+        && a.ch2_env_timer == b.ch2_env_timer
+        && a.ch3_enabled == b.ch3_enabled && a.ch3_dac == b.ch3_dac
+        && a.ch3_nr30 == b.ch3_nr30 && a.ch3_nr31 == b.ch3_nr31
+        && a.ch3_nr32 == b.ch3_nr32 && a.ch3_nr33 == b.ch3_nr33 && a.ch3_nr34 == b.ch3_nr34
+        && a.ch3_length == b.ch3_length && a.ch3_timer == b.ch3_timer && a.ch3_pos == b.ch3_pos
+        && a.ch3_sample_buf == b.ch3_sample_buf && a.ch3_just_read == b.ch3_just_read
+        && a.ch3_read_ticks_ago == b.ch3_read_ticks_ago
+        && a.ch4_enabled == b.ch4_enabled && a.ch4_dac == b.ch4_dac
+        && a.ch4_nr41 == b.ch4_nr41 && a.ch4_nr42 == b.ch4_nr42
+        && a.ch4_nr43 == b.ch4_nr43 && a.ch4_nr44 == b.ch4_nr44
+        && a.ch4_length == b.ch4_length && a.ch4_timer == b.ch4_timer
+        && a.ch4_lfsr == b.ch4_lfsr && a.ch4_vol == b.ch4_vol && a.ch4_env_timer == b.ch4_env_timer
+        && a.audio_enabled == b.audio_enabled && a.sample_rate == b.sample_rate
+        && a.sample_accum == b.sample_accum && a.hp_cap_l == b.hp_cap_l && a.hp_cap_r == b.hp_cap_r
+        && a.ch_mute_mask == b.ch_mute_mask && a.accum_l == b.accum_l && a.accum_r == b.accum_r
+        && a.accum_ticks == b.accum_ticks
+}
+
+@overflow(wrap)
+priv fn apu_lcg(s: u32) -> u32 {
+    (s * 1664525u32 + 1013904223u32) & 0x7FFFFFFF
+}
+
+test "APU coalesced HALT 252 dots matches per-M-cycle headless ticks" {
+    let m = GbMem.new()
+    let sink = AudioSink.new()
+    let silent = AudioSink.new()
+    let seed: u32 = 20261229
+    for i in 0..16 { m.wave_ram[i] = (i * 17 + 5).to_u8() }
+    for case_i in 0..24 {
+        seed = apu_lcg(seed)
+        let a = ApuState.post_boot()
+        let b = ApuState.post_boot()
+        let silent_mode = (case_i & 1) == 0
+        if silent_mode {
+            a.audio_enabled = false
+            b.audio_enabled = false
+        } else {
+            a.sample_rate = 0
+            b.sample_rate = 0
+        }
+        sound_write(mut a, mut m, 0xFF12, 0xF3)
+        sound_write(mut a, mut m, 0xFF13, (seed & 0xFF).to_u8())
+        sound_write(mut a, mut m, 0xFF14, 0x80 | (((seed >> 8) & 7).to_u8()))
+        sound_write(mut a, mut m, 0xFF17, 0xF1)
+        sound_write(mut a, mut m, 0xFF18, ((seed >> 11) & 0xFF).to_u8())
+        sound_write(mut a, mut m, 0xFF19, 0x80 | (((seed >> 19) & 7).to_u8()))
+        sound_write(mut a, mut m, 0xFF1A, 0x80)
+        sound_write(mut a, mut m, 0xFF1C, (((case_i & 3) << 5)).to_u8())
+        sound_write(mut a, mut m, 0xFF1D, 0xFE)
+        sound_write(mut a, mut m, 0xFF1E, 0x87)
+        sound_write(mut a, mut m, 0xFF20, 0)
+        sound_write(mut a, mut m, 0xFF21, 0xF4)
+        sound_write(mut a, mut m, 0xFF22, if (case_i & 4) != 0 { 0x19 } else { 0x28 })
+        sound_write(mut a, mut m, 0xFF23, 0x80)
+        sound_write(mut a, mut m, 0xFF24, 0x77)
+        sound_write(mut a, mut m, 0xFF25, 0xF3)
+        // Replay identical register writes onto b.
+        sound_write(mut b, mut m, 0xFF12, 0xF3)
+        sound_write(mut b, mut m, 0xFF13, (seed & 0xFF).to_u8())
+        sound_write(mut b, mut m, 0xFF14, 0x80 | (((seed >> 8) & 7).to_u8()))
+        sound_write(mut b, mut m, 0xFF17, 0xF1)
+        sound_write(mut b, mut m, 0xFF18, ((seed >> 11) & 0xFF).to_u8())
+        sound_write(mut b, mut m, 0xFF19, 0x80 | (((seed >> 19) & 7).to_u8()))
+        sound_write(mut b, mut m, 0xFF1A, 0x80)
+        sound_write(mut b, mut m, 0xFF1C, (((case_i & 3) << 5)).to_u8())
+        sound_write(mut b, mut m, 0xFF1D, 0xFE)
+        sound_write(mut b, mut m, 0xFF1E, 0x87)
+        sound_write(mut b, mut m, 0xFF20, 0)
+        sound_write(mut b, mut m, 0xFF21, 0xF4)
+        sound_write(mut b, mut m, 0xFF22, if (case_i & 4) != 0 { 0x19 } else { 0x28 })
+        sound_write(mut b, mut m, 0xFF23, 0x80)
+        sound_write(mut b, mut m, 0xFF24, 0x77)
+        sound_write(mut b, mut m, 0xFF25, 0xF3)
+        for _s in 0..63 { apu_tick(mut a, m, 4, mut sink) }
+        apu_tick(mut b, m, 252, mut silent)
+        assert apu_same(a, b)
+    }
+    assert sink.len == 0 && silent.len == 0 && sink.samples[0] == 0
+}
+
+test "APU coalesced 8192-dot HALT matches normal and double-speed per-tick headless" {
+    let m = GbMem.new()
+    let sink = AudioSink.new()
+    let a = ApuState.post_boot()
+    let b = ApuState.post_boot()
+    let c = ApuState.post_boot()
+    a.audio_enabled = false
+    b.audio_enabled = false
+    c.audio_enabled = false
+    for i in 0..16 { m.wave_ram[i] = (i * 29 + 3).to_u8() }
+    let regs: [u8; 20] = [0x1A, 0xBF, 0xF1, 0xC0, 0x84, 0, 0x40, 0x29, 0xFA, 0x87, 0x80, 0, 0x20, 0xFC, 0x87, 0, 0, 0x19, 0x18, 0x80]
+    for j in 0..20 {
+        let addr = 0xFF10 + j.to_u16()
+        sound_write(mut a, mut m, addr, regs[j])
+        sound_write(mut b, mut m, addr, regs[j])
+        sound_write(mut c, mut m, addr, regs[j])
+    }
+    for _s in 0..2048 { apu_tick(mut a, m, 4, mut sink) }
+    apu_tick(mut b, m, 8192, mut sink)
+    for _s in 0..4096 { apu_tick(mut c, m, 2, mut sink) }
+    assert apu_same(a, b) && apu_same(a, c)
+    assert sink.len == 0
+}
+
+test "APU bulk tick preserves hidden wave latch age at edge, non-edge and wrap" {
+    let m = GbMem.new()
+    let sink = AudioSink.new()
+    let a = ApuState.post_boot()
+    a.audio_enabled = false
+    for i in 0..16 { m.wave_ram[i] = (i * 11 + 1).to_u8() }
+    apu_write(mut a, mut m, HwModel(MODEL_DMG), 0xFF1A, 0x80)
+    apu_write(mut a, mut m, HwModel(MODEL_DMG), 0xFF1C, 0x20)
+    apu_write(mut a, mut m, HwModel(MODEL_DMG), 0xFF1D, 0xFE)
+    apu_write(mut a, mut m, HwModel(MODEL_DMG), 0xFF1E, 0x87)
+    assert a.ch3_timer == 10 && !a.ch3_just_read && a.ch3_read_ticks_ago == 255
+    apu_tick(mut a, m, 9, mut sink)
+    assert a.ch3_timer == 1 && !a.ch3_just_read && a.ch3_read_ticks_ago == 255
+    apu_tick(mut a, m, 1, mut sink)
+    assert a.ch3_timer == 4 && a.ch3_just_read && a.ch3_read_ticks_ago == 0
+    assert a.ch3_pos == 1 && a.ch3_sample_buf == m.wave_ram[0]
+    apu_tick(mut a, m, 1, mut sink)
+    assert a.ch3_timer == 3 && !a.ch3_just_read && a.ch3_read_ticks_ago == 1
+    apu_tick(mut a, m, 3, mut sink)
+    assert a.ch3_timer == 4 && a.ch3_just_read && a.ch3_read_ticks_ago == 0 && a.ch3_pos == 2
+    // 32 more edges wrap pos back to 2 and reload the same wave byte.
+    apu_tick(mut a, m, 128, mut sink)
+    assert a.ch3_pos == 2 && a.ch3_timer == 4 && a.ch3_just_read && a.ch3_read_ticks_ago == 0
+    assert a.ch3_sample_buf == m.wave_ram[1]
+    // A long non-edge span clamps the age at 255.
+    apu_write(mut a, mut m, HwModel(MODEL_DMG), 0xFF1D, 0x01)
+    apu_write(mut a, mut m, HwModel(MODEL_DMG), 0xFF1E, 0x80)
+    apu_tick(mut a, m, 4100, mut sink)
+    assert a.ch3_timer == 4094 && a.ch3_just_read && a.ch3_read_ticks_ago == 0
+    apu_tick(mut a, m, 300, mut sink)
+    assert a.ch3_timer == 3794 && !a.ch3_just_read && a.ch3_read_ticks_ago == 255
+}
+
+test "APU coalesced 8192-dot HALT matches width-7 noise per-tick headless" {
+    let m = GbMem.new()
+    let sink = AudioSink.new()
+    let a = ApuState.post_boot()
+    let b = ApuState.post_boot()
+    a.audio_enabled = false
+    b.audio_enabled = false
+    sound_write(mut a, mut m, 0xFF20, 0)
+    sound_write(mut a, mut m, 0xFF21, 0xF0)
+    sound_write(mut a, mut m, 0xFF22, 0x08)
+    sound_write(mut a, mut m, 0xFF23, 0x80)
+    sound_write(mut b, mut m, 0xFF20, 0)
+    sound_write(mut b, mut m, 0xFF21, 0xF0)
+    sound_write(mut b, mut m, 0xFF22, 0x08)
+    sound_write(mut b, mut m, 0xFF23, 0x80)
+    for _s in 0..2048 { apu_tick(mut a, m, 4, mut sink) }
+    apu_tick(mut b, m, 8192, mut sink)
+    assert apu_same(a, b)
+    assert sink.len == 0
+}

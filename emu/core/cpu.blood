@@ -2,8 +2,8 @@ namespace gb_core
 
 // The bus owns elapsed time, including peripheral clocks. Instruction handlers
 // return nominal M-cycles including fetch, not extra cycles for the caller to tick.
-priv fn cpu_pending(gb: Gb) -> u8 {
-    gb.regs.bus.ie_reg & gb.regs.bus.if_reg & 0x1F
+priv fn cpu_pending(regs: GbRegs) -> u8 {
+    regs.bus.ie_reg & regs.bus.if_reg & 0x1F
 }
 
 priv fn cpu_flags(z: bool, n: bool, h: bool, c: bool) -> u8 {
@@ -54,78 +54,78 @@ priv fn cpu_set_pair(mut cpu: CpuState, index: u8, value: u16) {
     }
 }
 
-priv fn cpu_read_r(mut gb: Gb, rom: [u8], index: u8, mut fb: FrameSink, mut audio: AudioSink) -> u8 {
+priv fn cpu_read_r(mut regs: GbRegs, mut mem: GbMem, rom: [u8], index: u8, mut fb: FrameSink, mut audio: AudioSink) -> u8 {
     match index {
-        0 => gb.regs.cpu.b,
-        1 => gb.regs.cpu.c,
-        2 => gb.regs.cpu.d,
-        3 => gb.regs.cpu.e,
-        4 => gb.regs.cpu.h,
-        5 => gb.regs.cpu.l,
+        0 => regs.cpu.b,
+        1 => regs.cpu.c,
+        2 => regs.cpu.d,
+        3 => regs.cpu.e,
+        4 => regs.cpu.h,
+        5 => regs.cpu.l,
         6 => {
-            let addr = cpu_pair(gb.regs.cpu, 2)
-            bus_read(mut gb, rom, addr, mut fb, mut audio)
+            let addr = cpu_pair(regs.cpu, 2)
+            bus_read_parts(mut regs, mut mem, rom, addr, mut fb, mut audio)
         },
-        _ => gb.regs.cpu.a,
+        _ => regs.cpu.a,
     }
 }
 
-priv fn cpu_write_r(mut gb: Gb, rom: [u8], index: u8, value: u8, mut fb: FrameSink, mut audio: AudioSink) {
+priv fn cpu_write_r(mut regs: GbRegs, mut mem: GbMem, rom: [u8], index: u8, value: u8, mut fb: FrameSink, mut audio: AudioSink) {
     match index {
-        0 => { gb.regs.cpu.b = value },
-        1 => { gb.regs.cpu.c = value },
-        2 => { gb.regs.cpu.d = value },
-        3 => { gb.regs.cpu.e = value },
-        4 => { gb.regs.cpu.h = value },
-        5 => { gb.regs.cpu.l = value },
+        0 => { regs.cpu.b = value },
+        1 => { regs.cpu.c = value },
+        2 => { regs.cpu.d = value },
+        3 => { regs.cpu.e = value },
+        4 => { regs.cpu.h = value },
+        5 => { regs.cpu.l = value },
         6 => {
-            let addr = cpu_pair(gb.regs.cpu, 2)
-            bus_write(mut gb, rom, addr, value, mut fb, mut audio)
+            let addr = cpu_pair(regs.cpu, 2)
+            bus_write_parts(mut regs, mut mem, rom, addr, value, mut fb, mut audio)
         },
-        _ => { gb.regs.cpu.a = value },
+        _ => { regs.cpu.a = value },
     }
 }
 
 @overflow(wrap)
-priv fn cpu_fetch(mut gb: Gb, rom: [u8], mut fb: FrameSink, mut audio: AudioSink) -> u8 {
-    let pc = gb.regs.cpu.pc
-    let value = bus_read(mut gb, rom, pc, mut fb, mut audio)
-    gb.regs.cpu.pc = pc + 1
+priv fn cpu_fetch(mut regs: GbRegs, mut mem: GbMem, rom: [u8], mut fb: FrameSink, mut audio: AudioSink) -> u8 {
+    let pc = regs.cpu.pc
+    let value = bus_read_parts(mut regs, mut mem, rom, pc, mut fb, mut audio)
+    regs.cpu.pc = pc + 1
     value
 }
 
-priv fn cpu_fetch16(mut gb: Gb, rom: [u8], mut fb: FrameSink, mut audio: AudioSink) -> u16 {
-    let lo = cpu_fetch(mut gb, rom, mut fb, mut audio)
-    let hi = cpu_fetch(mut gb, rom, mut fb, mut audio)
+priv fn cpu_fetch16(mut regs: GbRegs, mut mem: GbMem, rom: [u8], mut fb: FrameSink, mut audio: AudioSink) -> u16 {
+    let lo = cpu_fetch(mut regs, mut mem, rom, mut fb, mut audio)
+    let hi = cpu_fetch(mut regs, mut mem, rom, mut fb, mut audio)
     (hi.to_u16() << 8) | lo.to_u16()
 }
 
 @overflow(wrap)
-priv fn cpu_interrupt(mut gb: Gb, rom: [u8], mut fb: FrameSink, mut audio: AudioSink) {
-    gb.regs.cpu.ime = false
-    gb.regs.cpu.ei_delay = 0
+priv fn cpu_interrupt(mut regs: GbRegs, mut mem: GbMem, rom: [u8], mut fb: FrameSink, mut audio: AudioSink) {
+    regs.cpu.ime = false
+    regs.cpu.ei_delay = 0
     // EI; HALT with an already pending source suppresses the increment
     // on the discarded fetch, not on the first instruction in the ISR.
-    if gb.regs.cpu.halt_bug {
-        gb.regs.cpu.pc -= 1
-        gb.regs.cpu.halt_bug = false
+    if regs.cpu.halt_bug {
+        regs.cpu.pc -= 1
+        regs.cpu.halt_bug = false
     }
-    let pc = gb.regs.cpu.pc
-    bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
-    bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
-    let high = gb.regs.cpu.sp - 1
-    gb.regs.cpu.sp = high
-    bus_write(mut gb, rom, high, (pc >> 8).to_u8(), mut fb, mut audio)
+    let pc = regs.cpu.pc
+    bus_tick_m_cycle_parts(mut regs, mut mem, rom, mut fb, mut audio)
+    bus_tick_m_cycle_parts(mut regs, mut mem, rom, mut fb, mut audio)
+    let high = regs.cpu.sp - 1
+    regs.cpu.sp = high
+    bus_write_parts(mut regs, mut mem, rom, high, (pc >> 8).to_u8(), mut fb, mut audio)
     // PCH can overwrite IE and cancel or redirect the request. PCL is too late.
-    let ie = gb.regs.bus.ie_reg
-    let requests = gb.regs.bus.if_reg
+    let ie = regs.bus.ie_reg
+    let requests = regs.bus.if_reg
     let low = high - 1
-    gb.regs.cpu.sp = low
-    bus_write(mut gb, rom, low, (pc & 255).to_u8(), mut fb, mut audio)
-    let sampled = if low == 0xFF0F { requests } else { gb.regs.bus.if_reg }
-    let target = cpu_vector(mut gb.regs.bus, ie, sampled)
-    gb.regs.cpu.pc = target
-    bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
+    regs.cpu.sp = low
+    bus_write_parts(mut regs, mut mem, rom, low, (pc & 255).to_u8(), mut fb, mut audio)
+    let sampled = if low == 0xFF0F { requests } else { regs.bus.if_reg }
+    let target = cpu_vector(mut regs.bus, ie, sampled)
+    regs.cpu.pc = target
+    bus_tick_m_cycle_parts(mut regs, mut mem, rom, mut fb, mut audio)
 }
 
 priv fn cpu_vector(mut bus: BusState, ie: u8, requests: u8) -> u16 {
@@ -143,45 +143,49 @@ priv fn cpu_vector(mut bus: BusState, ie: u8, requests: u8) -> u16 {
     0
 }
 
-priv fn cpu_execute(mut gb: Gb, rom: [u8], op: u8, mut fb: FrameSink, mut audio: AudioSink) -> u32 {
+priv fn cpu_execute(mut regs: GbRegs, mut mem: GbMem, rom: [u8], op: u8, mut fb: FrameSink, mut audio: AudioSink) -> u32 {
     let cycles = if op < 0x40 {
-        cpu_low(mut gb, rom, op, mut fb, mut audio)
+        cpu_low(mut regs, mut mem, rom, op, mut fb, mut audio)
     } else if op < 0xC0 {
-        cpu_mid(mut gb, rom, op, mut fb, mut audio)
+        cpu_mid(mut regs, mut mem, rom, op, mut fb, mut audio)
     } else {
-        cpu_high(mut gb, rom, op, mut fb, mut audio)
+        cpu_high(mut regs, mut mem, rom, op, mut fb, mut audio)
     }
-    gb.regs.cpu.f &= 0xF0
-    if gb.regs.cpu.ei_delay == 1 {
-        gb.regs.cpu.ei_delay = 0
-        gb.regs.cpu.ime = true
-    } else if gb.regs.cpu.ei_delay == 2 {
-        gb.regs.cpu.ei_delay = 1
+    regs.cpu.f &= 0xF0
+    if regs.cpu.ei_delay == 1 {
+        regs.cpu.ei_delay = 0
+        regs.cpu.ime = true
+    } else if regs.cpu.ei_delay == 2 {
+        regs.cpu.ei_delay = 1
     }
     cycles
 }
 
-/// Retire one instruction, service one interrupt, or advance one idle M-cycle.
-pub fn cpu_step(mut gb: Gb, rom: [u8], mut fb: FrameSink, mut audio: AudioSink) -> u32 {
-    if gb.regs.bus.buttons != 0 { gb.regs.cpu.stopped = false }
-    let pending = cpu_pending(gb)
-    if pending != 0 { gb.regs.cpu.halted = false }
-    if gb.regs.cpu.stopped || gb.regs.cpu.halted {
-        bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
+pub fn cpu_step_parts(mut regs: GbRegs, mut mem: GbMem, rom: [u8], mut fb: FrameSink, mut audio: AudioSink) -> u32 {
+    if regs.bus.buttons != 0 { regs.cpu.stopped = false }
+    let pending = cpu_pending(regs)
+    if pending != 0 { regs.cpu.halted = false }
+    if regs.cpu.stopped || regs.cpu.halted {
+        bus_tick_m_cycle_parts(mut regs, mut mem, rom, mut fb, mut audio)
         return 1
     }
-    if gb.regs.cpu.ime && pending != 0 {
-        cpu_interrupt(mut gb, rom, mut fb, mut audio)
+    if regs.cpu.ime && pending != 0 {
+        cpu_interrupt(mut regs, mut mem, rom, mut fb, mut audio)
         return 5
     }
-    let op = if gb.regs.cpu.halt_bug {
-        gb.regs.cpu.halt_bug = false
-        let pc = gb.regs.cpu.pc
-        bus_read(mut gb, rom, pc, mut fb, mut audio)
+    let op = if regs.cpu.halt_bug {
+        regs.cpu.halt_bug = false
+        let pc = regs.cpu.pc
+        bus_read_parts(mut regs, mut mem, rom, pc, mut fb, mut audio)
     } else {
-        cpu_fetch(mut gb, rom, mut fb, mut audio)
+        cpu_fetch(mut regs, mut mem, rom, mut fb, mut audio)
     }
-    cpu_execute(mut gb, rom, op, mut fb, mut audio)
+    cpu_execute(mut regs, mut mem, rom, op, mut fb, mut audio)
+}
+
+/// Retire one instruction, service one interrupt, or advance one idle M-cycle.
+pub fn cpu_step(mut gb: Gb, rom: [u8], mut fb: FrameSink, mut audio: AudioSink) -> u32 {
+    cpu_step_parts(mut gb.regs, mut gb.mem, rom, mut fb, mut audio)
 }
 
 @overflow(wrap)
@@ -206,47 +210,47 @@ priv fn cpu_daa(mut cpu: CpuState) {
 }
 
 @overflow(wrap)
-priv fn cpu_low(mut gb: Gb, rom: [u8], op: u8, mut fb: FrameSink, mut audio: AudioSink) -> u32 {
+priv fn cpu_low(mut regs: GbRegs, mut mem: GbMem, rom: [u8], op: u8, mut fb: FrameSink, mut audio: AudioSink) -> u32 {
     // 0x00 NOP
     if op == 0x00 { return 1 }
 
     // 0x01/0x11/0x21/0x31 LD rr,d16
     if (op & 0xCF) == 0x01 {
         let rp = (op >> 4) & 3
-        let value = cpu_fetch16(mut gb, rom, mut fb, mut audio)
-        cpu_set_pair(mut gb.regs.cpu, rp, value)
+        let value = cpu_fetch16(mut regs, mut mem, rom, mut fb, mut audio)
+        cpu_set_pair(mut regs.cpu, rp, value)
         return 3
     }
 
     // Indirect A transfers: BC, DE, HL+, HL-.
     if (op & 7) == 2 {
         let rp = op >> 4
-        let addr = cpu_pair(gb.regs.cpu, if rp == 3 { 2 } else { rp })
+        let addr = cpu_pair(regs.cpu, if rp == 3 { 2 } else { rp })
         if (op & 8) == 0 {
-            let value = gb.regs.cpu.a
-            bus_write(mut gb, rom, addr, value, mut fb, mut audio)
+            let value = regs.cpu.a
+            bus_write_parts(mut regs, mut mem, rom, addr, value, mut fb, mut audio)
         } else {
             // HL+/- increments in the same M-cycle as the read: combined IDU+read.
-            if rp >= 2 { bus_oam_corrupt(mut gb, addr, 2) }
-            let value = bus_read(mut gb, rom, addr, mut fb, mut audio)
-            gb.regs.cpu.a = value
+            if rp >= 2 { bus_oam_corrupt(mut regs, mut mem, addr, 2) }
+            let value = bus_read_parts(mut regs, mut mem, rom, addr, mut fb, mut audio)
+            regs.cpu.a = value
         }
-        if rp == 2 { cpu_set_pair(mut gb.regs.cpu, 2, addr + 1) }
-        if rp == 3 { cpu_set_pair(mut gb.regs.cpu, 2, addr - 1) }
+        if rp == 2 { cpu_set_pair(mut regs.cpu, 2, addr + 1) }
+        if rp == 3 { cpu_set_pair(mut regs.cpu, 2, addr - 1) }
         return 2
     }
 
     // 0x03/0x13/0x23/0x33 INC rr and 0x0B/0x1B/0x2B/0x3B DEC rr
     if (op & 0xCF) == 0x03 || (op & 0xCF) == 0x0B {
         let rp = (op >> 4) & 3
-        let value = cpu_pair(gb.regs.cpu, rp)
+        let value = cpu_pair(regs.cpu, rp)
         // INC/DEC rr drives the old pair on the IDU address bus before the tick.
-        bus_oam_corrupt(mut gb, value, 0)
-        bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
+        bus_oam_corrupt(mut regs, mut mem, value, 0)
+        bus_tick_m_cycle_parts(mut regs, mut mem, rom, mut fb, mut audio)
         if (op & 0x08) == 0 {
-            cpu_set_pair(mut gb.regs.cpu, rp, value + 1)
+            cpu_set_pair(mut regs.cpu, rp, value + 1)
         } else {
-            cpu_set_pair(mut gb.regs.cpu, rp, value - 1)
+            cpu_set_pair(mut regs.cpu, rp, value - 1)
         }
         return 2
     }
@@ -254,13 +258,13 @@ priv fn cpu_low(mut gb: Gb, rom: [u8], op: u8, mut fb: FrameSink, mut audio: Aud
     // 0x04..0x3C INC r8 and 0x05..0x3D DEC r8
     if (op & 0xC7) == 0x04 || (op & 0xC7) == 0x05 {
         let idx = (op >> 3) & 7
-        let old = cpu_read_r(mut gb, rom, idx, mut fb, mut audio)
+        let old = cpu_read_r(mut regs, mut mem, rom, idx, mut fb, mut audio)
         let is_dec = (op & 1) != 0
         let res = if is_dec { old - 1 } else { old + 1 }
         let h = if is_dec { (old & 0x0F) == 0x00 } else { (old & 0x0F) == 0x0F }
-        let carry = (gb.regs.cpu.f & FLAG_C) != 0
-        cpu_write_r(mut gb, rom, idx, res, mut fb, mut audio)
-        gb.regs.cpu.f = cpu_flags(res == 0, is_dec, h, carry)
+        let carry = (regs.cpu.f & FLAG_C) != 0
+        cpu_write_r(mut regs, mut mem, rom, idx, res, mut fb, mut audio)
+        regs.cpu.f = cpu_flags(res == 0, is_dec, h, carry)
         if idx == 6 { return 3 }
         return 1
     }
@@ -268,95 +272,95 @@ priv fn cpu_low(mut gb: Gb, rom: [u8], op: u8, mut fb: FrameSink, mut audio: Aud
     // 0x06..0x3E LD r8,d8
     if (op & 0xC7) == 0x06 {
         let idx = (op >> 3) & 7
-        let value = cpu_fetch(mut gb, rom, mut fb, mut audio)
-        cpu_write_r(mut gb, rom, idx, value, mut fb, mut audio)
+        let value = cpu_fetch(mut regs, mut mem, rom, mut fb, mut audio)
+        cpu_write_r(mut regs, mut mem, rom, idx, value, mut fb, mut audio)
         if idx == 6 { return 3 }
         return 2
     }
 
     // 0x08 LD (a16),SP
     if op == 0x08 {
-        let addr = cpu_fetch16(mut gb, rom, mut fb, mut audio)
-        let sp = gb.regs.cpu.sp
-        bus_write(mut gb, rom, addr, (sp & 0xFF).to_u8(), mut fb, mut audio)
-        bus_write(mut gb, rom, addr + 1, (sp >> 8).to_u8(), mut fb, mut audio)
+        let addr = cpu_fetch16(mut regs, mut mem, rom, mut fb, mut audio)
+        let sp = regs.cpu.sp
+        bus_write_parts(mut regs, mut mem, rom, addr, (sp & 0xFF).to_u8(), mut fb, mut audio)
+        bus_write_parts(mut regs, mut mem, rom, addr + 1, (sp >> 8).to_u8(), mut fb, mut audio)
         return 5
     }
 
     // 0x09/0x19/0x29/0x39 ADD HL,rr
     if (op & 0xCF) == 0x09 {
         let rp = (op >> 4) & 3
-        let hl = cpu_pair(gb.regs.cpu, 2)
-        let value = cpu_pair(gb.regs.cpu, rp)
+        let hl = cpu_pair(regs.cpu, 2)
+        let value = cpu_pair(regs.cpu, rp)
         let sum = hl.to_u32() + value.to_u32()
         let h = ((hl & 0x0FFF) + (value & 0x0FFF)) > 0x0FFF
         let c = sum > 0xFFFF
-        let z = (gb.regs.cpu.f & FLAG_Z) != 0
-        bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
-        cpu_set_pair(mut gb.regs.cpu, 2, (sum & 0xFFFF).to_u16())
-        gb.regs.cpu.f = cpu_flags(z, false, h, c)
+        let z = (regs.cpu.f & FLAG_Z) != 0
+        bus_tick_m_cycle_parts(mut regs, mut mem, rom, mut fb, mut audio)
+        cpu_set_pair(mut regs.cpu, 2, (sum & 0xFFFF).to_u16())
+        regs.cpu.f = cpu_flags(z, false, h, c)
         return 2
     }
 
     // 0x10 STOP
     if op == 0x10 {
         let cycles: u32 = 1
-        if cpu_pending(gb) == 0 {
-            let _ = cpu_fetch(mut gb, rom, mut fb, mut audio)
+        if cpu_pending(regs) == 0 {
+            let _ = cpu_fetch(mut regs, mut mem, rom, mut fb, mut audio)
             cycles = 2
         }
-        gb.regs.timer.sys_counter = 0
-        if gb.regs.bus.model == MODEL_CGB && gb.regs.cpu.speed_switch_armed {
-            gb.regs.cpu.speed_switch_armed = false
-            gb.regs.cpu.double_speed = !gb.regs.cpu.double_speed
+        regs.timer.sys_counter = 0
+        if regs.bus.model == MODEL_CGB && regs.cpu.speed_switch_armed {
+            regs.cpu.speed_switch_armed = false
+            regs.cpu.double_speed = !regs.cpu.double_speed
         } else {
-            gb.regs.cpu.stopped = true
+            regs.cpu.stopped = true
         }
         return cycles
     }
 
     // 0x18 JR e8 and 0x20/0x28/0x30/0x38 JR cc,e8
     if op == 0x18 || (op & 0xE7) == 0x20 {
-        let off = cpu_fetch(mut gb, rom, mut fb, mut audio)
-        if op != 0x18 && !cpu_cond(gb.regs.cpu, (op >> 3) & 3) {
+        let off = cpu_fetch(mut regs, mut mem, rom, mut fb, mut audio)
+        if op != 0x18 && !cpu_cond(regs.cpu, (op >> 3) & 3) {
             return 2
         }
-        bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
-        let pc = gb.regs.cpu.pc
-        gb.regs.cpu.pc = cpu_offset(pc, off)
+        bus_tick_m_cycle_parts(mut regs, mut mem, rom, mut fb, mut audio)
+        let pc = regs.cpu.pc
+        regs.cpu.pc = cpu_offset(pc, off)
         return 3
     }
 
     // 0x07 RLCA, 0x0F RRCA, 0x17 RLA, 0x1F RRA
     if (op & 0xE7) == 7 {
-        let a = gb.regs.cpu.a
-        let result = cpu_rotate(mut gb.regs.cpu, op >> 3, a)
-        gb.regs.cpu.a = result
-        gb.regs.cpu.f &= FLAG_C
+        let a = regs.cpu.a
+        let result = cpu_rotate(mut regs.cpu, op >> 3, a)
+        regs.cpu.a = result
+        regs.cpu.f &= FLAG_C
         return 1
     }
 
     // 0x27 DAA
     if op == 0x27 {
-        cpu_daa(mut gb.regs.cpu)
+        cpu_daa(mut regs.cpu)
         return 1
     }
 
     // 0x2F CPL
     if op == 0x2F {
-        let z = (gb.regs.cpu.f & FLAG_Z) != 0
-        let c = (gb.regs.cpu.f & FLAG_C) != 0
-        gb.regs.cpu.a = gb.regs.cpu.a ^ 0xFF
-        gb.regs.cpu.f = cpu_flags(z, true, true, c)
+        let z = (regs.cpu.f & FLAG_Z) != 0
+        let c = (regs.cpu.f & FLAG_C) != 0
+        regs.cpu.a = regs.cpu.a ^ 0xFF
+        regs.cpu.f = cpu_flags(z, true, true, c)
         return 1
     }
 
     // 0x37 SCF and 0x3F CCF
     if op == 0x37 || op == 0x3F {
-        let z = (gb.regs.cpu.f & FLAG_Z) != 0
-        let old_c = (gb.regs.cpu.f & FLAG_C) != 0
+        let z = (regs.cpu.f & FLAG_Z) != 0
+        let old_c = (regs.cpu.f & FLAG_C) != 0
         let new_c = if op == 0x37 { true } else { !old_c }
-        gb.regs.cpu.f = cpu_flags(z, false, false, new_c)
+        regs.cpu.f = cpu_flags(z, false, false, new_c)
         return 1
     }
 
@@ -416,33 +420,33 @@ priv fn cpu_alu(mut cpu: CpuState, kind: u8, value: u8) {
     }
 }
 
-priv fn cpu_mid(mut gb: Gb, rom: [u8], op: u8, mut fb: FrameSink, mut audio: AudioSink) -> u32 {
+priv fn cpu_mid(mut regs: GbRegs, mut mem: GbMem, rom: [u8], op: u8, mut fb: FrameSink, mut audio: AudioSink) -> u32 {
     // 0x40..0x7F: LD r8,r8 and 0x76 HALT
     if op < 0x80 {
         if op == 0x76 {
             // HALT: a pending source with IME=0 triggers the HALT bug; with
             // IME=1 it is serviced on the next step, otherwise the CPU sleeps.
-            if !gb.regs.cpu.ime && cpu_pending(gb) != 0 {
-                gb.regs.cpu.halt_bug = true
+            if !regs.cpu.ime && cpu_pending(regs) != 0 {
+                regs.cpu.halt_bug = true
             } else {
-                gb.regs.cpu.halted = true
+                regs.cpu.halted = true
             }
             return 1
         }
         if op == 0x40 {
-            gb.regs.cpu.mooneye_hit = true
-            let cpu = gb.regs.cpu
+            regs.cpu.mooneye_hit = true
+            let cpu = regs.cpu
             if cpu.b == 3 && cpu.c == 5 && cpu.d == 8 && cpu.e == 13 && cpu.h == 21 && cpu.l == 34 {
-                gb.regs.cpu.mooneye_pass = true
+                regs.cpu.mooneye_pass = true
             }
             if cpu.b == 0x42 && cpu.c == 0x42 && cpu.d == 0x42 && cpu.e == 0x42 && cpu.h == 0x42 && cpu.l == 0x42 {
-                gb.regs.cpu.mooneye_fail = true
+                regs.cpu.mooneye_fail = true
             }
         }
         let dst = (op >> 3) & 7
         let src = op & 7
-        let value = cpu_read_r(mut gb, rom, src, mut fb, mut audio)
-        cpu_write_r(mut gb, rom, dst, value, mut fb, mut audio)
+        let value = cpu_read_r(mut regs, mut mem, rom, src, mut fb, mut audio)
+        cpu_write_r(mut regs, mut mem, rom, dst, value, mut fb, mut audio)
         if src == 6 || dst == 6 {
             return 2
         }
@@ -452,8 +456,8 @@ priv fn cpu_mid(mut gb: Gb, rom: [u8], op: u8, mut fb: FrameSink, mut audio: Aud
     // 0x80..0xBF: ALU A,r8
     let kind = (op >> 3) & 7
     let src = op & 7
-    let value = cpu_read_r(mut gb, rom, src, mut fb, mut audio)
-    cpu_alu(mut gb.regs.cpu, kind, value)
+    let value = cpu_read_r(mut regs, mut mem, rom, src, mut fb, mut audio)
+    cpu_alu(mut regs.cpu, kind, value)
     if src == 6 {
         return 2
     }
@@ -470,45 +474,45 @@ priv fn cpu_sp_offset(mut cpu: CpuState, offset: u8) -> u16 {
 }
 
 @overflow(wrap)
-priv fn cpu_push(mut gb: Gb, rom: [u8], value: u16, mut fb: FrameSink, mut audio: AudioSink) {
+priv fn cpu_push(mut regs: GbRegs, mut mem: GbMem, rom: [u8], value: u16, mut fb: FrameSink, mut audio: AudioSink) {
     // The internal decrement cycle drives the pre-decrement SP as an IDU write.
-    let old_sp = gb.regs.cpu.sp
-    bus_oam_corrupt(mut gb, old_sp, 0)
-    bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
-    let high = gb.regs.cpu.sp - 1
-    gb.regs.cpu.sp = high
-    bus_write(mut gb, rom, high, (value >> 8).to_u8(), mut fb, mut audio)
-    gb.regs.cpu.sp = high - 1
-    bus_write(mut gb, rom, high - 1, (value & 255).to_u8(), mut fb, mut audio)
+    let old_sp = regs.cpu.sp
+    bus_oam_corrupt(mut regs, mut mem, old_sp, 0)
+    bus_tick_m_cycle_parts(mut regs, mut mem, rom, mut fb, mut audio)
+    let high = regs.cpu.sp - 1
+    regs.cpu.sp = high
+    bus_write_parts(mut regs, mut mem, rom, high, (value >> 8).to_u8(), mut fb, mut audio)
+    regs.cpu.sp = high - 1
+    bus_write_parts(mut regs, mut mem, rom, high - 1, (value & 255).to_u8(), mut fb, mut audio)
 }
 
 @overflow(wrap)
-priv fn cpu_pop(mut gb: Gb, rom: [u8], mut fb: FrameSink, mut audio: AudioSink) -> u16 {
-    let sp = gb.regs.cpu.sp
+priv fn cpu_pop(mut regs: GbRegs, mut mem: GbMem, rom: [u8], mut fb: FrameSink, mut audio: AudioSink) -> u16 {
+    let sp = regs.cpu.sp
     // SP increments alongside the low-byte read: combined IDU+read before the tick.
-    bus_oam_corrupt(mut gb, sp, 2)
-    let lo = bus_read(mut gb, rom, sp, mut fb, mut audio)
-    gb.regs.cpu.sp = sp + 1
-    let hi = bus_read(mut gb, rom, sp + 1, mut fb, mut audio)
-    gb.regs.cpu.sp = sp + 2
+    bus_oam_corrupt(mut regs, mut mem, sp, 2)
+    let lo = bus_read_parts(mut regs, mut mem, rom, sp, mut fb, mut audio)
+    regs.cpu.sp = sp + 1
+    let hi = bus_read_parts(mut regs, mut mem, rom, sp + 1, mut fb, mut audio)
+    regs.cpu.sp = sp + 2
     (hi.to_u16() << 8) | lo.to_u16()
 }
 
 @overflow(wrap)
-priv fn cpu_high(mut gb: Gb, rom: [u8], op: u8, mut fb: FrameSink, mut audio: AudioSink) -> u32 {
+priv fn cpu_high(mut regs: GbRegs, mut mem: GbMem, rom: [u8], op: u8, mut fb: FrameSink, mut audio: AudioSink) -> u32 {
     // Conditional RET spends its decision cycle even when not taken.
     let conditional = (op & 0xE7) == 0xC0
     if conditional || op == 0xC9 || op == 0xD9 {
         if conditional {
-            bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
-            if !cpu_cond(gb.regs.cpu, (op >> 3) & 3) { return 2 }
+            bus_tick_m_cycle_parts(mut regs, mut mem, rom, mut fb, mut audio)
+            if !cpu_cond(regs.cpu, (op >> 3) & 3) { return 2 }
         }
-        let target = cpu_pop(mut gb, rom, mut fb, mut audio)
-        bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
-        gb.regs.cpu.pc = target
+        let target = cpu_pop(mut regs, mut mem, rom, mut fb, mut audio)
+        bus_tick_m_cycle_parts(mut regs, mut mem, rom, mut fb, mut audio)
+        regs.cpu.pc = target
         if op == 0xD9 {
-            gb.regs.cpu.ime = true
-            gb.regs.cpu.ei_delay = 0
+            regs.cpu.ime = true
+            regs.cpu.ei_delay = 0
         }
         if conditional { return 5 }
         return 4
@@ -518,166 +522,166 @@ priv fn cpu_high(mut gb: Gb, rom: [u8], op: u8, mut fb: FrameSink, mut audio: Au
     if (op & 0xCF) == 0xC5 {
         let rp = (op >> 4) & 3
         let value = if rp == 3 {
-            (gb.regs.cpu.a.to_u16() << 8) | (gb.regs.cpu.f & 0xF0).to_u16()
+            (regs.cpu.a.to_u16() << 8) | (regs.cpu.f & 0xF0).to_u16()
         } else {
-            cpu_pair(gb.regs.cpu, rp)
+            cpu_pair(regs.cpu, rp)
         }
-        cpu_push(mut gb, rom, value, mut fb, mut audio)
+        cpu_push(mut regs, mut mem, rom, value, mut fb, mut audio)
         return 4
     }
 
     // 0xC1/0xD1/0xE1/0xF1 POP rr
     if (op & 0xCF) == 0xC1 {
         let rp = (op >> 4) & 3
-        let value = cpu_pop(mut gb, rom, mut fb, mut audio)
+        let value = cpu_pop(mut regs, mut mem, rom, mut fb, mut audio)
         if rp == 3 {
-            gb.regs.cpu.a = (value >> 8).to_u8()
-            gb.regs.cpu.f = (value & 0xF0).to_u8()
+            regs.cpu.a = (value >> 8).to_u8()
+            regs.cpu.f = (value & 0xF0).to_u8()
         } else {
-            cpu_set_pair(mut gb.regs.cpu, rp, value)
+            cpu_set_pair(mut regs.cpu, rp, value)
         }
         return 3
     }
 
     // 0xCD CALL a16 and 0xC4/0xCC/0xD4/0xDC CALL cc,a16
     if op == 0xCD || (op & 0xE7) == 0xC4 {
-        let addr = cpu_fetch16(mut gb, rom, mut fb, mut audio)
-        if op != 0xCD && !cpu_cond(gb.regs.cpu, (op >> 3) & 3) {
+        let addr = cpu_fetch16(mut regs, mut mem, rom, mut fb, mut audio)
+        if op != 0xCD && !cpu_cond(regs.cpu, (op >> 3) & 3) {
             return 3
         }
-        let value = gb.regs.cpu.pc
-        cpu_push(mut gb, rom, value, mut fb, mut audio)
-        gb.regs.cpu.pc = addr
+        let value = regs.cpu.pc
+        cpu_push(mut regs, mut mem, rom, value, mut fb, mut audio)
+        regs.cpu.pc = addr
         return 6
     }
 
     // 0xC3 JP a16 and 0xC2/0xCA/0xD2/0xDA JP cc,a16
     if op == 0xC3 || (op & 0xE7) == 0xC2 {
-        let addr = cpu_fetch16(mut gb, rom, mut fb, mut audio)
-        if op != 0xC3 && !cpu_cond(gb.regs.cpu, (op >> 3) & 3) {
+        let addr = cpu_fetch16(mut regs, mut mem, rom, mut fb, mut audio)
+        if op != 0xC3 && !cpu_cond(regs.cpu, (op >> 3) & 3) {
             return 3
         }
-        bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
-        gb.regs.cpu.pc = addr
+        bus_tick_m_cycle_parts(mut regs, mut mem, rom, mut fb, mut audio)
+        regs.cpu.pc = addr
         return 4
     }
 
     // 0xE9 JP HL
     if op == 0xE9 {
-        gb.regs.cpu.pc = cpu_pair(gb.regs.cpu, 2)
+        regs.cpu.pc = cpu_pair(regs.cpu, 2)
         return 1
     }
 
     // 0xC7/0xCF/0xD7/0xDF/0xE7/0xEF/0xF7/0xFF RST
     if (op & 0xC7) == 0xC7 {
-        let value = gb.regs.cpu.pc
-        cpu_push(mut gb, rom, value, mut fb, mut audio)
-        gb.regs.cpu.pc = (op & 0x38).to_u16()
+        let value = regs.cpu.pc
+        cpu_push(mut regs, mut mem, rom, value, mut fb, mut audio)
+        regs.cpu.pc = (op & 0x38).to_u16()
         return 4
     }
 
     // 0xC6/0xCE/0xD6/0xDE/0xE6/0xEE/0xF6/0xFE ALU A,d8
     if (op & 0xC7) == 0xC6 {
-        let value = cpu_fetch(mut gb, rom, mut fb, mut audio)
+        let value = cpu_fetch(mut regs, mut mem, rom, mut fb, mut audio)
         let kind = (op >> 3) & 7
-        cpu_alu(mut gb.regs.cpu, kind, value)
+        cpu_alu(mut regs.cpu, kind, value)
         return 2
     }
 
     // 0xE0 LDH (a8),A
     if op == 0xE0 {
-        let a8 = cpu_fetch(mut gb, rom, mut fb, mut audio)
+        let a8 = cpu_fetch(mut regs, mut mem, rom, mut fb, mut audio)
         let addr: u16 = 0xFF00 | a8.to_u16()
-        let a = gb.regs.cpu.a
-        bus_write(mut gb, rom, addr, a, mut fb, mut audio)
+        let a = regs.cpu.a
+        bus_write_parts(mut regs, mut mem, rom, addr, a, mut fb, mut audio)
         return 3
     }
 
     // 0xF0 LDH A,(a8)
     if op == 0xF0 {
-        let a8 = cpu_fetch(mut gb, rom, mut fb, mut audio)
+        let a8 = cpu_fetch(mut regs, mut mem, rom, mut fb, mut audio)
         let addr: u16 = 0xFF00 | a8.to_u16()
-        let value = bus_read(mut gb, rom, addr, mut fb, mut audio)
-        gb.regs.cpu.a = value
+        let value = bus_read_parts(mut regs, mut mem, rom, addr, mut fb, mut audio)
+        regs.cpu.a = value
         return 3
     }
 
     // 0xE2 LD (C),A
     if op == 0xE2 {
-        let addr: u16 = 0xFF00 | gb.regs.cpu.c.to_u16()
-        let a = gb.regs.cpu.a
-        bus_write(mut gb, rom, addr, a, mut fb, mut audio)
+        let addr: u16 = 0xFF00 | regs.cpu.c.to_u16()
+        let a = regs.cpu.a
+        bus_write_parts(mut regs, mut mem, rom, addr, a, mut fb, mut audio)
         return 2
     }
 
     // 0xF2 LD A,(C)
     if op == 0xF2 {
-        let addr: u16 = 0xFF00 | gb.regs.cpu.c.to_u16()
-        let value = bus_read(mut gb, rom, addr, mut fb, mut audio)
-        gb.regs.cpu.a = value
+        let addr: u16 = 0xFF00 | regs.cpu.c.to_u16()
+        let value = bus_read_parts(mut regs, mut mem, rom, addr, mut fb, mut audio)
+        regs.cpu.a = value
         return 2
     }
 
     // 0xEA LD (a16),A
     if op == 0xEA {
-        let addr = cpu_fetch16(mut gb, rom, mut fb, mut audio)
-        let a = gb.regs.cpu.a
-        bus_write(mut gb, rom, addr, a, mut fb, mut audio)
+        let addr = cpu_fetch16(mut regs, mut mem, rom, mut fb, mut audio)
+        let a = regs.cpu.a
+        bus_write_parts(mut regs, mut mem, rom, addr, a, mut fb, mut audio)
         return 4
     }
 
     // 0xFA LD A,(a16)
     if op == 0xFA {
-        let addr = cpu_fetch16(mut gb, rom, mut fb, mut audio)
-        let value = bus_read(mut gb, rom, addr, mut fb, mut audio)
-        gb.regs.cpu.a = value
+        let addr = cpu_fetch16(mut regs, mut mem, rom, mut fb, mut audio)
+        let value = bus_read_parts(mut regs, mut mem, rom, addr, mut fb, mut audio)
+        regs.cpu.a = value
         return 4
     }
 
     // 0xE8 ADD SP,e8
     if op == 0xE8 {
-        let offset = cpu_fetch(mut gb, rom, mut fb, mut audio)
-        let value = cpu_sp_offset(mut gb.regs.cpu, offset)
-        bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
-        bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
-        gb.regs.cpu.sp = value
+        let offset = cpu_fetch(mut regs, mut mem, rom, mut fb, mut audio)
+        let value = cpu_sp_offset(mut regs.cpu, offset)
+        bus_tick_m_cycle_parts(mut regs, mut mem, rom, mut fb, mut audio)
+        bus_tick_m_cycle_parts(mut regs, mut mem, rom, mut fb, mut audio)
+        regs.cpu.sp = value
         return 4
     }
 
     // 0xF8 LD HL,SP+e8
     if op == 0xF8 {
-        let offset = cpu_fetch(mut gb, rom, mut fb, mut audio)
-        let value = cpu_sp_offset(mut gb.regs.cpu, offset)
-        bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
-        cpu_set_pair(mut gb.regs.cpu, 2, value)
+        let offset = cpu_fetch(mut regs, mut mem, rom, mut fb, mut audio)
+        let value = cpu_sp_offset(mut regs.cpu, offset)
+        bus_tick_m_cycle_parts(mut regs, mut mem, rom, mut fb, mut audio)
+        cpu_set_pair(mut regs.cpu, 2, value)
         return 3
     }
 
     // 0xF9 LD SP,HL
     if op == 0xF9 {
-        let hl = cpu_pair(gb.regs.cpu, 2)
-        bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
-        gb.regs.cpu.sp = hl
+        let hl = cpu_pair(regs.cpu, 2)
+        bus_tick_m_cycle_parts(mut regs, mut mem, rom, mut fb, mut audio)
+        regs.cpu.sp = hl
         return 2
     }
 
     // 0xCB prefix
     if op == 0xCB {
-        let cbop = cpu_fetch(mut gb, rom, mut fb, mut audio)
-        return cpu_cb(mut gb, rom, cbop, mut fb, mut audio)
+        let cbop = cpu_fetch(mut regs, mut mem, rom, mut fb, mut audio)
+        return cpu_cb(mut regs, mut mem, rom, cbop, mut fb, mut audio)
     }
 
     // 0xF3 DI
     if op == 0xF3 {
-        gb.regs.cpu.ime = false
-        gb.regs.cpu.ei_delay = 0
+        regs.cpu.ime = false
+        regs.cpu.ei_delay = 0
         return 1
     }
 
     // 0xFB EI: delay IME enable; preserve an already-pending delay of 1
     if op == 0xFB {
-        if gb.regs.cpu.ei_delay != 1 {
-            gb.regs.cpu.ei_delay = 2
+        if regs.cpu.ei_delay != 1 {
+            regs.cpu.ei_delay = 2
         }
         return 1
     }
@@ -704,21 +708,21 @@ priv fn cpu_rotate(mut cpu: CpuState, kind: u8, value: u8) -> u8 {
     result
 }
 
-priv fn cpu_cb(mut gb: Gb, rom: [u8], op: u8, mut fb: FrameSink, mut audio: AudioSink) -> u32 {
+priv fn cpu_cb(mut regs: GbRegs, mut mem: GbMem, rom: [u8], op: u8, mut fb: FrameSink, mut audio: AudioSink) -> u32 {
     let group = op >> 6
     let bit_index = (op >> 3) & 7
     let reg_index = op & 7
-    let value = cpu_read_r(mut gb, rom, reg_index, mut fb, mut audio)
+    let value = cpu_read_r(mut regs, mut mem, rom, reg_index, mut fb, mut audio)
     if group == 0 {
-        let rotated = cpu_rotate(mut gb.regs.cpu, bit_index, value)
-        cpu_write_r(mut gb, rom, reg_index, rotated, mut fb, mut audio)
+        let rotated = cpu_rotate(mut regs.cpu, bit_index, value)
+        cpu_write_r(mut regs, mut mem, rom, reg_index, rotated, mut fb, mut audio)
         if reg_index == 6 { return 4 }
         return 2
     }
     if group == 1 {
         let mask: u8 = 1 << bit_index
-        let old_carry = (gb.regs.cpu.f & FLAG_C) != 0
-        gb.regs.cpu.f = cpu_flags((value & mask) == 0, false, true, old_carry)
+        let old_carry = (regs.cpu.f & FLAG_C) != 0
+        regs.cpu.f = cpu_flags((value & mask) == 0, false, true, old_carry)
         if reg_index == 6 { return 3 }
         return 2
     }
@@ -728,7 +732,7 @@ priv fn cpu_cb(mut gb: Gb, rom: [u8], op: u8, mut fb: FrameSink, mut audio: Audi
     } else {
         value | mask
     }
-    cpu_write_r(mut gb, rom, reg_index, updated, mut fb, mut audio)
+    cpu_write_r(mut regs, mut mem, rom, reg_index, updated, mut fb, mut audio)
     if reg_index == 6 { return 4 }
     2
 }

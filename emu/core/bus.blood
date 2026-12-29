@@ -4,30 +4,32 @@ namespace gb_core
 // WRAM banking helpers (0xC000..0xDFFF and Echo 0xE000..0xFDFF)
 // ============================================================================
 
-priv fn bus_map_read_wram(gb: Gb, addr: u16) -> u8 {
+@inline(always)
+priv fn bus_map_read_wram(regs: GbRegs, mem: GbMem, addr: u16) -> u8 {
     if addr < 0xD000 {
-        return gb.mem.wram[(addr - 0xC000).to_u64()]
+        return mem.wram[(addr - 0xC000).to_u64()]
     }
-    if gb.regs.bus.model == MODEL_CGB {
-        let bank: u64 = gb.regs.bus.wram_bank.to_u64()
+    if regs.bus.model == MODEL_CGB {
+        let bank: u64 = regs.bus.wram_bank.to_u64()
         let b: u64 = if bank == 0 { 1 } else { bank }
-        return gb.mem.wram[b * 0x1000 + (addr - 0xD000).to_u64()]
+        return mem.wram[b * 0x1000 + (addr - 0xD000).to_u64()]
     }
-    gb.mem.wram[0x1000 + (addr - 0xD000).to_u64()]
+    mem.wram[0x1000 + (addr - 0xD000).to_u64()]
 }
 
-priv fn bus_map_write_wram(mut gb: Gb, addr: u16, val: u8) {
+@inline(always)
+priv fn bus_map_write_wram(mut regs: GbRegs, mut mem: GbMem, addr: u16, val: u8) {
     if addr < 0xD000 {
-        gb.mem.wram[(addr - 0xC000).to_u64()] = val
+        mem.wram[(addr - 0xC000).to_u64()] = val
         return
     }
-    if gb.regs.bus.model == MODEL_CGB {
-        let bank: u64 = gb.regs.bus.wram_bank.to_u64()
+    if regs.bus.model == MODEL_CGB {
+        let bank: u64 = regs.bus.wram_bank.to_u64()
         let b: u64 = if bank == 0 { 1 } else { bank }
-        gb.mem.wram[b * 0x1000 + (addr - 0xD000).to_u64()] = val
+        mem.wram[b * 0x1000 + (addr - 0xD000).to_u64()] = val
         return
     }
-    gb.mem.wram[0x1000 + (addr - 0xD000).to_u64()] = val
+    mem.wram[0x1000 + (addr - 0xD000).to_u64()] = val
 }
 
 pub fn bus_serial_len(gb: Gb) -> u64 {
@@ -153,27 +155,27 @@ priv fn bus_oam_dma_read(bus: BusState) -> u8 {
 // M2..M161: copy bytes 0..159 (OAM blocked).
 // M162: byte == 160 -> oam_dma_active = false (OAM accessible).
 @overflow(wrap)
-priv fn bus_tick_oam_dma(mut gb: Gb, rom: [u8]) {
-    if gb.regs.bus.oam_dma_pending {
-        if gb.regs.bus.oam_dma_pending_delay > 0 {
-            gb.regs.bus.oam_dma_pending_delay = gb.regs.bus.oam_dma_pending_delay - 1
+priv fn bus_tick_oam_dma(mut regs: GbRegs, mut mem: GbMem, rom: [u8]) {
+    if regs.bus.oam_dma_pending {
+        if regs.bus.oam_dma_pending_delay > 0 {
+            regs.bus.oam_dma_pending_delay = regs.bus.oam_dma_pending_delay - 1
         }
-        if gb.regs.bus.oam_dma_pending_delay == 0 {
-            gb.regs.bus.oam_dma_src = gb.regs.bus.oam_dma_pending_src
-            gb.regs.bus.oam_dma_byte = 0
-            gb.regs.bus.oam_dma_active = true
-            gb.regs.bus.oam_dma_pending = false
+        if regs.bus.oam_dma_pending_delay == 0 {
+            regs.bus.oam_dma_src = regs.bus.oam_dma_pending_src
+            regs.bus.oam_dma_byte = 0
+            regs.bus.oam_dma_active = true
+            regs.bus.oam_dma_pending = false
         }
     }
-    if gb.regs.bus.oam_dma_active {
-        let byte: u8 = gb.regs.bus.oam_dma_byte
+    if regs.bus.oam_dma_active {
+        let byte: u8 = regs.bus.oam_dma_byte
         if byte < 160 {
-            let addr: u16 = gb.regs.bus.oam_dma_src + byte.to_u16()
-            let value: u8 = bus_peek_dma(gb, rom, addr)
-            gb.mem.oam[byte.to_u64()] = value
-            gb.regs.bus.oam_dma_byte = byte + 1
+            let addr: u16 = regs.bus.oam_dma_src + byte.to_u16()
+            let value: u8 = bus_peek_dma(regs, mem, rom, addr)
+            mem.oam[byte.to_u64()] = value
+            regs.bus.oam_dma_byte = byte + 1
         } else {
-            gb.regs.bus.oam_dma_active = false
+            regs.bus.oam_dma_active = false
         }
     }
 }
@@ -182,53 +184,53 @@ priv fn bus_tick_oam_dma(mut gb: Gb, rom: [u8]) {
 // CGB VRAM DMA: GDMA / HDMA (0xFF51..0xFF55, Trap #20)
 // ============================================================================
 
-priv fn bus_vdma_source_read(gb: Gb, rom: [u8], addr: u16) -> u8 {
+priv fn bus_vdma_source_read(regs: GbRegs, mem: GbMem, rom: [u8], addr: u16) -> u8 {
     if addr >= 0x8000 && addr <= 0x9FFF { return 0xFF }
-    bus_peek_dma(gb, rom, addr)
+    bus_peek_dma(regs, mem, rom, addr)
 }
 
 @overflow(wrap)
-priv fn bus_vdma_copy_block(mut gb: Gb, rom: [u8]) {
-    let src_base: u16 = gb.regs.bus.hdma_src
-    let dst_base: u16 = gb.regs.bus.hdma_dst & 0x1FFF
-    let bank_off: u64 = gb.regs.bus.vram_bank.to_u64() * 0x2000
+priv fn bus_vdma_copy_block(mut regs: GbRegs, mut mem: GbMem, rom: [u8]) {
+    let src_base: u16 = regs.bus.hdma_src
+    let dst_base: u16 = regs.bus.hdma_dst & 0x1FFF
+    let bank_off: u64 = regs.bus.vram_bank.to_u64() * 0x2000
     let i: u16 = 0
     while i < 16 {
         let src_addr: u16 = src_base + i
-        let value: u8 = bus_vdma_source_read(gb, rom, src_addr)
+        let value: u8 = bus_vdma_source_read(regs, mem, rom, src_addr)
         let dst_off: u16 = (dst_base + i) & 0x1FFF
-        gb.mem.vram[bank_off + dst_off.to_u64()] = value
+        mem.vram[bank_off + dst_off.to_u64()] = value
         i = i + 1
     }
-    gb.regs.bus.hdma_src = src_base + 16
-    gb.regs.bus.hdma_dst = (gb.regs.bus.hdma_dst & 0xFFF0) + 16
+    regs.bus.hdma_src = src_base + 16
+    regs.bus.hdma_dst = (regs.bus.hdma_dst & 0xFFF0) + 16
 }
 
 @overflow(wrap)
-priv fn bus_vdma_tick_block(mut gb: Gb, rom: [u8], mut fb: FrameSink, mut audio: AudioSink) {
-    let cycles: u16 = if gb.regs.cpu.double_speed { 16 } else { 8 }
+priv fn bus_vdma_tick_block(mut regs: GbRegs, mut mem: GbMem, rom: [u8], mut fb: FrameSink, mut audio: AudioSink) {
+    let cycles: u16 = if regs.cpu.double_speed { 16 } else { 8 }
     let k: u16 = 0
     while k < cycles {
-        bus_tick_m_cycle_inner(mut gb, rom, mut fb, mut audio, false)
+        bus_tick_m_cycle_inner(mut regs, mut mem, rom, mut fb, mut audio, false)
         k = k + 1
     }
 }
 
 @overflow(wrap)
-priv fn bus_hdma_transfer_block(mut gb: Gb, rom: [u8], mut fb: FrameSink, mut audio: AudioSink) {
-    if !gb.regs.bus.hdma_active { return }
-    bus_vdma_copy_block(mut gb, rom)
-    bus_vdma_tick_block(mut gb, rom, mut fb, mut audio)
-    let dst_overflow: bool = gb.regs.bus.hdma_dst == 0
-    if gb.regs.bus.hdma_remaining == 0 {
-        gb.regs.bus.hdma_active = false
-        gb.regs.bus.hdma_hblank_done = false
-        gb.regs.bus.hdma_remaining = 0xFF
+priv fn bus_hdma_transfer_block(mut regs: GbRegs, mut mem: GbMem, rom: [u8], mut fb: FrameSink, mut audio: AudioSink) {
+    if !regs.bus.hdma_active { return }
+    bus_vdma_copy_block(mut regs, mut mem, rom)
+    bus_vdma_tick_block(mut regs, mut mem, rom, mut fb, mut audio)
+    let dst_overflow: bool = regs.bus.hdma_dst == 0
+    if regs.bus.hdma_remaining == 0 {
+        regs.bus.hdma_active = false
+        regs.bus.hdma_hblank_done = false
+        regs.bus.hdma_remaining = 0xFF
     } else {
-        gb.regs.bus.hdma_remaining = gb.regs.bus.hdma_remaining - 1
+        regs.bus.hdma_remaining = regs.bus.hdma_remaining - 1
         if dst_overflow {
-            gb.regs.bus.hdma_active = false
-            gb.regs.bus.hdma_hblank_done = false
+            regs.bus.hdma_active = false
+            regs.bus.hdma_hblank_done = false
         }
     }
 }
@@ -248,49 +250,49 @@ priv fn bus_hdma_read(bus: BusState, addr: u16) -> u8 {
 }
 
 @overflow(wrap)
-priv fn bus_hdma_write(mut gb: Gb, rom: [u8], addr: u16, val: u8, mut fb: FrameSink, mut audio: AudioSink) {
-    if gb.regs.bus.model != MODEL_CGB { return }
+priv fn bus_hdma_write(mut regs: GbRegs, mut mem: GbMem, rom: [u8], addr: u16, val: u8, mut fb: FrameSink, mut audio: AudioSink) {
+    if regs.bus.model != MODEL_CGB { return }
     if addr == 0xFF51 {
-        gb.regs.bus.hdma_src = (val.to_u16() << 8) | (gb.regs.bus.hdma_src & 0x00F0)
+        regs.bus.hdma_src = (val.to_u16() << 8) | (regs.bus.hdma_src & 0x00F0)
         return
     }
     if addr == 0xFF52 {
-        gb.regs.bus.hdma_src = (gb.regs.bus.hdma_src & 0xFF00) | (val.to_u16() & 0x00F0)
+        regs.bus.hdma_src = (regs.bus.hdma_src & 0xFF00) | (val.to_u16() & 0x00F0)
         return
     }
     if addr == 0xFF53 {
-        gb.regs.bus.hdma_dst = (val.to_u16() << 8) | (gb.regs.bus.hdma_dst & 0x00F0)
+        regs.bus.hdma_dst = (val.to_u16() << 8) | (regs.bus.hdma_dst & 0x00F0)
         return
     }
     if addr == 0xFF54 {
-        gb.regs.bus.hdma_dst = (gb.regs.bus.hdma_dst & 0xFF00) | (val.to_u16() & 0x00F0)
+        regs.bus.hdma_dst = (regs.bus.hdma_dst & 0xFF00) | (val.to_u16() & 0x00F0)
         return
     }
     if addr != 0xFF55 { return }
 
     if (val & 0x80) == 0 {
-        if gb.regs.bus.hdma_active {
-            gb.regs.bus.hdma_active = false
-            gb.regs.bus.hdma_hblank_done = false
+        if regs.bus.hdma_active {
+            regs.bus.hdma_active = false
+            regs.bus.hdma_hblank_done = false
             return
         }
-        gb.regs.bus.hdma_mode = 0
-        gb.regs.bus.hdma_hblank_done = false
-        gb.regs.bus.hdma_remaining = val & 0x7F
-        gb.regs.bus.hdma_active = true
-        while gb.regs.bus.hdma_active {
-            bus_hdma_transfer_block(mut gb, rom, mut fb, mut audio)
+        regs.bus.hdma_mode = 0
+        regs.bus.hdma_hblank_done = false
+        regs.bus.hdma_remaining = val & 0x7F
+        regs.bus.hdma_active = true
+        while regs.bus.hdma_active {
+            bus_hdma_transfer_block(mut regs, mut mem, rom, mut fb, mut audio)
         }
-        gb.regs.bus.hdma_hblank_done = false
+        regs.bus.hdma_hblank_done = false
         return
     }
 
-    gb.regs.bus.hdma_active = true
-    gb.regs.bus.hdma_mode = 1
-    gb.regs.bus.hdma_remaining = val & 0x7F
-    gb.regs.bus.hdma_hblank_done = false
-    if (gb.regs.ppu.lcdc & 0x80) == 0 || (gb.regs.ppu.mode == 0 && gb.regs.ppu.ly < VISIBLE_LINES) {
-        bus_hdma_transfer_block(mut gb, rom, mut fb, mut audio)
+    regs.bus.hdma_active = true
+    regs.bus.hdma_mode = 1
+    regs.bus.hdma_remaining = val & 0x7F
+    regs.bus.hdma_hblank_done = false
+    if (regs.ppu.lcdc & 0x80) == 0 || (regs.ppu.mode == 0 && regs.ppu.ly < VISIBLE_LINES) {
+        bus_hdma_transfer_block(mut regs, mut mem, rom, mut fb, mut audio)
     }
 }
 
@@ -298,150 +300,150 @@ priv fn bus_hdma_write(mut gb: Gb, rom: [u8], addr: u16, val: u8, mut fb: FrameS
 // HWIO Registers (0xFF00..0xFF7F)
 // ============================================================================
 
-priv fn bus_hwio_read(gb: Gb, addr: u16) -> u8 {
-    let model: HwModel = gb.regs.bus.model
-    if addr == 0xFF00 { return bus_joyp_read(gb.regs.bus) }
-    if addr == 0xFF01 { return gb.regs.bus.sb }
-    if addr == 0xFF02 { return gb.regs.bus.sc }
-    if addr >= 0xFF04 && addr <= 0xFF07 { return timer_read(gb.regs.timer, addr) }
-    if addr == 0xFF0F { return (gb.regs.bus.if_reg & 0x1F) | 0xE0 }
+priv fn bus_hwio_read(regs: GbRegs, mem: GbMem, addr: u16) -> u8 {
+    let model: HwModel = regs.bus.model
+    if addr == 0xFF00 { return bus_joyp_read(regs.bus) }
+    if addr == 0xFF01 { return regs.bus.sb }
+    if addr == 0xFF02 { return regs.bus.sc }
+    if addr >= 0xFF04 && addr <= 0xFF07 { return timer_read(regs.timer, addr) }
+    if addr == 0xFF0F { return (regs.bus.if_reg & 0x1F) | 0xE0 }
     if (addr >= 0xFF10 && addr <= 0xFF3F) || addr == 0xFF76 || addr == 0xFF77 {
-        return apu_read(gb.regs.apu, gb.mem, model, addr)
+        return apu_read(regs.apu, mem, model, addr)
     }
     if addr >= 0xFF40 && addr <= 0xFF4B {
-        if addr == 0xFF46 { return bus_oam_dma_read(gb.regs.bus) }
-        return ppu_read(gb.regs.ppu, gb.mem, model, addr)
+        if addr == 0xFF46 { return bus_oam_dma_read(regs.bus) }
+        return ppu_read(regs.ppu, mem, model, addr)
     }
     if addr == 0xFF4D {
         if model != MODEL_CGB { return 0xFF }
-        let armed: u8 = if gb.regs.cpu.speed_switch_armed { 1 } else { 0 }
-        let speed: u8 = if gb.regs.cpu.double_speed { 0x80 } else { 0 }
+        let armed: u8 = if regs.cpu.speed_switch_armed { 1 } else { 0 }
+        let speed: u8 = if regs.cpu.double_speed { 0x80 } else { 0 }
         return 0x7E | armed | speed
     }
     if addr == 0xFF4F {
         if model == MODEL_DMG { return 0xFF }
-        if model == MODEL_CGB { return 0xFE | gb.regs.bus.vram_bank }
+        if model == MODEL_CGB { return 0xFE | regs.bus.vram_bank }
         return 0xFE
     }
     if addr >= 0xFF51 && addr <= 0xFF55 {
-        return bus_hdma_read(gb.regs.bus, addr)
+        return bus_hdma_read(regs.bus, addr)
     }
     if addr == 0xFF56 {
         if model != MODEL_CGB { return 0xFF }
-        return 0x3E | (gb.regs.bus.cgb_rp & 0xC1)
+        return 0x3E | (regs.bus.cgb_rp & 0xC1)
     }
     if addr >= 0xFF68 && addr <= 0xFF6C {
-        return ppu_read(gb.regs.ppu, gb.mem, model, addr)
+        return ppu_read(regs.ppu, mem, model, addr)
     }
     if addr == 0xFF70 {
         if model != MODEL_CGB { return 0xFF }
-        return 0xF8 | gb.regs.bus.wram_bank
+        return 0xF8 | regs.bus.wram_bank
     }
     if addr == 0xFF72 {
         if model == MODEL_DMG { return 0xFF }
-        return gb.regs.bus.cgb_ff72
+        return regs.bus.cgb_ff72
     }
     if addr == 0xFF73 {
         if model == MODEL_DMG { return 0xFF }
-        return gb.regs.bus.cgb_ff73
+        return regs.bus.cgb_ff73
     }
     if addr == 0xFF74 {
         if model != MODEL_CGB { return 0xFF }
-        return gb.regs.bus.cgb_ff74
+        return regs.bus.cgb_ff74
     }
     if addr == 0xFF75 {
         if model == MODEL_DMG { return 0xFF }
-        return 0x8F | (gb.regs.bus.cgb_ff75 & 0x70)
+        return 0x8F | (regs.bus.cgb_ff75 & 0x70)
     }
     0xFF
 }
 
-priv fn bus_hwio_write(mut gb: Gb, rom: [u8], addr: u16, val: u8, mut fb: FrameSink, mut audio: AudioSink) {
-    let model: HwModel = gb.regs.bus.model
+priv fn bus_hwio_write(mut regs: GbRegs, mut mem: GbMem, rom: [u8], addr: u16, val: u8, mut fb: FrameSink, mut audio: AudioSink) {
+    let model: HwModel = regs.bus.model
     if addr == 0xFF00 {
-        bus_joyp_write(mut gb.regs.bus, val)
+        bus_joyp_write(mut regs.bus, val)
         return
     }
     if addr == 0xFF01 {
-        gb.regs.bus.sb = val
+        regs.bus.sb = val
         return
     }
     if addr == 0xFF02 {
-        bus_serial_sc_write(mut gb.regs.bus, mut gb.mem, val)
+        bus_serial_sc_write(mut regs.bus, mut mem, val)
         return
     }
     if addr >= 0xFF04 && addr <= 0xFF07 {
-        let ds: bool = gb.regs.cpu.double_speed
-        let clock_apu: bool = timer_bus_write(mut gb.regs.timer, mut gb.regs.bus, ds, addr, val)
+        let ds: bool = regs.cpu.double_speed
+        let clock_apu: bool = timer_bus_write(mut regs.timer, mut regs.bus, ds, addr, val)
         if clock_apu {
-            apu_clock_frame_sequencer(mut gb.regs.apu)
+            apu_clock_frame_sequencer(mut regs.apu)
         }
         return
     }
     if addr == 0xFF0F {
-        gb.regs.bus.if_reg = (val & 0x1F) | 0xE0
+        regs.bus.if_reg = (val & 0x1F) | 0xE0
         return
     }
     if addr >= 0xFF10 && addr <= 0xFF3F {
-        apu_write(mut gb.regs.apu, mut gb.mem, model, addr, val)
+        apu_write(mut regs.apu, mut mem, model, addr, val)
         return
     }
     if addr >= 0xFF40 && addr <= 0xFF4B {
         if addr == 0xFF46 {
-            bus_start_oam_dma(mut gb.regs.bus, val)
+            bus_start_oam_dma(mut regs.bus, val)
             return
         }
-        ppu_write(mut gb.regs.ppu, mut gb.regs.bus, mut gb.mem, model, addr, val)
+        ppu_write(mut regs.ppu, mut regs.bus, mut mem, model, addr, val)
         return
     }
     if addr == 0xFF4D {
         if model == MODEL_CGB {
-            gb.regs.cpu.speed_switch_armed = (val & 1) != 0
+            regs.cpu.speed_switch_armed = (val & 1) != 0
         }
         return
     }
     if addr == 0xFF4F {
         if model == MODEL_CGB {
-            gb.regs.bus.vram_bank = VramBank(val & 1)
+            regs.bus.vram_bank = VramBank(val & 1)
         }
         return
     }
     if addr >= 0xFF51 && addr <= 0xFF55 {
-        bus_hdma_write(mut gb, rom, addr, val, mut fb, mut audio)
+        bus_hdma_write(mut regs, mut mem, rom, addr, val, mut fb, mut audio)
         return
     }
     if addr == 0xFF56 {
         if model == MODEL_CGB {
-            gb.regs.bus.cgb_rp = val & 0xC1
+            regs.bus.cgb_rp = val & 0xC1
         }
         return
     }
     if addr >= 0xFF68 && addr <= 0xFF6C {
-        ppu_write(mut gb.regs.ppu, mut gb.regs.bus, mut gb.mem, model, addr, val)
+        ppu_write(mut regs.ppu, mut regs.bus, mut mem, model, addr, val)
         return
     }
     if addr == 0xFF70 {
         if model == MODEL_CGB {
             let raw: u8 = val & 7
             let bank: u8 = if raw == 0 { 1 } else { raw }
-            gb.regs.bus.wram_bank = WramBank(bank)
+            regs.bus.wram_bank = WramBank(bank)
         }
         return
     }
     if addr == 0xFF72 {
-        if model != MODEL_DMG { gb.regs.bus.cgb_ff72 = val }
+        if model != MODEL_DMG { regs.bus.cgb_ff72 = val }
         return
     }
     if addr == 0xFF73 {
-        if model != MODEL_DMG { gb.regs.bus.cgb_ff73 = val }
+        if model != MODEL_DMG { regs.bus.cgb_ff73 = val }
         return
     }
     if addr == 0xFF74 {
-        if model == MODEL_CGB { gb.regs.bus.cgb_ff74 = val }
+        if model == MODEL_CGB { regs.bus.cgb_ff74 = val }
         return
     }
     if addr == 0xFF75 {
-        if model != MODEL_DMG { gb.regs.bus.cgb_ff75 = val & 0x70 }
+        if model != MODEL_DMG { regs.bus.cgb_ff75 = val & 0x70 }
         return
     }
 }
@@ -450,10 +452,10 @@ priv fn bus_hwio_write(mut gb: Gb, rom: [u8], addr: u16, val: u8, mut fb: FrameS
 // Memory Map: Raw Peek, DMA Peek, Access-Controlled Read & Write
 // ============================================================================
 
-priv fn bus_vram_is_locked(gb: Gb, write: bool) -> bool {
-    let p = gb.regs.ppu
+priv fn bus_vram_is_locked(regs: GbRegs, write: bool) -> bool {
+    let p = regs.ppu
     if (p.lcdc & 0x80) == 0 { return false }
-    if gb.regs.bus.model != MODEL_DMG { return p.mode == 3 }
+    if regs.bus.model != MODEL_DMG { return p.mode == 3 }
     if p.mode == 0 { return p.dot.to_u32() == 80 + p.mode3_len.to_u32() }
     if p.mode != 3 { return false }
     // Transfer entry admits writes, and reads only on the LCD startup line.
@@ -461,158 +463,171 @@ priv fn bus_vram_is_locked(gb: Gb, write: bool) -> bool {
     true
 }
 
-priv fn bus_oam_is_locked(gb: Gb, write: bool) -> bool {
-    if gb.regs.bus.oam_dma_active { return true }
-    let dmg: bool = gb.regs.bus.model == MODEL_DMG
-    let lcd_on: bool = (gb.regs.ppu.lcdc & 0x80) != 0
+priv fn bus_oam_is_locked(regs: GbRegs, write: bool) -> bool {
+    if regs.bus.oam_dma_active { return true }
+    let dmg: bool = regs.bus.model == MODEL_DMG
+    let lcd_on: bool = (regs.ppu.lcdc & 0x80) != 0
     // DMG keeps OAM locked through the mode 0 entry dot, then unlocks it.
-    if dmg && lcd_on && gb.regs.ppu.mode == 0 && gb.regs.ppu.dot.to_u32() <= 80 + gb.regs.ppu.mode3_len.to_u32() { return true }
+    if dmg && lcd_on && regs.ppu.mode == 0 && regs.ppu.dot.to_u32() <= 80 + regs.ppu.mode3_len.to_u32() { return true }
     if dmg {
         // The first line after LCD enable lets OAM through dot 80 inclusive.
-        if gb.regs.ppu.lcd_just_enabled && gb.regs.ppu.phys_line == 0 && gb.regs.ppu.dot <= 80 { return false }
+        if regs.ppu.lcd_just_enabled && regs.ppu.phys_line == 0 && regs.ppu.dot <= 80 { return false }
         // On normal lines OAM writes are also accepted at mode 2 dot 0 and
         // mode 3 entry dot 80, while reads stay blocked at both edges.
-        if write && (gb.regs.ppu.dot == 0 || gb.regs.ppu.dot == 80) { return false }
+        if write && (regs.ppu.dot == 0 || regs.ppu.dot == 80) { return false }
     }
-    lcd_on && (gb.regs.ppu.mode == 2 || gb.regs.ppu.mode == 3)
+    lcd_on && (regs.ppu.mode == 2 || regs.ppu.mode == 3)
 }
 
-priv fn bus_peek_raw(gb: Gb, rom: [u8], addr: u16) -> u8 {
+priv fn bus_peek_raw(regs: GbRegs, mem: GbMem, rom: [u8], addr: u16) -> u8 {
     if addr < 0x8000 {
-        return mbc_read_rom(gb.regs.mbc, rom, addr)
+        return mbc_read_rom(regs.mbc, rom, addr)
     }
     if addr < 0xA000 {
         let off: u64 = (addr - 0x8000).to_u64()
-        let bank: u64 = gb.regs.bus.vram_bank.to_u64()
-        return gb.mem.vram[bank * 0x2000 + off]
+        let bank: u64 = regs.bus.vram_bank.to_u64()
+        return mem.vram[bank * 0x2000 + off]
     }
     if addr < 0xC000 {
-        if gb.regs.bus.blargg_sram_snoop && !gb.regs.mbc.has_ram {
-            return gb.mem.sram[(addr - 0xA000).to_u64()]
+        if regs.bus.blargg_sram_snoop && !regs.mbc.has_ram {
+            return mem.sram[(addr - 0xA000).to_u64()]
         }
-        return mbc_read_sram(gb.regs.mbc, gb.mem, addr)
+        return mbc_read_sram(regs.mbc, mem, addr)
     }
     if addr < 0xE000 {
-        return bus_map_read_wram(gb, addr)
+        return bus_map_read_wram(regs, mem, addr)
     }
     if addr < 0xFE00 {
-        return bus_map_read_wram(gb, addr - 0x2000)
+        return bus_map_read_wram(regs, mem, addr - 0x2000)
     }
     if addr < 0xFF00 {
         if addr < 0xFEA0 {
-            return gb.mem.oam[(addr - 0xFE00).to_u64()]
+            return mem.oam[(addr - 0xFE00).to_u64()]
         }
-        if gb.regs.bus.model == MODEL_DMG { return 0x00 }
+        if regs.bus.model == MODEL_DMG { return 0x00 }
         return 0xFF
     }
     if addr < 0xFF80 {
-        return bus_hwio_read(gb, addr)
+        return bus_hwio_read(regs, mem, addr)
     }
     if addr < 0xFFFF {
-        return gb.mem.hram[(addr - 0xFF80).to_u64()]
+        return mem.hram[(addr - 0xFF80).to_u64()]
     }
-    gb.regs.bus.ie_reg
+    regs.bus.ie_reg
 }
 
 pub fn bus_peek(gb: Gb, rom: [u8], addr: u16) -> u8 {
-    bus_peek_raw(gb, rom, addr)
+    bus_peek_parts(gb.regs, gb.mem, rom, addr)
+}
+
+pub fn bus_peek_parts(regs: GbRegs, mem: GbMem, rom: [u8], addr: u16) -> u8 {
+    bus_peek_raw(regs, mem, rom, addr)
 }
 
 @overflow(wrap)
-priv fn bus_peek_dma(gb: Gb, rom: [u8], addr: u16) -> u8 {
+priv fn bus_peek_dma(regs: GbRegs, mem: GbMem, rom: [u8], addr: u16) -> u8 {
     if addr >= 0xE000 {
-        return bus_peek_raw(gb, rom, addr - 0x2000)
+        return bus_peek_raw(regs, mem, rom, addr - 0x2000)
     }
-    bus_peek_raw(gb, rom, addr)
+    bus_peek_raw(regs, mem, rom, addr)
 }
 
-priv fn bus_dmg_dma_blocks(gb: Gb, addr: u16) -> bool {
-    if gb.regs.bus.model != MODEL_DMG || !gb.regs.bus.oam_dma_active { return false }
+priv fn bus_dmg_dma_blocks(regs: GbRegs, addr: u16) -> bool {
+    if regs.bus.model != MODEL_DMG || !regs.bus.oam_dma_active { return false }
     if addr >= 0xFF00 { return false }
-    let src: u16 = gb.regs.bus.oam_dma_src
+    let src: u16 = regs.bus.oam_dma_src
     if src >= 0x8000 && src < 0xA000 {
         return addr >= 0x8000 && addr < 0xA000
     }
     true
 }
 
-priv fn bus_read_raw(gb: Gb, rom: [u8], addr: u16) -> u8 {
-    if bus_dmg_dma_blocks(gb, addr) {
+@inline(always)
+priv fn bus_read_raw(regs: GbRegs, mem: GbMem, rom: [u8], addr: u16) -> u8 {
+    if bus_dmg_dma_blocks(regs, addr) {
         return 0xFF
     }
-    if addr >= 0x8000 && addr < 0xA000 && bus_vram_is_locked(gb, false) { return 0xFF }
+    if addr < 0x8000 { return mbc_read_rom(regs.mbc, rom, addr) }
+    if addr >= 0xC000 && addr < 0xE000 { return bus_map_read_wram(regs, mem, addr) }
+    if addr >= 0xFF80 && addr < 0xFFFF { return mem.hram[(addr - 0xFF80).to_u64()] }
+    if addr >= 0x8000 && addr < 0xA000 && bus_vram_is_locked(regs, false) { return 0xFF }
     if addr >= 0xFE00 && addr < 0xFF00 {
-        if bus_oam_is_locked(gb, false) {
+        if bus_oam_is_locked(regs, false) {
             return 0xFF
         }
         if addr >= 0xFEA0 {
-            if gb.regs.bus.model == MODEL_DMG { return 0x00 }
+            if regs.bus.model == MODEL_DMG { return 0x00 }
             return 0xFF
         }
     }
-    bus_peek_raw(gb, rom, addr)
+    bus_peek_raw(regs, mem, rom, addr)
 }
 
-priv fn bus_write_raw(mut gb: Gb, rom: [u8], addr: u16, val: u8, mut fb: FrameSink, mut audio: AudioSink) {
-    if bus_dmg_dma_blocks(gb, addr) {
+priv fn bus_write_raw(mut regs: GbRegs, mut mem: GbMem, rom: [u8], addr: u16, val: u8, mut fb: FrameSink, mut audio: AudioSink) {
+    if bus_dmg_dma_blocks(regs, addr) {
         return
     }
     if addr < 0x8000 {
-        mbc_write_rom(mut gb.regs.mbc, rom, addr, val)
+        mbc_write_rom(mut regs.mbc, rom, addr, val)
+        return
+    }
+    if addr >= 0xC000 && addr < 0xE000 {
+        bus_map_write_wram(mut regs, mut mem, addr, val)
+        return
+    }
+    if addr >= 0xFF80 {
+        if addr == 0xFFFF { regs.bus.ie_reg = val }
+        else { mem.hram[(addr - 0xFF80).to_u64()] = val }
         return
     }
     if addr < 0xA000 {
-        if bus_vram_is_locked(gb, true) { return }
+        if bus_vram_is_locked(regs, true) { return }
         let off: u64 = (addr - 0x8000).to_u64()
-        let bank: u64 = gb.regs.bus.vram_bank.to_u64()
-        gb.mem.vram[bank * 0x2000 + off] = val
+        let bank: u64 = regs.bus.vram_bank.to_u64()
+        mem.vram[bank * 0x2000 + off] = val
         return
     }
     if addr < 0xC000 {
-        if gb.regs.bus.blargg_sram_snoop && !gb.regs.mbc.has_ram {
-            gb.mem.sram[(addr - 0xA000).to_u64()] = val
+        if regs.bus.blargg_sram_snoop && !regs.mbc.has_ram {
+            mem.sram[(addr - 0xA000).to_u64()] = val
         } else {
-            mbc_write_sram(mut gb.regs.mbc, mut gb.mem, addr, val)
+            mbc_write_sram(mut regs.mbc, mut mem, addr, val)
         }
         return
     }
-    if addr < 0xE000 {
-        bus_map_write_wram(mut gb, addr, val)
-        return
-    }
     if addr < 0xFE00 {
-        bus_map_write_wram(mut gb, addr - 0x2000, val)
+        bus_map_write_wram(mut regs, mut mem, addr - 0x2000, val)
         return
     }
     if addr < 0xFF00 {
         if addr < 0xFEA0 {
-            if bus_oam_is_locked(gb, true) { return }
-            gb.mem.oam[(addr - 0xFE00).to_u64()] = val
+            if bus_oam_is_locked(regs, true) { return }
+            mem.oam[(addr - 0xFE00).to_u64()] = val
         }
         return
     }
-    if addr < 0xFF80 {
-        bus_hwio_write(mut gb, rom, addr, val, mut fb, mut audio)
-        return
-    }
-    if addr < 0xFFFF {
-        gb.mem.hram[(addr - 0xFF80).to_u64()] = val
-        return
-    }
-    gb.regs.bus.ie_reg = val
+    bus_hwio_write(mut regs, mut mem, rom, addr, val, mut fb, mut audio)
 }
 
 pub fn bus_read(mut gb: Gb, rom: [u8], addr: u16, mut fb: FrameSink, mut audio: AudioSink) -> u8 {
+    bus_read_parts(mut gb.regs, mut gb.mem, rom, addr, mut fb, mut audio)
+}
+
+pub fn bus_read_parts(mut regs: GbRegs, mut mem: GbMem, rom: [u8], addr: u16, mut fb: FrameSink, mut audio: AudioSink) -> u8 {
     // Access corruption samples the PPU position before the M-cycle tick.
-    bus_oam_corrupt(mut gb, addr, 1)
-    bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
-    bus_read_raw(gb, rom, addr)
+    if addr >> 8 == 0xFE { bus_oam_corrupt(mut regs, mut mem, addr, 1) }
+    bus_tick_m_cycle_parts(mut regs, mut mem, rom, mut fb, mut audio)
+    bus_read_raw(regs, mem, rom, addr)
 }
 
 pub fn bus_write(mut gb: Gb, rom: [u8], addr: u16, val: u8, mut fb: FrameSink, mut audio: AudioSink) {
-    bus_oam_corrupt(mut gb, addr, 0)
-    bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
-    bus_write_raw(mut gb, rom, addr, val, mut fb, mut audio)
+    bus_write_parts(mut gb.regs, mut gb.mem, rom, addr, val, mut fb, mut audio)
+}
+
+pub fn bus_write_parts(mut regs: GbRegs, mut mem: GbMem, rom: [u8], addr: u16, val: u8, mut fb: FrameSink, mut audio: AudioSink) {
+    if addr >> 8 == 0xFE { bus_oam_corrupt(mut regs, mut mem, addr, 0) }
+    bus_tick_m_cycle_parts(mut regs, mut mem, rom, mut fb, mut audio)
+    bus_write_raw(mut regs, mut mem, rom, addr, val, mut fb, mut audio)
 }
 
 // ============================================================================
@@ -620,32 +635,36 @@ pub fn bus_write(mut gb: Gb, rom: [u8], addr: u16, val: u8, mut fb: FrameSink, m
 // ============================================================================
 
 @overflow(wrap)
-priv fn bus_tick_m_cycle_inner(mut gb: Gb, rom: [u8], mut fb: FrameSink, mut audio: AudioSink, allow_hdma: bool) {
-    gb.regs.cpu.total_m_cycles = gb.regs.cpu.total_m_cycles + 1
-    gb.regs.cpu.total_t_cycles = gb.regs.cpu.total_t_cycles + 4
+priv fn bus_tick_m_cycle_inner(mut regs: GbRegs, mut mem: GbMem, rom: [u8], mut fb: FrameSink, mut audio: AudioSink, allow_hdma: bool) {
+    regs.cpu.total_m_cycles = regs.cpu.total_m_cycles + 1
+    regs.cpu.total_t_cycles = regs.cpu.total_t_cycles + 4
 
-    let double_speed: bool = gb.regs.cpu.double_speed
+    let double_speed: bool = regs.cpu.double_speed
 
-    if timer_tick_m_cycle(mut gb.regs.timer, mut gb.regs.bus, double_speed) {
-        apu_clock_frame_sequencer(mut gb.regs.apu)
+    if timer_tick_m_cycle(mut regs.timer, mut regs.bus, double_speed) {
+        apu_clock_frame_sequencer(mut regs.apu)
     }
 
-    bus_tick_oam_dma(mut gb, rom)
-    bus_tick_serial(mut gb.regs.bus)
+    if regs.bus.oam_dma_active || regs.bus.oam_dma_pending { bus_tick_oam_dma(mut regs, mut mem, rom) }
+    if regs.bus.model == MODEL_DMG || regs.bus.serial_bits_left != 0 { bus_tick_serial(mut regs.bus) }
 
     let ppu_dots: u16 = if double_speed { 2 } else { 4 }
-    ppu_tick(mut gb.regs.ppu, mut gb.regs.bus, gb.mem, ppu_dots, mut fb)
-    apu_tick(mut gb.regs.apu, gb.mem, ppu_dots.to_u32(), mut audio)
-    mbc_tick_rtc(mut gb.regs.mbc, ppu_dots.to_u32())
+    ppu_tick(mut regs.ppu, mut regs.bus, mem, ppu_dots, mut fb)
+    apu_bus_tick(mut regs.apu, mem, ppu_dots, mut audio)
+    if regs.mbc.has_rtc { mbc_tick_rtc(mut regs.mbc, ppu_dots.to_u32()) }
 
-    if allow_hdma && gb.regs.bus.hdma_active && gb.regs.bus.hdma_hblank_done && !gb.regs.cpu.halted {
-        gb.regs.bus.hdma_hblank_done = false
-        bus_hdma_transfer_block(mut gb, rom, mut fb, mut audio)
+    if allow_hdma && regs.bus.hdma_active && regs.bus.hdma_hblank_done && !regs.cpu.halted {
+        regs.bus.hdma_hblank_done = false
+        bus_hdma_transfer_block(mut regs, mut mem, rom, mut fb, mut audio)
     }
 }
 
 pub fn bus_tick_m_cycle(mut gb: Gb, rom: [u8], mut fb: FrameSink, mut audio: AudioSink) {
-    bus_tick_m_cycle_inner(mut gb, rom, mut fb, mut audio, true)
+    bus_tick_m_cycle_parts(mut gb.regs, mut gb.mem, rom, mut fb, mut audio)
+}
+
+pub fn bus_tick_m_cycle_parts(mut regs: GbRegs, mut mem: GbMem, rom: [u8], mut fb: FrameSink, mut audio: AudioSink) {
+    bus_tick_m_cycle_inner(mut regs, mut mem, rom, mut fb, mut audio, true)
 }
 
 // ============================================================================
@@ -656,30 +675,30 @@ pub fn bus_tick_m_cycle(mut gb: Gb, rom: [u8], mut fb: FrameSink, mut audio: Aud
 // pointer on DMG. kind: 0 = write, 1 = read, 2 = combined read+write
 // (POP low byte, LD A,(HL+)/(HL-)). base is the byte offset of the PPU's
 // current 8-byte row: row = dot / 4 + 1. Rows outside 1..19 are unaffected.
-priv fn bus_oam_corrupt(mut gb: Gb, addr: u16, kind: u8) {
-    if addr < 0xFE00 || addr > 0xFEFF || gb.regs.bus.model != MODEL_DMG { return }
-    if gb.regs.ppu.mode != 2 || (gb.regs.ppu.lcdc & 0x80) == 0 { return }
-    let base = (gb.regs.ppu.dot.to_u64() / 4 + 1) * 8
+priv fn bus_oam_corrupt(mut regs: GbRegs, mut mem: GbMem, addr: u16, kind: u8) {
+    if addr < 0xFE00 || addr > 0xFEFF || regs.bus.model != MODEL_DMG { return }
+    if regs.ppu.mode != 2 || (regs.ppu.lcdc & 0x80) == 0 { return }
+    let base = (regs.ppu.dot.to_u64() / 4 + 1) * 8
     if base < 8 || base >= 160 { return }
     if kind == 2 && base >= 32 && base < 152 {
         // Combined access also merges three rows into the parent row.
         for i in 0..2 {
-            let a = gb.mem.oam[base + i - 16]
-            let b = gb.mem.oam[base + i - 8]
-            let c = gb.mem.oam[base + i]
-            let d = gb.mem.oam[base + i - 4]
-            gb.mem.oam[base + i - 8] = (b & (a | c | d)) | (a & c & d)
+            let a = mem.oam[base + i - 16]
+            let b = mem.oam[base + i - 8]
+            let c = mem.oam[base + i]
+            let d = mem.oam[base + i - 4]
+            mem.oam[base + i - 8] = (b & (a | c | d)) | (a & c & d)
         }
         for i in 0..8 {
-            gb.mem.oam[base + i] = gb.mem.oam[base + i - 8]
-            gb.mem.oam[base + i - 16] = gb.mem.oam[base + i - 8]
+            mem.oam[base + i] = mem.oam[base + i - 8]
+            mem.oam[base + i - 16] = mem.oam[base + i - 8]
         }
     }
     for i in 0..2 {
-        let a = gb.mem.oam[base + i]
-        let b = gb.mem.oam[base + i - 8]
-        let c = gb.mem.oam[base + i - 4]
-        gb.mem.oam[base + i] = if kind == 0 { ((a ^ c) & (b ^ c)) ^ c } else { b | (a & c) }
+        let a = mem.oam[base + i]
+        let b = mem.oam[base + i - 8]
+        let c = mem.oam[base + i - 4]
+        mem.oam[base + i] = if kind == 0 { ((a ^ c) & (b ^ c)) ^ c } else { b | (a & c) }
     }
-    for i in 2..8 { gb.mem.oam[base + i] = gb.mem.oam[base + i - 8] }
+    for i in 2..8 { mem.oam[base + i] = mem.oam[base + i - 8] }
 }

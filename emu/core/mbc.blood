@@ -355,6 +355,7 @@ priv fn mbc5_refresh_rom_bank(mut mbc: MbcState) {
     mbc.rom_bank_effective = clamp_rom_bank9(raw % count)
 }
 
+@inline(always)
 pub fn mbc_read_rom(mbc: MbcState, rom: [u8], addr: u16) -> u8 {
     let a = addr.to_u64()
     if a >= 0x8000 {

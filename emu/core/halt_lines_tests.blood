@@ -1,0 +1,46 @@
+namespace gb_core
+
+test "CGB multi-line sleep respects coincidence, LY 153, TIMA and frame boundaries" {
+    let rom = [0u8; 512]
+    for speed in 0..2 {
+        for case in 0..6 {
+            let gb = Gb.new_raw(HwModel(MODEL_CGB))
+            gb.regs.cpu.halted = true
+            gb.regs.cpu.double_speed = speed != 0
+            gb.regs.bus.if_reg = 0
+            gb.regs.bus.ie_reg = 7
+            gb.regs.apu.audio_enabled = false
+            gb.regs.timer.sys_counter = 0
+            gb.regs.timer.tac = 7
+            gb.regs.timer.prev_and_bit = false
+            gb.regs.timer.tima = if case == 3 { 253 } else { 0 }
+            let line: u8 = match case { 0 => 140, 1 => 150, 2 => 153, _ => 10 }
+            gb.regs.ppu.phys_line = Scanline(line)
+            gb.regs.ppu.ly = Scanline(line)
+            gb.regs.ppu.mode = if line < 144 { PpuMode(2) } else { PpuMode(1) }
+            gb.regs.ppu.stat = 0xC0
+            gb.regs.ppu.lyc = if case == 4 { 14 } else { 0 }
+            let reference = gb.clone()
+            let fb = FrameSink.new()
+            let audio = AudioSink.new()
+            let expected = FrameSink.new()
+            let budget: u64 = if case == 5 { 37 } else { 4096 }
+            let start = gb.regs.cpu.total_m_cycles
+            assert halt_lines(mut gb.regs, gb.mem, mut fb, mut audio, budget)
+            let elapsed = gb.regs.cpu.total_m_cycles - start
+            assert elapsed > 0 && elapsed <= budget
+            for _i in 0..elapsed {
+                assert (reference.regs.bus.if_reg & 7) == 0
+                assert !reference.regs.ppu.frame_ready
+                bus_tick_m_cycle(mut reference, rom, mut expected, mut audio)
+            }
+            assert gb.regs.cpu == reference.regs.cpu
+            assert gb.regs.ppu == reference.regs.ppu
+            assert gb.regs.bus == reference.regs.bus
+            assert gb.regs.timer == reference.regs.timer
+            assert gb.regs.apu.ch1_timer == reference.regs.apu.ch1_timer
+            assert gb.regs.apu.ch1_duty_pos == reference.regs.apu.ch1_duty_pos
+            for i in 0..FB_LEN { assert fb.pixels[i] == expected.pixels[i] }
+        }
+    }
+}

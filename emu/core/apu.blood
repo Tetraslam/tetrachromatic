@@ -37,6 +37,14 @@ priv fn period_bits(low: u8, high: u8) -> u16 {
     low.to_u16() | ((high.to_u16() & 7) << 8)
 }
 
+priv fn pulse_period(low: u8, high: u8) -> u16 {
+    (2048 - period_bits(low, high)) * 4
+}
+
+priv fn wave_period(low: u8, high: u8) -> u16 {
+    (2048 - period_bits(low, high)) * 2
+}
+
 priv fn sweep_calculate(mut a: ApuState) -> u16 {
     let delta = a.ch1_sweep_shadow >> (a.ch1_nr10 & 7)
     if (a.ch1_nr10 & 8) != 0 {
@@ -373,36 +381,6 @@ priv fn high_pass(mut cap: f32, input: f32) -> i16 {
     pcm.to_i32().to_i16()
 }
 
-priv fn integrate(mut a: ApuState, ticks: u32, mut audio: AudioSink) {
-    let connected = a.enabled && (a.ch1_dac || a.ch2_dac || a.ch3_dac || a.ch4_dac)
-    if connected {
-        let p1 = analog(a.ch1_dac, a.ch1_enabled, pulse_level(a.ch1_nr11, a.ch1_duty_pos, a.ch1_vol))
-        let p2 = analog(a.ch2_dac, a.ch2_enabled, pulse_level(a.ch2_nr21, a.ch2_duty_pos, a.ch2_vol))
-        let wave = analog(a.ch3_dac, a.ch3_enabled, wave_level(a))
-        let noise = analog(a.ch4_dac, a.ch4_enabled && (a.ch4_lfsr & 1) == 0, a.ch4_vol)
-        let left = (a.nr51 >> 4) & ~a.ch_mute_mask
-        let right = a.nr51 & ~a.ch_mute_mask
-        a.accum_l += route(left, a.nr50 >> 4, p1, p2, wave, noise) * ticks.to_f32()
-        a.accum_r += route(right, a.nr50, p1, p2, wave, noise) * ticks.to_f32()
-    }
-    a.accum_ticks += ticks
-    a.sample_accum += ticks.to_u64() * a.sample_rate.to_u64()
-    if a.sample_accum < 4194304 { return }
-    let l = a.accum_l / a.accum_ticks.to_f32()
-    let r = a.accum_r / a.accum_ticks.to_f32()
-    while a.sample_accum >= 4194304 {
-        a.sample_accum -= 4194304
-        if connected {
-            let left = high_pass(mut a.hp_cap_l, l)
-            let right = high_pass(mut a.hp_cap_r, r)
-            audio.push_stereo(left, right)
-        } else { audio.push_stereo(0, 0) }
-    }
-    a.accum_l = 0.0
-    a.accum_r = 0.0
-    a.accum_ticks = 0
-}
-
 priv fn noise_shift(mut a: ApuState) {
     let bit = (a.ch4_lfsr ^ (a.ch4_lfsr >> 1)) & 1
     a.ch4_lfsr = (a.ch4_lfsr >> 1) | (bit << 14)
@@ -411,53 +389,364 @@ priv fn noise_shift(mut a: ApuState) {
     }
 }
 
+// Advance all clocked channel state by `ticks` T-cycles without segmenting at
+// timer edges. Used whenever no per-segment audio mix needs to observe edges.
+priv fn advance_bulk(mut a: ApuState, mem: GbMem, ticks: u32, clock_noise: bool) {
+    let n = ticks.to_u64()
+    if a.ch1_enabled {
+        let t = a.ch1_timer.to_u64()
+        if n < t {
+            a.ch1_timer = (t - n).to_u16()
+        } else if n == t {
+            a.ch1_timer = pulse_period(a.ch1_nr13, a.ch1_nr14)
+            a.ch1_duty_pos = (a.ch1_duty_pos + 1) & 7
+        } else {
+            let period = pulse_period(a.ch1_nr13, a.ch1_nr14).to_u64()
+            let edges = (n - t) / period + 1u64
+            a.ch1_timer = (t + edges * period - n).to_u16()
+            a.ch1_duty_pos = ((a.ch1_duty_pos.to_u64() + edges) & 7u64).to_u8()
+        }
+    }
+    if a.ch2_enabled {
+        let t = a.ch2_timer.to_u64()
+        if n < t {
+            a.ch2_timer = (t - n).to_u16()
+        } else if n == t {
+            a.ch2_timer = pulse_period(a.ch2_nr23, a.ch2_nr24)
+            a.ch2_duty_pos = (a.ch2_duty_pos + 1) & 7
+        } else {
+            let period = pulse_period(a.ch2_nr23, a.ch2_nr24).to_u64()
+            let edges = (n - t) / period + 1u64
+            a.ch2_timer = (t + edges * period - n).to_u16()
+            a.ch2_duty_pos = ((a.ch2_duty_pos.to_u64() + edges) & 7u64).to_u8()
+        }
+    }
+    if a.ch3_enabled {
+        let t = a.ch3_timer.to_u64()
+        if n < t {
+            a.ch3_just_read = false
+            let age = a.ch3_read_ticks_ago.to_u64() + n
+            a.ch3_read_ticks_ago = if age >= 255u64 { 255u8 } else { age.to_u8() }
+            a.ch3_timer = (t - n).to_u16()
+        } else if n == t {
+            a.ch3_timer = wave_period(a.ch3_nr33, a.ch3_nr34)
+            a.ch3_pos = (a.ch3_pos + 1) & 31
+            a.ch3_sample_buf = mem.wave_ram[(a.ch3_pos >> 1).to_u64()]
+            a.ch3_just_read = true
+            a.ch3_read_ticks_ago = 0
+        } else {
+            let period = wave_period(a.ch3_nr33, a.ch3_nr34).to_u64()
+            let extra = n - t
+            let edges = if extra < period { 1u64 } else { extra / period + 1u64 }
+            let last = t + (edges - 1u64) * period
+            let trailing = n - last
+            a.ch3_pos = ((a.ch3_pos.to_u64() + edges) & 31u64).to_u8()
+            a.ch3_sample_buf = mem.wave_ram[(a.ch3_pos >> 1).to_u64()]
+            a.ch3_read_ticks_ago = if trailing >= 255u64 { 255u8 } else { trailing.to_u8() }
+            a.ch3_just_read = trailing == 0u64
+            a.ch3_timer = (t + edges * period - n).to_u16()
+        }
+    }
+    if clock_noise {
+        let t = a.ch4_timer.to_u64()
+        if n < t {
+            a.ch4_timer = (t - n).to_u32()
+        } else if n == t {
+            a.ch4_timer = noise_period(a.ch4_nr43)
+            noise_shift(mut a)
+        } else {
+            let period = noise_period(a.ch4_nr43).to_u64()
+            let edges = (n - t) / period + 1u64
+            a.ch4_timer = (t + edges * period - n).to_u32()
+            a.ch4_lfsr = noise_advance(mut a.ch4_lfsr, (a.ch4_nr43 & 8) != 0, edges.to_u32())
+        }
+    }
+}
+
+priv fn emit_connected(mut a: ApuState, mut audio: AudioSink, l: f32, r: f32) {
+    let sl = high_pass(mut a.hp_cap_l, l)
+    let sr = high_pass(mut a.hp_cap_r, r)
+    audio.push_stereo(sl, sr)
+}
+
+priv fn noise_step(lfsr: u16, width7: bool) -> u16 {
+    let bit: u16 = (lfsr ^ (lfsr >> 1)) & 1
+    let next: u16 = (lfsr >> 1) | (bit << 14)
+    if width7 { (next & 0xFFBF) | (bit << 6) } else { next }
+}
+
+priv const NOISE_COLS_W15: [u16; 225] = [
+    0x4000, 0x4001, 0x0002, 0x0004, 0x0008, 0x0010, 0x0020, 0x0040, 0x0080, 0x0100, 0x0200, 0x0400, 0x0800, 0x1000, 0x2000,
+    0x2000, 0x6000, 0x4001, 0x0002, 0x0004, 0x0008, 0x0010, 0x0020, 0x0040, 0x0080, 0x0100, 0x0200, 0x0400, 0x0800, 0x1000,
+    0x0800, 0x1800, 0x3000, 0x6000, 0x4001, 0x0002, 0x0004, 0x0008, 0x0010, 0x0020, 0x0040, 0x0080, 0x0100, 0x0200, 0x0400,
+    0x0080, 0x0180, 0x0300, 0x0600, 0x0C00, 0x1800, 0x3000, 0x6000, 0x4001, 0x0002, 0x0004, 0x0008, 0x0010, 0x0020, 0x0040,
+    0x6000, 0x2001, 0x4003, 0x0006, 0x000C, 0x0018, 0x0030, 0x0060, 0x00C0, 0x0180, 0x0300, 0x0600, 0x0C00, 0x1800, 0x3000,
+    0x2800, 0x7800, 0x7001, 0x6002, 0x4005, 0x000A, 0x0014, 0x0028, 0x0050, 0x00A0, 0x0140, 0x0280, 0x0500, 0x0A00, 0x1400,
+    0x0880, 0x1980, 0x3300, 0x6600, 0x4C01, 0x1802, 0x3004, 0x6008, 0x4011, 0x0022, 0x0044, 0x0088, 0x0110, 0x0220, 0x0440,
+    0x6080, 0x2181, 0x4303, 0x0606, 0x0C0C, 0x1818, 0x3030, 0x6060, 0x40C1, 0x0182, 0x0304, 0x0608, 0x0C10, 0x1820, 0x3040,
+    0x4800, 0x5801, 0x3002, 0x6004, 0x4009, 0x0012, 0x0024, 0x0048, 0x0090, 0x0120, 0x0240, 0x0480, 0x0900, 0x1200, 0x2400,
+    0x2080, 0x6180, 0x4301, 0x0602, 0x0C04, 0x1808, 0x3010, 0x6020, 0x4041, 0x0082, 0x0104, 0x0208, 0x0410, 0x0820, 0x1040,
+    0x6800, 0x3801, 0x7003, 0x6006, 0x400D, 0x001A, 0x0034, 0x0068, 0x00D0, 0x01A0, 0x0340, 0x0680, 0x0D00, 0x1A00, 0x3400,
+    0x2880, 0x7980, 0x7301, 0x6602, 0x4C05, 0x180A, 0x3014, 0x6028, 0x4051, 0x00A2, 0x0144, 0x0288, 0x0510, 0x0A20, 0x1440,
+    0x6880, 0x3981, 0x7303, 0x6606, 0x4C0D, 0x181A, 0x3034, 0x6068, 0x40D1, 0x01A2, 0x0344, 0x0688, 0x0D10, 0x1A20, 0x3440,
+    0x4880, 0x5981, 0x3302, 0x6604, 0x4C09, 0x1812, 0x3024, 0x6048, 0x4091, 0x0122, 0x0244, 0x0488, 0x0910, 0x1220, 0x2440,
+    0x4080, 0x4181, 0x0302, 0x0604, 0x0C08, 0x1810, 0x3020, 0x6040, 0x4081, 0x0102, 0x0204, 0x0408, 0x0810, 0x1020, 0x2040,
+]
+
+// Apply the 15-bit jump matrix for one power of two. `base` selects the row.
+priv fn noise_mix15(cols: [u16], base: u64, state: u16) -> u16 {
+    let out: u16 = 0
+    let bits = state
+    let j: u64 = 0
+    while bits != 0 {
+        if (bits & 1) != 0 { out = out ^ cols[base + j] }
+        bits = bits >> 1
+        j = j + 1
+    }
+    out
+}
+
+// The 15-bit LFSR has one 32767-state cycle; the 7-bit mode reaches its
+// 127-state cycle after at most eight shifts. Short runs just step directly,
+// long 15-bit runs use the jump matrix.
+priv fn noise_advance(mut lfsr: u16, width7: bool, count: u32) -> u16 {
+    if count <= 32 {
+        let i: u32 = 0
+        while i < count {
+            lfsr = noise_step(lfsr, width7)
+            i += 1
+        }
+        return lfsr
+    }
+    let n: u32 = count
+    // A state above the 15-bit range loses its extra top bit on the first shift.
+    if (lfsr & 0x8000) != 0 {
+        lfsr = noise_step(lfsr, width7)
+        n = n - 1
+    }
+    if width7 {
+        for _i in 0..8 { lfsr = noise_step(lfsr, true) }
+        n = (n - 8) % 127
+        let i: u32 = 0
+        while i < n {
+            lfsr = noise_step(lfsr, true)
+            i += 1
+        }
+        return lfsr
+    }
+    n = n % 32767
+    if n <= 384 {
+        let i: u32 = 0
+        while i < n {
+            lfsr = noise_step(lfsr, false)
+            i += 1
+        }
+        return lfsr
+    }
+    let out = lfsr
+    let bits = n
+    let base: u64 = 0
+    while bits != 0 {
+        if (bits & 1) != 0 { out = noise_mix15(NOISE_COLS_W15, base, out) }
+        bits = bits >> 1
+        base = base + 15
+    }
+    out
+}
+
+// A single bus tick very rarely crosses an enabled channel's timer edge.
+// Keep the common countdown separate from the mixer and multi-edge code.
+@inline(always)
+priv fn apu_bus_tick(mut a: ApuState, mem: GbMem, dots: u16, mut audio: AudioSink) {
+    if a.audio_enabled || (a.ch1_enabled && a.ch1_timer <= dots) ||
+        (a.ch2_enabled && a.ch2_timer <= dots) || (a.ch3_enabled && a.ch3_timer <= dots) ||
+        (a.ch4_enabled && a.ch4_timer <= dots.to_u32()) {
+        apu_tick(mut a, mem, dots.to_u32(), mut audio)
+        return
+    }
+    if a.ch1_enabled { a.ch1_timer -= dots }
+    if a.ch2_enabled { a.ch2_timer -= dots }
+    if a.ch3_enabled {
+        a.ch3_timer -= dots
+        a.ch3_just_read = false
+        let age = a.ch3_read_ticks_ago.to_u16() + dots
+        a.ch3_read_ticks_ago = if age >= 255 { 255 } else { age.to_u8() }
+    }
+    if a.ch4_enabled && (a.ch4_nr43 >> 4) < 14 { a.ch4_timer -= dots.to_u32() }
+}
+
 // Integrate runs of identical DAC values, ending exactly at the first timer
 // edge or sample boundary. Headless mode omits only the audio path.
 pub fn apu_tick(mut a: ApuState, mem: GbMem, t_cycles: u32, mut audio: AudioSink) {
-    let remaining = t_cycles
     let mix = a.audio_enabled && a.sample_rate != 0
     if t_cycles == 0 || (!mix && !a.ch1_enabled && !a.ch2_enabled && !a.ch3_enabled && !a.ch4_enabled) { return }
     let clock_noise = a.ch4_enabled && (a.ch4_nr43 >> 4) < 14
-    if a.ch1_enabled && a.ch1_timer == 0 { a.ch1_timer = (2048 - period_bits(a.ch1_nr13, a.ch1_nr14)) * 4 }
-    if a.ch2_enabled && a.ch2_timer == 0 { a.ch2_timer = (2048 - period_bits(a.ch2_nr23, a.ch2_nr24)) * 4 }
-    if a.ch3_enabled && a.ch3_timer == 0 { a.ch3_timer = (2048 - period_bits(a.ch3_nr33, a.ch3_nr34)) * 2 }
+    if a.ch1_enabled && a.ch1_timer == 0 { a.ch1_timer = pulse_period(a.ch1_nr13, a.ch1_nr14) }
+    if a.ch2_enabled && a.ch2_timer == 0 { a.ch2_timer = pulse_period(a.ch2_nr23, a.ch2_nr24) }
+    if a.ch3_enabled && a.ch3_timer == 0 { a.ch3_timer = wave_period(a.ch3_nr33, a.ch3_nr34) }
     if clock_noise && a.ch4_timer == 0 { a.ch4_timer = noise_period(a.ch4_nr43) }
+
+    if !mix {
+        advance_bulk(mut a, mem, t_cycles, clock_noise)
+        return
+    }
+
+    let remaining = t_cycles
+    let rate = a.sample_rate.to_u64()
+    let left = (a.nr51 >> 4) & ~a.ch_mute_mask
+    let right = a.nr51 & ~a.ch_mute_mask
+    let dac_bits: u8 =
+        (if a.ch1_dac { 1u8 } else { 0u8 }) |
+        (if a.ch2_dac { 2u8 } else { 0u8 }) |
+        (if a.ch3_dac { 4u8 } else { 0u8 }) |
+        (if a.ch4_dac { 8u8 } else { 0u8 })
+    let connected = a.enabled && dac_bits != 0
+    let routed = ((left | right) & dac_bits) != 0
+
+    // When no routed DAC can contribute a nonzero value, channel state is
+    // independent of sample boundaries and advances once for the whole call.
+    if !connected || !routed {
+        advance_bulk(mut a, mem, t_cycles, clock_noise)
+        if !connected {
+            // integrate skips the mixer entirely and emits zero samples at every
+            // boundary, resetting the accumulators each time.
+            let total = a.sample_accum + t_cycles.to_u64() * rate
+            if total < 4194304u64 {
+                a.accum_ticks += t_cycles
+                a.sample_accum = total
+            } else {
+                let count = total / 4194304u64
+                let needed = count * 4194304u64 - a.sample_accum
+                let last = (needed + rate - 1u64) / rate
+                a.sample_accum = total % 4194304u64
+                a.accum_ticks = t_cycles - last.to_u32()
+                a.accum_l = 0.0
+                a.accum_r = 0.0
+                let room = if audio.len < AUDIO_SINK_CAP {
+                    (AUDIO_SINK_CAP - audio.len) / 2u64
+                } else {
+                    0u64
+                }
+                let pushes = if count < room { count } else { room }
+                for _i in 0..pushes { audio.push_stereo(0, 0) }
+            }
+            return
+        }
+        // Routed DACs all masked off: every per-edge add is +0.0, so only the
+        // carried accumulator and high-pass capacitors evolve per sample.
+        let rem = t_cycles
+        while rem > 0 {
+            let ticks = rem
+            if a.sample_accum + ticks.to_u64() * rate >= 4194304u64 {
+                ticks = ((4194304u64 - a.sample_accum + rate - 1u64) / rate).to_u32()
+            }
+            a.accum_l += 0.0
+            a.accum_r += 0.0
+            a.accum_ticks += ticks
+            a.sample_accum += ticks.to_u64() * rate
+            rem -= ticks
+            if a.sample_accum >= 4194304u64 {
+                let l = a.accum_l / a.accum_ticks.to_f32()
+                let r = a.accum_r / a.accum_ticks.to_f32()
+                if a.sample_accum < 8388608u64 {
+                    a.sample_accum -= 4194304u64
+                    emit_connected(mut a, mut audio, l, r)
+                } else {
+                    let count = a.sample_accum / 4194304u64
+                    a.sample_accum = a.sample_accum % 4194304u64
+                    for _i in 0..count { emit_connected(mut a, mut audio, l, r) }
+                }
+                a.accum_l = 0.0
+                a.accum_r = 0.0
+                a.accum_ticks = 0
+            }
+        }
+        return
+    }
+
+    // Audible path: channel output can change at each timer edge, so keep the
+    // original per-segment f32 accumulation order, but cache DAC levels and
+    // routed sums. Edges that leave the DAC output unchanged do not rebuild
+    // the routed mix.
+    let p1 = analog(a.ch1_dac, a.ch1_enabled, pulse_level(a.ch1_nr11, a.ch1_duty_pos, a.ch1_vol))
+    let p2 = analog(a.ch2_dac, a.ch2_enabled, pulse_level(a.ch2_nr21, a.ch2_duty_pos, a.ch2_vol))
+    let p3 = analog(a.ch3_dac, a.ch3_enabled, wave_level(a))
+    let p4 = analog(a.ch4_dac, a.ch4_enabled && (a.ch4_lfsr & 1) == 0, a.ch4_vol)
+    let rl = route(left, a.nr50 >> 4, p1, p2, p3, p4)
+    let rr = route(right, a.nr50, p1, p2, p3, p4)
     while remaining > 0 {
         let ticks = remaining
         if a.ch1_enabled && ticks > a.ch1_timer.to_u32() { ticks = a.ch1_timer.to_u32() }
         if a.ch2_enabled && ticks > a.ch2_timer.to_u32() { ticks = a.ch2_timer.to_u32() }
         if a.ch3_enabled && ticks > a.ch3_timer.to_u32() { ticks = a.ch3_timer.to_u32() }
         if clock_noise && ticks > a.ch4_timer { ticks = a.ch4_timer }
-        if mix {
-            let rate = a.sample_rate.to_u64()
-            if a.sample_accum + ticks.to_u64() * rate >= 4194304 {
-                ticks = ((4194304 - a.sample_accum + rate - 1) / rate).to_u32()
-            }
-            integrate(mut a, ticks, mut audio)
+        if a.sample_accum + ticks.to_u64() * rate >= 4194304u64 {
+            ticks = ((4194304u64 - a.sample_accum + rate - 1u64) / rate).to_u32()
         }
+        a.accum_l += rl * ticks.to_f32()
+        a.accum_r += rr * ticks.to_f32()
+        a.accum_ticks += ticks
+        a.sample_accum += ticks.to_u64() * rate
         remaining -= ticks
+        if a.sample_accum >= 4194304u64 {
+            let l = a.accum_l / a.accum_ticks.to_f32()
+            let r = a.accum_r / a.accum_ticks.to_f32()
+            if a.sample_accum < 8388608u64 {
+                a.sample_accum -= 4194304u64
+                emit_connected(mut a, mut audio, l, r)
+            } else {
+                let count = a.sample_accum / 4194304u64
+                a.sample_accum = a.sample_accum % 4194304u64
+                for _i in 0..count { emit_connected(mut a, mut audio, l, r) }
+            }
+            a.accum_l = 0.0
+            a.accum_r = 0.0
+            a.accum_ticks = 0
+        }
+        let changed = false
         if a.ch1_enabled {
             a.ch1_timer -= ticks.to_u16()
             if a.ch1_timer == 0 {
-                a.ch1_timer = (2048 - period_bits(a.ch1_nr13, a.ch1_nr14)) * 4
+                a.ch1_timer = pulse_period(a.ch1_nr13, a.ch1_nr14)
                 a.ch1_duty_pos = (a.ch1_duty_pos + 1) & 7
+                if remaining > 0 {
+                    let next_p1 = analog(a.ch1_dac, a.ch1_enabled, pulse_level(a.ch1_nr11, a.ch1_duty_pos, a.ch1_vol))
+                    if next_p1 != p1 {
+                        p1 = next_p1
+                        changed = true
+                    }
+                }
             }
         }
         if a.ch2_enabled {
             a.ch2_timer -= ticks.to_u16()
             if a.ch2_timer == 0 {
-                a.ch2_timer = (2048 - period_bits(a.ch2_nr23, a.ch2_nr24)) * 4
+                a.ch2_timer = pulse_period(a.ch2_nr23, a.ch2_nr24)
                 a.ch2_duty_pos = (a.ch2_duty_pos + 1) & 7
+                if remaining > 0 {
+                    let next_p2 = analog(a.ch2_dac, a.ch2_enabled, pulse_level(a.ch2_nr21, a.ch2_duty_pos, a.ch2_vol))
+                    if next_p2 != p2 {
+                        p2 = next_p2
+                        changed = true
+                    }
+                }
             }
         }
         if a.ch3_enabled {
             a.ch3_timer -= ticks.to_u16()
             a.ch3_just_read = a.ch3_timer == 0
             if a.ch3_just_read {
-                a.ch3_timer = (2048 - period_bits(a.ch3_nr33, a.ch3_nr34)) * 2
+                a.ch3_timer = wave_period(a.ch3_nr33, a.ch3_nr34)
                 a.ch3_pos = (a.ch3_pos + 1) & 31
                 a.ch3_sample_buf = mem.wave_ram[(a.ch3_pos >> 1).to_u64()]
                 a.ch3_read_ticks_ago = 0
+                if remaining > 0 {
+                    let next_p3 = analog(a.ch3_dac, a.ch3_enabled, wave_level(a))
+                    if next_p3 != p3 {
+                        p3 = next_p3
+                        changed = true
+                    }
+                }
             } else {
                 let age = a.ch3_read_ticks_ago.to_u32() + ticks
                 a.ch3_read_ticks_ago = if age >= 255 { 255 } else { age.to_u8() }
@@ -468,7 +757,18 @@ pub fn apu_tick(mut a: ApuState, mem: GbMem, t_cycles: u32, mut audio: AudioSink
             if a.ch4_timer == 0 {
                 a.ch4_timer = noise_period(a.ch4_nr43)
                 noise_shift(mut a)
+                if remaining > 0 {
+                    let next_p4 = analog(a.ch4_dac, a.ch4_enabled && (a.ch4_lfsr & 1) == 0, a.ch4_vol)
+                    if next_p4 != p4 {
+                        p4 = next_p4
+                        changed = true
+                    }
+                }
             }
+        }
+        if changed {
+            rl = route(left, a.nr50 >> 4, p1, p2, p3, p4)
+            rr = route(right, a.nr50, p1, p2, p3, p4)
         }
     }
 }

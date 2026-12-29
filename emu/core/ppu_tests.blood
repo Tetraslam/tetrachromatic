@@ -661,6 +661,30 @@ test "cl raw color expands bits little endian" {
     assert rgb555_to_rgba(0x0D55, ColorMode(COLOR_RAW)) == 0xFF1852AD
 }
 
+test "cl per-line palette caches track between-line BG and OBJ changes" {
+    let model = HwModel(MODEL_CGB)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    p.lcdc = 0x93
+    p.color_mode = ColorMode(COLOR_RAW)
+    pt_fill_tile(mut mem, 0, 0xFF, 0x00)
+    pt_fill_tile(mut mem, 16, 0xFF, 0x00)
+    pt_bg555(mut mem, 0, 1, 0x001F)
+    let _ = pt_hblank(mut p, mut bus, mem, mut fb)
+    assert fb.pixels[0] == PT_RED && fb.pixels[159] == PT_RED
+    pt_bg555(mut mem, 0, 1, 0x03E0)
+    pt_obj555(mut mem, 0, 1, 0x7C00)
+    mem.oam[0] = 17
+    mem.oam[1] = 8
+    mem.oam[2] = 1
+    mem.oam[3] = 0
+    pt_finish_line(mut p, mut bus, mem, mut fb)
+    let _ = pt_hblank(mut p, mut bus, mem, mut fb)
+    assert fb.pixels[160] == PT_BLUE && fb.pixels[260] == PT_GREEN
+}
+
 test "cl UVC matrix rounds normalized to 255" {
     assert rgb555_to_rgba(0x0000, ColorMode(COLOR_CHROMATIC_UVC)) == 0xFF000000
     assert rgb555_to_rgba(0x7FFF, ColorMode(COLOR_CHROMATIC_UVC)) == 0xFFFFFFFF

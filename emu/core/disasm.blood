@@ -529,12 +529,17 @@ priv fn disasm_decode(addr: u16, b0: u8, b1: u8, b2: u8) -> DisasmLine {
     decode_x3(addr, b0, b1, b2)
 }
 
+/// Disassemble one instruction at `addr` using non-intrusive `bus_peek_parts`.
+pub fn disasm_at_parts(regs: GbRegs, mem: GbMem, rom: [u8], addr: u16) -> DisasmLine {
+    let b0 = bus_peek_parts(regs, mem, rom, addr)
+    let b1 = bus_peek_parts(regs, mem, rom, addr.wrapping_add(1))
+    let b2 = bus_peek_parts(regs, mem, rom, addr.wrapping_add(2))
+    disasm_decode(addr, b0, b1, b2)
+}
+
 /// Disassemble one instruction at `addr` using non-intrusive `bus_peek`.
 pub fn disasm_at(gb: Gb, rom: [u8], addr: u16) -> DisasmLine {
-    let b0 = bus_peek(gb, rom, addr)
-    let b1 = bus_peek(gb, rom, addr.wrapping_add(1))
-    let b2 = bus_peek(gb, rom, addr.wrapping_add(2))
-    disasm_decode(addr, b0, b1, b2)
+    disasm_at_parts(gb.regs, gb.mem, rom, addr)
 }
 
 /// Disassemble exactly `count` consecutive instructions starting at `start_addr`.

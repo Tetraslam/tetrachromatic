@@ -760,18 +760,6 @@ priv fn load_regs(state: [WasmState]) -> gb_core.GbRegs {
     regs
 }
 
-priv fn load_gb(state: [WasmState]) -> gb_core.Gb {
-    let regs = load_regs(state)
-    gb_core.Gb { regs: regs, mem: state[0].mem.clone() }
-}
-
-priv fn store_gb(mut state: [WasmState], move gb: gb_core.Gb) {
-    let buf: [u8; 512] = [0u8; 512]
-    let _ = encode_regs(gb.regs, mut buf)
-    state[0].regs_buf = buf
-    state[0].mem = gb.mem
-}
-
 @export("gb_abi_version")
 pub fn gb_abi_version() -> u32 {
     WASM_ABI_VERSION
@@ -808,11 +796,11 @@ priv fn step_common(mut state: [WasmState], rom: [u8], buttons: u8, color: u8,
     if fb.len() < FB_ELEMS { return -2 }
     if audio.len() < AUDIO_ELEMS { return -3 }
     if color > 3u8 { return -4 }
-    let gb = load_gb(state)
-    gb_core.bus_set_buttons(mut gb.regs.bus, buttons)
-    gb.regs.ppu.color_mode = gb_core.ColorMode(color)
+    let regs = load_regs(state)
+    gb_core.bus_set_buttons(mut regs.bus, buttons)
+    regs.ppu.color_mode = gb_core.ColorMode(color)
     if use_mute {
-        gb.regs.apu.ch_mute_mask = mute_mask
+        regs.apu.ch_mute_mask = mute_mask
     }
     let sink = gb_core.FrameSink.new()
     let i: u64 = 0
@@ -822,11 +810,13 @@ priv fn step_common(mut state: [WasmState], rom: [u8], buttons: u8, color: u8,
     }
     let audio_sink = gb_core.AudioSink.new()
     if frame {
-        let _ = gb_core.emu_step_frame(mut gb, rom, mut sink, mut audio_sink)
+        let _ = gb_core.emu_step_frame_parts(mut regs, mut state[0].mem, rom, mut sink, mut audio_sink)
     } else {
-        let _ = gb_core.cpu_step(mut gb, rom, mut sink, mut audio_sink)
+        let _ = gb_core.cpu_step_parts(mut regs, mut state[0].mem, rom, mut sink, mut audio_sink)
     }
-    store_gb(mut state, move gb)
+    let buf: [u8; 512] = [0u8; 512]
+    let _ = encode_regs(regs, mut buf)
+    state[0].regs_buf = buf
     let j: u64 = 0
     while j < FB_ELEMS {
         fb[j] = sink.pixels[j]
@@ -986,8 +976,8 @@ priv fn put_hex(mut out: [u8], at: u64, v: u8) -> u64 {
 pub fn gb_debug_disasm_at(state: [WasmState], rom: [u8], addr: u16, mut out: [u8]) -> i32 {
     if state.len() < 1u64 { return -1 }
     if out.len() < DISASM_ELEMS { return -2 }
-    let gb = load_gb(state)
-    let line = gb_core.disasm_at(gb, rom, addr)
+    let regs = load_regs(state)
+    let line = gb_core.disasm_at_parts(regs, state[0].mem, rom, addr)
     let n: u64 = 0
     while n < DISASM_ELEMS {
         out[n] = 0u8
@@ -1022,8 +1012,8 @@ pub fn gb_debug_disasm_at(state: [WasmState], rom: [u8], addr: u16, mut out: [u8
 @export("gb_peek")
 pub fn gb_peek(state: [WasmState], rom: [u8], addr: u16) -> u8 {
     if state.len() < 1u64 { return 0u8 }
-    let gb = load_gb(state)
-    gb_core.bus_peek(gb, rom, addr)
+    let regs = load_regs(state)
+    gb_core.bus_peek_parts(regs, state[0].mem, rom, addr)
 }
 
 priv fn sram_bytes(mbc: gb_core.MbcState) -> u64 {

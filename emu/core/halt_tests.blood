@@ -1,0 +1,294 @@
+namespace gb_core
+
+@overflow(wrap)
+priv fn ht_rand(s: u64) -> u64 {
+    s * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+priv fn ht_quiesce(mut gb: Gb, model: HwModel) {
+    gb.regs.cpu.halted = true
+    gb.regs.cpu.stopped = false
+    gb.regs.cpu.halt_bug = false
+    gb.regs.cpu.total_m_cycles = 123456u64
+    gb.regs.cpu.total_t_cycles = 987654u64
+    gb.regs.bus.if_reg = 0
+    gb.regs.bus.ie_reg = 0
+    gb.regs.bus.oam_dma_pending = false
+    gb.regs.bus.oam_dma_active = false
+    gb.regs.bus.hdma_active = false
+    gb.regs.bus.hdma_hblank_done = false
+    gb.regs.bus.serial_bits_left = 0
+    gb.regs.bus.sc = if model == MODEL_DMG { 0x7E } else { 0x7F }
+    gb.regs.apu.audio_enabled = false
+    gb.regs.apu.enabled = false
+    gb.regs.apu.ch1_enabled = false
+    gb.regs.apu.ch2_enabled = false
+    gb.regs.apu.ch3_enabled = false
+    gb.regs.apu.ch4_enabled = false
+    gb.regs.mbc.mbc_type = MBC_ROM_ONLY
+    gb.regs.mbc.has_rtc = false
+    gb.regs.ppu.lcdc = 0
+    gb.regs.ppu.render_enabled = false
+}
+
+test "halt timer closed form matches manual idle ticks" {
+    let models = [HwModel(MODEL_DMG), HwModel(MODEL_CGB)]
+    for mi in 0..2u64 {
+        let model = models[mi]
+        let seed0 = 0x9E3779B97F4A7C15u64 + mi * 17u64
+        let s = seed0
+        for _trial in 0..400u64 {
+            s = ht_rand(s)
+            let ds: bool = (s & 1u64) != 0
+            s = ht_rand(s)
+            let tac_raw = (s >> 8).to_u8() & 0x07u8
+            let tac: u8 = tac_raw | 0xF8
+            s = ht_rand(s)
+            let c = (s >> 16).to_u16()
+            s = ht_rand(s)
+            let tima = (s >> 16).to_u8()
+            let tma = (s >> 24).to_u8()
+            let prev = (s & 0x1000000u64) != 0
+            let overflow_pending = (s & 0x2000000u64) != 0
+            let reload_cycle = (s & 0x4000000u64) != 0
+            s = ht_rand(s)
+            let serial = (s & 0x7Fu64).to_u16()
+            s = ht_rand(s)
+            let budget: u64 = 1u64 + ((s >> 8) % 63u64)
+
+            let g1 = Gb.new_raw(model)
+            ht_quiesce(mut g1, model)
+            g1.regs.timer = TimerState {
+                sys_counter: c,
+                tima: tima,
+                tma: tma,
+                tac: tac,
+                prev_and_bit: prev,
+                overflow_pending: overflow_pending,
+                reload_cycle: reload_cycle,
+            }
+            g1.regs.cpu.double_speed = ds
+            g1.regs.bus.serial_cycles = serial
+            g1.regs.bus.if_reg = 0
+            let g2 = g1.clone()
+            let fb1 = FrameSink.new()
+            let fb2 = FrameSink.new()
+            let a1 = AudioSink.new()
+            let a2 = AudioSink.new()
+            let rom = [0u8; 512]
+            let advanced = g1.regs.cpu.total_m_cycles
+            let did = halt_skip(mut g1.regs, mut g1.mem, rom, mut fb1, mut a1, budget)
+            let moved = g1.regs.cpu.total_m_cycles - advanced
+            if did {
+                assert moved >= 1u64
+                assert moved <= budget
+            } else {
+                assert moved == 0u64
+            }
+            for _i in 0..moved {
+                bus_tick_m_cycle(mut g2, rom, mut fb2, mut a2)
+            }
+            assert g1.regs.timer == g2.regs.timer
+            assert g1.regs.bus == g2.regs.bus
+            assert g1.regs.cpu == g2.regs.cpu
+            assert g1.regs.ppu == g2.regs.ppu
+            assert g1.regs.apu.frame_seq_step == g2.regs.apu.frame_seq_step
+            assert g1.regs.mbc == g2.regs.mbc
+        }
+    }
+}
+
+priv fn ht_ppu_state(s_in: u64, ds: bool) -> PpuState {
+    let p = PpuState.post_boot(HwModel(MODEL_DMG))
+    let s = s_in
+    s = ht_rand(s)
+    let kind: u8 = (s & 7u64).to_u8()
+    s = ht_rand(s)
+    let phys = (s >> 8).to_u8() % 154u8
+    let lcd_on = kind != 0
+    p.lcdc = if lcd_on { 0x91 } else { 0x11 }
+    p.phys_line = Scanline(phys)
+    p.ly = Scanline(if phys < 144u8 { phys } else { phys })
+    p.scx = (s & 7u64).to_u8()
+    p.mode3_len = 172u16 + ((s >> 12) & 7u64).to_u16() + if ((s >> 16) & 1u64) != 0 { 6u16 } else { 0u16 }
+    p.line_sprite_count = SpriteCount(0)
+    p.window_ly = 0
+    p.line_rendered = false
+    p.render_enabled = (s & 0x20000u64) != 0
+    p.stat_irq_line = false
+    p.stat_write_glitch = false
+    p.lcd_just_enabled = false
+    p.frame_ready = false
+    if kind == 0 {
+        p.mode = PpuMode(0)
+        p.dot = 0
+    } else if kind == 1 || kind == 2 {
+        p.mode = PpuMode(2)
+        let d = (s >> 24) % 80u64
+        p.dot = if ds { (d & 0x7Eu64).to_u16() } else { (d & 0x7Cu64).to_u16() }
+        p.phys_line = if phys < 144u8 { Scanline(phys) } else { Scanline(0) }
+        p.ly = p.phys_line
+    } else if kind == 3 || kind == 4 {
+        p.mode = PpuMode(3)
+        let d = if ds { 80u16 + (((s >> 24) % 60u64).to_u16() * 2u16) } else { 80u16 + (((s >> 24) % 60u64).to_u16() * 4u16) }
+        let lim: u16 = 80u16 + p.mode3_len
+        p.dot = if d < lim { d } else { 80u16 }
+        p.phys_line = if phys < 144u8 { Scanline(phys) } else { Scanline(0) }
+        p.ly = p.phys_line
+    } else if kind == 5 {
+        p.mode = PpuMode(1)
+        let d = (s >> 24) % 456u64
+        p.dot = if ds { ((d / 2u64) * 2u64).to_u16() } else { ((d / 4u64) * 4u64).to_u16() }
+        p.phys_line = if phys < 144u8 { Scanline(144u8 + (phys % 10u8)) } else { Scanline(phys) }
+        p.ly = p.phys_line
+    } else if kind == 6 {
+        p.mode = PpuMode(1)
+        p.phys_line = Scanline(153)
+        p.ly = Scanline(153)
+        let d = (s >> 24) % 456u64
+        p.dot = if ds { ((d / 2u64) * 2u64).to_u16() } else { ((d / 4u64) * 4u64).to_u16() }
+    } else {
+        // post-boot snapshot
+        p.mode = PpuMode(1)
+        p.dot = 0
+        p.phys_line = Scanline(0)
+        p.ly = Scanline(0)
+    }
+    p
+}
+
+priv fn ht_assert_ppu(a: PpuState, b: PpuState) {
+    assert a.lcdc == b.lcdc
+    assert a.mode == b.mode
+    assert a.dot == b.dot
+    assert a.phys_line == b.phys_line
+    assert a.ly == b.ly
+    assert a.mode3_len == b.mode3_len
+    assert a.line_sprite_count == b.line_sprite_count
+    assert a.line_sprites == b.line_sprites
+    assert a.window_ly == b.window_ly
+    assert a.wy_triggered == b.wy_triggered
+    assert a.line_rendered == b.line_rendered
+    assert a.stat == b.stat
+    assert a.stat_irq_line == b.stat_irq_line
+    assert a.stat_write_glitch == b.stat_write_glitch
+    assert a.lcd_just_enabled == b.lcd_just_enabled
+    assert a.frame_ready == b.frame_ready
+    assert a.frame_count == b.frame_count
+    assert a.lyc_eq == b.lyc_eq
+    assert a.window_ly == b.window_ly
+}
+
+test "halt ppu closed form matches manual idle ticks" {
+    let seed0 = 0xD1B54A32D192ED03u64
+    let s = seed0
+    for _trial in 0..500u64 {
+        s = ht_rand(s)
+        let ds: bool = (s & 1u64) != 0
+        let g1 = Gb.new_raw(HwModel(MODEL_DMG))
+        ht_quiesce(mut g1, HwModel(MODEL_DMG))
+        g1.regs.cpu.double_speed = ds
+        g1.regs.timer.tac = 0xF8
+        g1.regs.timer.prev_and_bit = false
+        g1.regs.timer.sys_counter = 0
+        g1.regs.ppu = ht_ppu_state(s, ds)
+        g1.regs.bus.hdma_active = false
+        g1.regs.bus.oam_dma_pending = false
+        g1.regs.bus.oam_dma_active = false
+        g1.regs.bus.serial_bits_left = 0
+        let g2 = g1.clone()
+        let fb1 = FrameSink.new()
+        let fb2 = FrameSink.new()
+        let a1 = AudioSink.new()
+        let a2 = AudioSink.new()
+        let rom = [0u8; 512]
+        let budget: u64 = 1u64 + ((s >> 8) % (if ds { 126u64 } else { 63u64 }))
+        let before = g1.regs.cpu.total_m_cycles
+        let did = halt_skip(mut g1.regs, mut g1.mem, rom, mut fb1, mut a1, budget)
+        let moved = g1.regs.cpu.total_m_cycles - before
+        if did {
+            assert moved >= 1u64
+            assert moved <= budget
+        } else {
+            assert moved == 0u64
+        }
+        for _i in 0..moved {
+            bus_tick_m_cycle(mut g2, rom, mut fb2, mut a2)
+        }
+        ht_assert_ppu(g1.regs.ppu, g2.regs.ppu)
+        assert g1.regs.ppu == g2.regs.ppu
+        assert g1.regs.bus == g2.regs.bus
+        assert g1.regs.timer == g2.regs.timer
+        assert g1.regs.cpu == g2.regs.cpu
+        assert fb1.pixels == fb2.pixels
+    }
+}
+
+priv fn ht_apu_equal(a: ApuState, b: ApuState) -> bool {
+    a.enabled == b.enabled && a.nr50 == b.nr50 && a.nr51 == b.nr51 &&
+    a.frame_seq_step == b.frame_seq_step && a.prev_div_apu_bit == b.prev_div_apu_bit &&
+    a.ch1_enabled == b.ch1_enabled && a.ch1_dac == b.ch1_dac && a.ch1_nr10 == b.ch1_nr10 &&
+    a.ch1_nr11 == b.ch1_nr11 && a.ch1_nr12 == b.ch1_nr12 && a.ch1_nr13 == b.ch1_nr13 &&
+    a.ch1_nr14 == b.ch1_nr14 && a.ch1_length == b.ch1_length && a.ch1_timer == b.ch1_timer &&
+    a.ch1_duty_pos == b.ch1_duty_pos && a.ch1_vol == b.ch1_vol && a.ch1_env_timer == b.ch1_env_timer &&
+    a.ch1_sweep_enabled == b.ch1_sweep_enabled && a.ch1_sweep_timer == b.ch1_sweep_timer &&
+    a.ch1_sweep_shadow == b.ch1_sweep_shadow && a.ch1_sweep_neg_used == b.ch1_sweep_neg_used &&
+    a.ch2_enabled == b.ch2_enabled && a.ch2_dac == b.ch2_dac && a.ch2_nr21 == b.ch2_nr21 &&
+    a.ch2_nr22 == b.ch2_nr22 && a.ch2_nr23 == b.ch2_nr23 && a.ch2_nr24 == b.ch2_nr24 &&
+    a.ch2_length == b.ch2_length && a.ch2_timer == b.ch2_timer && a.ch2_duty_pos == b.ch2_duty_pos &&
+    a.ch2_vol == b.ch2_vol && a.ch2_env_timer == b.ch2_env_timer &&
+    a.ch3_enabled == b.ch3_enabled && a.ch3_dac == b.ch3_dac && a.ch3_nr30 == b.ch3_nr30 &&
+    a.ch3_nr31 == b.ch3_nr31 && a.ch3_nr32 == b.ch3_nr32 && a.ch3_nr33 == b.ch3_nr33 &&
+    a.ch3_nr34 == b.ch3_nr34 && a.ch3_length == b.ch3_length && a.ch3_timer == b.ch3_timer &&
+    a.ch3_pos == b.ch3_pos && a.ch3_sample_buf == b.ch3_sample_buf && a.ch3_just_read == b.ch3_just_read &&
+    a.ch3_read_ticks_ago == b.ch3_read_ticks_ago &&
+    a.ch4_enabled == b.ch4_enabled && a.ch4_dac == b.ch4_dac && a.ch4_nr41 == b.ch4_nr41 &&
+    a.ch4_nr42 == b.ch4_nr42 && a.ch4_nr43 == b.ch4_nr43 && a.ch4_nr44 == b.ch4_nr44 &&
+    a.ch4_length == b.ch4_length && a.ch4_timer == b.ch4_timer && a.ch4_lfsr == b.ch4_lfsr &&
+    a.ch4_vol == b.ch4_vol && a.ch4_env_timer == b.ch4_env_timer &&
+    a.audio_enabled == b.audio_enabled && a.sample_rate == b.sample_rate &&
+    a.sample_accum == b.sample_accum && a.hp_cap_l == b.hp_cap_l && a.hp_cap_r == b.hp_cap_r &&
+    a.ch_mute_mask == b.ch_mute_mask && a.accum_l == b.accum_l && a.accum_r == b.accum_r &&
+    a.accum_ticks == b.accum_ticks
+}
+
+test "halt audio mixing matches manual idle ticks bit for bit" {
+    let model = HwModel(MODEL_CGB)
+    let g1 = Gb.new_raw(model)
+    ht_quiesce(mut g1, model)
+    g1.regs.apu = ApuState.post_boot()
+    g1.regs.apu.audio_enabled = true
+    g1.regs.apu.ch1_enabled = true
+    g1.regs.apu.ch2_enabled = true
+    g1.regs.apu.ch3_enabled = true
+    g1.regs.apu.ch4_enabled = true
+    g1.regs.apu.sample_rate = 44100
+    g1.regs.ppu.render_enabled = false
+    g1.regs.timer.tac = 0xF8
+    g1.regs.timer.prev_and_bit = false
+    g1.regs.timer.sys_counter = 0
+    g1.regs.bus.serial_cycles = 0
+    let g2 = g1.clone()
+    let fb1 = FrameSink.new()
+    let fb2 = FrameSink.new()
+    let a1 = AudioSink.new()
+    let a2 = AudioSink.new()
+    let rom = [0u8; 512]
+    let before = g1.regs.cpu.total_m_cycles
+    let did = halt_skip(mut g1.regs, mut g1.mem, rom, mut fb1, mut a1, 60u64)
+    let moved = g1.regs.cpu.total_m_cycles - before
+    assert did && moved > 0u64
+    for _i in 0..moved {
+        bus_tick_m_cycle(mut g2, rom, mut fb2, mut a2)
+    }
+    assert g1.regs.cpu == g2.regs.cpu
+    assert g1.regs.timer == g2.regs.timer
+    assert g1.regs.ppu == g2.regs.ppu
+    assert g1.regs.bus == g2.regs.bus
+    assert ht_apu_equal(g1.regs.apu, g2.regs.apu)
+    assert a1.len == a2.len
+    for i in 0..a1.len {
+        assert a1.samples[i] == a2.samples[i]
+    }
+    assert fb1.pixels == fb2.pixels
+}

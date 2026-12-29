@@ -1,0 +1,124 @@
+namespace gb_core
+
+// Maximum PPU dots handled by a single burst. The APU tick is verified for
+// up to 252 dots (63 M-cycles at normal speed, 126 in double speed).
+const HALT_MAX_DOTS: u64 = 252
+
+// Maximum safe halted M-cycles before the next timer event (TIMA increment,
+// delayed reload, or DIV-APU frame-sequencer fall).
+@overflow(wrap)
+priv fn halt_timer_safe_ticks(timer: TimerState, double_speed: bool) -> u64 {
+    if timer.overflow_pending { return 0 }
+    let c: u16 = timer.sys_counter
+    let enabled: bool = (timer.tac & 0x04) != 0
+    let sel: u8 = timer.tac & 0x03
+    let bit: u16 = if sel == 0 { 9 } else if sel == 1 { 3 } else if sel == 2 { 5 } else { 7 }
+    let next_c: u16 = c + 1
+    let next_and: bool = enabled && (((next_c >> bit) & 1) != 0)
+    // A stale high prev_and_bit creates an edge on the very first T-cycle.
+    if timer.prev_and_bit && !next_and { return 0 }
+
+    let limit: u64 = 0xFFFFFF
+    if enabled {
+        let period: u64 = 1u64 << (bit.to_u64() + 1u64)
+        let rem: u64 = c.to_u64() % period
+        let delta: u64 = period - rem
+        let edge_steps: u64 = if delta == 1 { 1 + period } else { delta }
+        let edge_tick: u64 = (edge_steps + 3) / 4
+        limit = edge_tick - 1
+    }
+
+    let apu_bit: u16 = if double_speed { 13 } else { 12 }
+    let apu_period: u64 = 1u64 << (apu_bit.to_u64() + 1u64)
+    let apu_rem: u64 = c.to_u64() % apu_period
+    let apu_delta: u64 = apu_period - apu_rem
+    let apu_tick: u64 = (apu_delta + 3) / 4
+    let apu_safe: u64 = apu_tick - 1
+    if apu_safe < limit { limit = apu_safe }
+    limit
+}
+
+priv fn halt_timer_bit(sys_counter: u16, tac: u8) -> bool {
+    let sel: u8 = tac & 0x03
+    let bit: u16 = if sel == 0 { 9 } else if sel == 1 { 3 } else if sel == 2 { 5 } else { 7 }
+    ((sys_counter >> bit) & 1) != 0
+}
+
+// Maximum safe PPU dots before the next PPU transition edge, scan limit,
+// frame boundary, or STAT change. Zero means the next tick is a boundary.
+priv fn halt_ppu_safe_ticks(p: PpuState, ppu_dots: u16) -> u64 {
+    if p.stat_write_glitch { return 0 }
+    // LCD off: ppu_tick only blanks the frame once and ignores elapsed dots.
+    if (p.lcdc & 0x80) == 0 { return 0xFFFFFF }
+    // Post-boot snapshot reports mode 1 at line 0 dot 0; the first tick starts
+    // the line and updates mode/STAT.
+    if p.phys_line == 0 && p.dot == 0 && p.mode == 1 { return 0 }
+    let stop: u16 = if p.phys_line == 153 && p.dot < 4 {
+        4
+    } else if p.mode == 2 {
+        80
+    } else if p.mode == 3 {
+        80 + p.mode3_len
+    } else {
+        456
+    }
+    if stop <= p.dot { return 0 }
+    let avail: u64 = (stop - 1 - p.dot).to_u64()
+    avail / ppu_dots.to_u64()
+}
+
+/// Advance halted idle time in one exact burst. Returns true iff at least one
+/// M-cycle was advanced, stopping strictly before any PPU, TIMA/reload,
+/// DIV-APU, serial, DMA, or interrupt boundary. Callers fall back to cpu_step
+/// for one tick when this returns false.
+@overflow(wrap)
+pub fn halt_skip(mut regs: GbRegs, mut mem: GbMem, rom: [u8], mut fb: FrameSink, mut audio: AudioSink, budget: u64) -> bool {
+    if !regs.cpu.halted || regs.cpu.stopped || regs.cpu.halt_bug { return false }
+    if budget == 0u64 { return false }
+    // A pending interrupt wakes the CPU instead of ticking an idle cycle.
+    if (regs.bus.ie_reg & regs.bus.if_reg & 0x1F) != 0 { return false }
+    // OAM DMA and active serial transfers change state every tick.
+    if regs.bus.oam_dma_pending || regs.bus.oam_dma_active { return false }
+    if regs.bus.serial_bits_left != 0 && (regs.bus.sc & 0x81) == 0x81 { return false }
+
+    let double_speed: bool = regs.cpu.double_speed
+    let ppu_dots: u16 = if double_speed { 2 } else { 4 }
+    let max_ticks: u64 = HALT_MAX_DOTS / ppu_dots.to_u64()
+    let ticks: u64 = if budget < max_ticks { budget } else { max_ticks }
+
+    let timer_safe: u64 = halt_timer_safe_ticks(regs.timer, double_speed)
+    if timer_safe < ticks { ticks = timer_safe }
+    let ppu_safe: u64 = halt_ppu_safe_ticks(regs.ppu, ppu_dots)
+    if ppu_safe < ticks { ticks = ppu_safe }
+    if ticks == 0u64 { return false }
+
+    let dots: u16 = (ppu_dots.to_u64() * ticks).to_u16()
+
+    // Timer closed form: no TIMA edge, reload, or DIV-APU fall lies inside.
+    regs.timer.sys_counter = regs.timer.sys_counter + (ticks * 4u64).to_u16()
+    regs.timer.prev_and_bit = ((regs.timer.tac & 0x04) != 0) && halt_timer_bit(regs.timer.sys_counter, regs.timer.tac)
+    regs.timer.reload_cycle = false
+
+    ppu_tick(mut regs.ppu, mut regs.bus, mem, dots, mut fb)
+    // Batched apu_tick matches per-tick integer state, but the f32 mixer
+    // accumulator rounds per call, so keep per-M-cycle segmentation while
+    // audio mixing is active.
+    if regs.apu.audio_enabled && regs.apu.sample_rate != 0 {
+        let i: u64 = 0
+        while i < ticks {
+            apu_tick(mut regs.apu, mem, ppu_dots.to_u32(), mut audio)
+            i = i + 1u64
+        }
+    } else {
+        apu_tick(mut regs.apu, mem, dots.to_u32(), mut audio)
+    }
+    mbc_tick_rtc(mut regs.mbc, dots.to_u32())
+
+    if regs.bus.model == MODEL_DMG {
+        regs.bus.serial_cycles = ((regs.bus.serial_cycles.to_u64() + ticks) % 128u64).to_u16()
+    }
+
+    regs.cpu.total_m_cycles = regs.cpu.total_m_cycles + ticks
+    regs.cpu.total_t_cycles = regs.cpu.total_t_cycles + ticks * 4u64
+    true
+}

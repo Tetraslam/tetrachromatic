@@ -2,18 +2,29 @@
 """End-to-end Python FPS benchmark for the vectorised Game Boy gym.
 
 Runs ``tetrachromatic_gym.VectorGameBoyEnv`` over both bundled ROMs, batch
-sizes 16/64/128 and three modes:
+sizes 16/64/128/256 and three modes matching the native benchmark:
 
-  headless  frames_per_step=1, render_last=0   (no pixel compositing)
-  render    frames_per_step=1, render_last=1   (composite every frame)
-  skip4     frames_per_step=4, render_last=1   (4 frames per env step, last rendered)
+  headless  frames_per_step=16, render_last=0   (no pixel compositing)
+  skip4     frames_per_step=4, render_last=1    (4 frames per env step, last rendered)
+  full      frames_per_step=1, render_last=1    (composite every frame)
 
 Every trial calls the Python wrapper's ``step()`` in a tight loop, so the
-numbers include ctypes/NumPy overhead (end-to-end Python throughput).
+numbers include ctypes/NumPy overhead (end-to-end Python throughput).  A
+"frame" is one emulated Game Boy frame: ``env_steps * frames_per_step``, and
+the headless target counts frames the same way.
 
     python3 gym/python/benchmark_gym.py
-    python3 gym/python/benchmark_gym.py --ns 16,64,128 --trials 3 --json
+    python3 gym/python/benchmark_gym.py --ns 16,64,128,256 --trials 3 --json
     python3 gym/python/benchmark_gym.py --require-target
+    python3 gym/python/benchmark_gym.py --cold --steps 16   # cold-start baseline
+
+Warmup policy: before the timed trials, each configuration runs at least
+``--min-warmup-frames`` (default 64) emulated frames per env in warmup
+trials, using ``max(--warmups, ceil(min_warmup_frames / (steps *
+frames_per_step)))`` trials.  ``--cold`` disables warmups entirely (zero
+warmup trials and frames) to capture a cold-start baseline. Each trial
+resets the emulator, then advances 64 untimed headless frames per lane
+before starting the timer. With ``--cold`` timing starts at reset instead.
 
 100,000+ frames/s headless is the design target.
 """
@@ -46,13 +57,19 @@ ROM_NAMES = ("kits-way-home.gbc", "signal-lost.gb")
 TARGET_FPS = 100_000
 
 MODES = {
-    "headless": {"frames_per_step": 1, "render_last": 0},
-    "render": {"frames_per_step": 1, "render_last": 1},
+    "headless": {"frames_per_step": 16, "render_last": 0},
     "skip4": {"frames_per_step": 4, "render_last": 1},
+    "full": {"frames_per_step": 1, "render_last": 1},
 }
+
+#: Older mode names accepted for backwards compatibility.
+MODE_ALIASES = {"render": "full"}
 
 MIN_STEPS = 4
 MAX_STEPS = 4096
+DEFAULT_WARMUPS = 1
+DEFAULT_MIN_WARMUP_FRAMES = 64
+DEFAULT_SETTLE_FRAMES = 64
 
 
 def find_rom_dir() -> Path | None:
@@ -92,12 +109,25 @@ def run_trial(
     steps: int,
     frames_per_step: int,
     render_last: bool,
+    settle_frames: int = 0,
 ) -> float:
-    """Time ``steps`` wrapper calls; returns wall milliseconds."""
+    """Time ``steps`` wrapper calls; returns wall milliseconds.
+
+    After reset and GC setup, when ``settle_frames > 0`` one untimed settle
+    step runs ``settle_frames`` frames per env so the timer never starts
+    immediately after a reset.
+    """
     env.reset()
     gc.collect()
     gc.disable()
     try:
+        if settle_frames > 0:
+            env.step(
+                table[0],
+                frames_per_step=settle_frames,
+                render_last=False,
+                reward_mode=0,
+            )
         t0 = time.perf_counter_ns()
         for t in range(steps):
             env.step(
@@ -145,6 +175,8 @@ def bench_config(
     trials: int,
     warmups: int,
     target_seconds: float,
+    min_warmup_frames: int = DEFAULT_MIN_WARMUP_FRAMES,
+    cold: bool = False,
 ) -> dict:
     cfg = MODES[mode]
     fps = cfg["frames_per_step"]
@@ -152,11 +184,25 @@ def bench_config(
     if steps is None:
         steps = choose_steps(env, table, fps, render_last, target_seconds)
 
-    for _ in range(warmups):
-        run_trial(env, table, steps, fps, render_last)
+    per_trial_frames = steps * fps
+    settle_frames = 0 if cold else DEFAULT_SETTLE_FRAMES
+    if cold:
+        warmups_effective = 0
+    else:
+        min_trials = (
+            (min_warmup_frames + per_trial_frames - 1) // per_trial_frames
+            if min_warmup_frames > 0
+            else 0
+        )
+        warmups_effective = max(warmups, min_trials)
+    warmup_frames_per_env = warmups_effective * per_trial_frames
+
+    for _ in range(warmups_effective):
+        run_trial(env, table, steps, fps, render_last, settle_frames)
 
     trial_ms = [
-        run_trial(env, table, steps, fps, render_last) for _ in range(trials)
+        run_trial(env, table, steps, fps, render_last, settle_frames)
+        for _ in range(trials)
     ]
     median_ms = statistics.median(trial_ms)
     seconds = median_ms / 1000.0
@@ -174,7 +220,13 @@ def bench_config(
         "trials_ms": [round(x, 3) for x in trial_ms],
         "median_ms": round(median_ms, 3),
         "env_steps_per_s": round(env_steps / seconds, 1),
+        "observations_per_s": round(env_steps / seconds, 1),
         "frames_per_s": round(frames / seconds, 1),
+        "warmups_effective": warmups_effective,
+        "warmup_frames_per_env": warmup_frames_per_env,
+        "settle_frames": settle_frames,
+        "settle_frames_per_env": settle_frames,
+        "cold": cold,
         "done_seen": bool(np.any(env.dones)),
     }
 
@@ -186,10 +238,38 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--rom-dir", help="directory holding both bundled ROMs")
     ap.add_argument("--roms", default=",".join(ROM_NAMES), help="comma list of ROM names")
-    ap.add_argument("--ns", default="16,64,128", help="comma list of batch sizes")
-    ap.add_argument("--modes", default="headless,render,skip4")
+    ap.add_argument(
+        "--ns", default="16,64,128,256", help="comma list of batch sizes"
+    )
+    ap.add_argument(
+        "--modes",
+        default="headless,skip4,full",
+        help="comma list of modes: headless, skip4, full (alias: render=full)",
+    )
     ap.add_argument("--trials", type=int, default=5)
-    ap.add_argument("--warmups", type=int, default=1)
+    ap.add_argument(
+        "--warmups",
+        type=int,
+        default=None,
+        help=(
+            "minimum warmup trials per config before timing "
+            f"(default {DEFAULT_WARMUPS}; ignored when --cold)"
+        ),
+    )
+    ap.add_argument(
+        "--min-warmup-frames",
+        type=int,
+        default=DEFAULT_MIN_WARMUP_FRAMES,
+        help=(
+            "minimum emulated frames per env to run in warmup before timing "
+            f"(default {DEFAULT_MIN_WARMUP_FRAMES})"
+        ),
+    )
+    ap.add_argument(
+        "--cold",
+        action="store_true",
+        help="disable all warmups (zero warmup frames) for a cold-start baseline",
+    )
     ap.add_argument(
         "--steps",
         type=int,
@@ -226,14 +306,38 @@ def main(argv: list[str] | None = None) -> int:
     roms = [r.strip() for r in args.roms.split(",") if r.strip()]
     if not roms:
         parser.error("--roms is empty")
-    modes = [m.strip() for m in args.modes.split(",") if m.strip()]
-    for m in modes:
-        if m not in MODES:
-            parser.error(f"unknown mode {m!r}; choose from {sorted(MODES)}")
+    modes: list[str] = []
+    for raw in (m.strip() for m in args.modes.split(",")):
+        if not raw:
+            continue
+        mode = MODE_ALIASES.get(raw, raw)
+        if mode not in MODES:
+            parser.error(
+                f"unknown mode {raw!r}; choose from {sorted(MODES)}"
+                + (f" (aliases: {sorted(MODE_ALIASES)})" if MODE_ALIASES else "")
+            )
+        if mode != raw:
+            print(
+                f"note: mode {raw!r} is an alias for {mode!r}",
+                file=sys.stderr,
+            )
+        if mode not in modes:
+            modes.append(mode)
+    if not modes:
+        parser.error("--modes is empty")
     if args.trials < 1:
         parser.error("--trials must be >= 1")
-    if args.warmups < 0:
+    requested_warmups = DEFAULT_WARMUPS if args.warmups is None else args.warmups
+    if requested_warmups < 0:
         parser.error("--warmups must be >= 0")
+    if args.min_warmup_frames < 0:
+        parser.error("--min-warmup-frames must be >= 0")
+    if args.cold and args.warmups is not None and args.warmups > 0:
+        print(
+            f"note: --cold overrides --warmups {args.warmups}; running zero "
+            "warmup trials",
+            file=sys.stderr,
+        )
     if args.steps is not None and args.steps < 1:
         parser.error("--steps must be >= 1")
     if args.target_seconds <= 0:
@@ -282,8 +386,10 @@ def main(argv: list[str] | None = None) -> int:
                         tables[n],
                         args.steps,
                         args.trials,
-                        args.warmups,
+                        requested_warmups,
                         args.target_seconds,
+                        args.min_warmup_frames,
+                        args.cold,
                     )
                     steps = row["steps"]
                     results.append(row)
@@ -306,7 +412,10 @@ def main(argv: list[str] | None = None) -> int:
             "ns": ns,
             "modes": modes,
             "trials": args.trials,
-            "warmups": args.warmups,
+            "warmups": requested_warmups,
+            "min_warmup_frames": args.min_warmup_frames,
+            "settle_frames_per_env": 0 if args.cold else DEFAULT_SETTLE_FRAMES,
+            "cold": args.cold,
             "steps_override": args.steps,
             "target_seconds": args.target_seconds,
         },
@@ -323,15 +432,22 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(
             "| ROM | N | mode | frames/step | render_last | steps | "
-            "env-steps/s | frames/s | median ms | trials |"
+            "warmups | warmup frames/env | settle frames/env | env-steps/s | "
+            "frames/s | median ms | trials | cold |"
         )
-        print("| --- | --: | --- | --: | --: | --: | --: | --: | --: | --: |")
+        print(
+            "| --- | --: | --- | --: | --: | --: | --: | --: | --: | --: | --: | "
+            "--: | --: | --- |"
+        )
         for r in results:
             print(
                 f"| {r['rom']} | {r['n']} | {r['mode']} | {r['frames_per_step']} | "
-                f"{r['render_last']} | {r['steps']} | {r['env_steps_per_s']:,.0f} | "
+                f"{r['render_last']} | {r['steps']} | "
+                f"{r['warmups_effective']} | {r['warmup_frames_per_env']} | "
+                f"{r['settle_frames']} | "
+                f"{r['env_steps_per_s']:,.0f} | "
                 f"{r['frames_per_s']:,.0f} | {r['median_ms']:.2f} | "
-                f"{len(r['trials_ms'])} |"
+                f"{len(r['trials_ms'])} | {r['cold']} |"
             )
         print(f"\nHeadless FPS vs {TARGET_FPS:,} target:")
         for rom in roms:

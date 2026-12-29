@@ -76,6 +76,7 @@ pub const FLAG_H: u8 = 0x20
 pub const FLAG_C: u8 = 0x10
 
 /// Output sinks passed by caller so core never allocates in the hot loop.
+@repr(C)
 pub struct FrameSink {
     pub pixels: [u32; 23040]
 }

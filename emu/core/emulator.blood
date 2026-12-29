@@ -13,28 +13,46 @@ pub fn emu_new_with_model(rom: [u8], model: HwModel) -> Gb {
     gb
 }
 
+/// Run emulator for exactly one video frame (up to 70,224 PPU dots / next VBlank), on split register and memory borrows.
+/// Clears `audio` sink at entry when `regs.apu.audio_enabled` is true.
+pub fn emu_step_frame_parts(mut regs: GbRegs, mut mem: GbMem, rom: [u8], mut fb: FrameSink, mut audio: AudioSink) -> u64 {
+    audio.clear()
+    regs.ppu.frame_ready = false
+    let start_m = regs.cpu.total_m_cycles
+    let max_m: u64 = if regs.cpu.double_speed { 36000 } else { 18000 }
+    while !regs.ppu.frame_ready && (regs.cpu.total_m_cycles - start_m) < max_m {
+        if regs.cpu.halted && !regs.apu.audio_enabled {
+            let budget = max_m - (regs.cpu.total_m_cycles - start_m)
+            if halt_lines(mut regs, mem, mut fb, mut audio, budget) { continue }
+            if !regs.bus.hdma_active && !regs.timer.reload_cycle &&
+                halt_skip(mut regs, mut mem, rom, mut fb, mut audio, budget) { continue }
+        }
+        let _ = cpu_step_parts(mut regs, mut mem, rom, mut fb, mut audio)
+    }
+    regs.cpu.total_m_cycles - start_m
+}
+
+/// Headless fast-path frame step for 100,000+ FPS RL gym, on split register and memory borrows.
+/// Disables audio synthesis and optionally skips pixel compositing while keeping 100% cycle-exact CPU/PPU/Timer/STAT/IRQ state.
+pub fn emu_step_frame_headless_parts(mut regs: GbRegs, mut mem: GbMem, rom: [u8], render: bool, mut fb: FrameSink, mut audio: AudioSink) -> u64 {
+    let prev_render = regs.ppu.render_enabled
+    let prev_audio = regs.apu.audio_enabled
+    regs.ppu.render_enabled = render
+    regs.apu.audio_enabled = false
+    let m = emu_step_frame_parts(mut regs, mut mem, rom, mut fb, mut audio)
+    regs.ppu.render_enabled = prev_render
+    regs.apu.audio_enabled = prev_audio
+    m
+}
+
 /// Run emulator for exactly one video frame (up to 70,224 PPU dots / next VBlank).
 /// Clears `audio` sink at entry when `gb.regs.apu.audio_enabled` is true.
 pub fn emu_step_frame(mut gb: Gb, rom: [u8], mut fb: FrameSink, mut audio: AudioSink) -> u64 {
-    audio.clear()
-    gb.regs.ppu.frame_ready = false
-    let start_m = gb.regs.cpu.total_m_cycles
-    let max_m: u64 = if gb.regs.cpu.double_speed { 36000 } else { 18000 }
-    while !gb.regs.ppu.frame_ready && (gb.regs.cpu.total_m_cycles - start_m) < max_m {
-        let _ = cpu_step(mut gb, rom, mut fb, mut audio)
-    }
-    gb.regs.cpu.total_m_cycles - start_m
+    emu_step_frame_parts(mut gb.regs, mut gb.mem, rom, mut fb, mut audio)
 }
 
 /// Headless fast-path frame step for 100,000+ FPS RL gym.
 /// Disables audio synthesis and optionally skips pixel compositing while keeping 100% cycle-exact CPU/PPU/Timer/STAT/IRQ state.
 pub fn emu_step_frame_headless(mut gb: Gb, rom: [u8], render: bool, mut fb: FrameSink, mut audio: AudioSink) -> u64 {
-    let prev_render = gb.regs.ppu.render_enabled
-    let prev_audio = gb.regs.apu.audio_enabled
-    gb.regs.ppu.render_enabled = render
-    gb.regs.apu.audio_enabled = false
-    let m = emu_step_frame(mut gb, rom, mut fb, mut audio)
-    gb.regs.ppu.render_enabled = prev_render
-    gb.regs.apu.audio_enabled = prev_audio
-    m
+    emu_step_frame_headless_parts(mut gb.regs, mut gb.mem, rom, render, mut fb, mut audio)
 }

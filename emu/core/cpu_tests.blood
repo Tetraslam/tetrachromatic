@@ -7,9 +7,9 @@ test "EI matures once per instruction, DI cancels it and RETI enables immediatel
     let rom = [0u8; 32768]
     for next in [0u8, 0xFB, 0xF3, 0xD9] {
         gb.regs.cpu = CpuState.post_boot(HwModel(MODEL_DMG))
-        assert cpu_execute(mut gb, rom, 0xFB, mut fb, mut audio) == 1
+        assert cpu_execute(mut gb.regs, mut gb.mem, rom, 0xFB, mut fb, mut audio) == 1
         assert !gb.regs.cpu.ime && gb.regs.cpu.ei_delay == 1
-        let _ = cpu_execute(mut gb, rom, next, mut fb, mut audio)
+        let _ = cpu_execute(mut gb.regs, mut gb.mem, rom, next, mut fb, mut audio)
         assert gb.regs.cpu.ime == (next != 0xF3)
         assert gb.regs.cpu.ei_delay == 0
     }
@@ -21,7 +21,7 @@ test "HALT suppresses exactly one opcode increment only for an already pending I
     let audio = AudioSink.new()
     let rom = [0u8; 32768]
     gb.regs.bus.ie_reg = 1
-    assert cpu_execute(mut gb, rom, 0x76, mut fb, mut audio) == 1
+    assert cpu_execute(mut gb.regs, mut gb.mem, rom, 0x76, mut fb, mut audio) == 1
     assert gb.regs.cpu.halt_bug && !gb.regs.cpu.halted
     // A suppressed increment makes LD B,d8 read its own opcode as data.
     let mapped = bus_peek(gb, rom, 0x100) == 0
@@ -34,7 +34,7 @@ test "HALT suppresses exactly one opcode increment only for an already pending I
         assert gb.regs.cpu.pc == 0x102
     }
     gb.regs.bus.ie_reg = 0
-    let _ = cpu_execute(mut gb, rom, 0x76, mut fb, mut audio)
+    let _ = cpu_execute(mut gb.regs, mut gb.mem, rom, 0x76, mut fb, mut audio)
     assert gb.regs.cpu.halted && !gb.regs.cpu.halt_bug
     let pc = gb.regs.cpu.pc
     assert cpu_step(mut gb, rom, mut fb, mut audio) == 1
@@ -108,9 +108,9 @@ test "EI then HALT consumes the bug on interrupt entry and stacks the HALT addre
     let rom = [0u8; 32768]
     gb.regs.bus.ie_reg = 1
     gb.regs.cpu.pc = 0x0101
-    assert cpu_execute(mut gb, rom, 0xFB, mut fb, mut audio) == 1
+    assert cpu_execute(mut gb.regs, mut gb.mem, rom, 0xFB, mut fb, mut audio) == 1
     gb.regs.cpu.pc = 0x0102
-    assert cpu_execute(mut gb, rom, 0x76, mut fb, mut audio) == 1
+    assert cpu_execute(mut gb.regs, mut gb.mem, rom, 0x76, mut fb, mut audio) == 1
     assert gb.regs.cpu.halt_bug && gb.regs.cpu.ime
     assert cpu_step(mut gb, rom, mut fb, mut audio) == 5
     assert !gb.regs.cpu.halt_bug && gb.regs.cpu.pc == 0x40
@@ -129,13 +129,13 @@ test "STOP toggles armed CGB speed both ways, skips padding on IRQ and wakes on 
     for i in 0u8..2 {
         gb.regs.cpu.speed_switch_armed = true
         gb.regs.timer.sys_counter = 1234
-        assert cpu_execute(mut gb, rom, 0x10, mut fb, mut audio) == 2
+        assert cpu_execute(mut gb.regs, mut gb.mem, rom, 0x10, mut fb, mut audio) == 2
         assert gb.regs.cpu.double_speed == (i == 0)
         assert !gb.regs.cpu.speed_switch_armed && !gb.regs.cpu.stopped
         assert gb.regs.timer.sys_counter == 0
     }
     gb.regs.bus.ie_reg = 1
-    assert cpu_execute(mut gb, rom, 0x10, mut fb, mut audio) == 1
+    assert cpu_execute(mut gb.regs, mut gb.mem, rom, 0x10, mut fb, mut audio) == 1
     assert gb.regs.cpu.stopped && gb.regs.cpu.pc == 0x102
     assert cpu_step(mut gb, rom, mut fb, mut audio) == 1
     assert gb.regs.cpu.stopped
@@ -158,9 +158,9 @@ test "Mooneye signatures are recognized only at unprefixed LD B,B" {
         } else if i == 2 {
             for j in 0u8..3 { cpu_set_pair(mut gb.regs.cpu, j, 0x4242) }
         }
-        assert cpu_cb(mut gb, rom, 0x40, mut fb, mut audio) == 2
+        assert cpu_cb(mut gb.regs, mut gb.mem, rom, 0x40, mut fb, mut audio) == 2
         assert !gb.regs.cpu.mooneye_hit
-        assert cpu_execute(mut gb, rom, 0x40, mut fb, mut audio) == 1
+        assert cpu_execute(mut gb.regs, mut gb.mem, rom, 0x40, mut fb, mut audio) == 1
         assert gb.regs.cpu.mooneye_hit
         assert gb.regs.cpu.mooneye_pass == (i == 1)
         assert gb.regs.cpu.mooneye_fail == (i == 2)
@@ -205,13 +205,13 @@ test "CB bit operations preserve carry and RES/SET preserve every flag" {
             gb.regs.cpu.a = x
             gb.regs.cpu.f = 0x50
             let index = bit * 8 + 7
-            assert cpu_cb(mut gb, rom, 0x40 + index, mut fb, mut audio) == 2
+            assert cpu_cb(mut gb.regs, mut gb.mem, rom, 0x40 + index, mut fb, mut audio) == 2
             assert gb.regs.cpu.a == x
             let flags = cpu_flags((x & mask) == 0, false, true, true)
             assert gb.regs.cpu.f == flags
-            assert cpu_cb(mut gb, rom, 0x80 + index, mut fb, mut audio) == 2
+            assert cpu_cb(mut gb.regs, mut gb.mem, rom, 0x80 + index, mut fb, mut audio) == 2
             assert gb.regs.cpu.a == (x & (0xFF ^ mask)) && gb.regs.cpu.f == flags
-            assert cpu_cb(mut gb, rom, 0xC0 + index, mut fb, mut audio) == 2
+            assert cpu_cb(mut gb.regs, mut gb.mem, rom, 0xC0 + index, mut fb, mut audio) == 2
             assert gb.regs.cpu.a == (x | mask) && gb.regs.cpu.f == flags
         }
     }
@@ -300,15 +300,15 @@ test "ADD SP and LD HL,SP+e8 differ only in destination and latency" {
     let audio = AudioSink.new()
     let rom = [0xFFu8; 32768]
     gb.regs.cpu.sp = 1
-    assert cpu_execute(mut gb, rom, 0xF8, mut fb, mut audio) == 3
+    assert cpu_execute(mut gb.regs, mut gb.mem, rom, 0xF8, mut fb, mut audio) == 3
     assert cpu_pair(gb.regs.cpu, 2) == 0 && gb.regs.cpu.sp == 1
     assert gb.regs.cpu.f == 0x30
     cpu_set_pair(mut gb.regs.cpu, 2, 0x1234)
-    assert cpu_execute(mut gb, rom, 0xE8, mut fb, mut audio) == 4
+    assert cpu_execute(mut gb.regs, mut gb.mem, rom, 0xE8, mut fb, mut audio) == 4
     assert cpu_pair(gb.regs.cpu, 2) == 0x1234 && gb.regs.cpu.sp == 0
     assert gb.regs.cpu.f == 0x30
     gb.regs.cpu.sp = 0
-    assert cpu_execute(mut gb, rom, 0xF1, mut fb, mut audio) == 3
+    assert cpu_execute(mut gb.regs, mut gb.mem, rom, 0xF1, mut fb, mut audio) == 3
     assert gb.regs.cpu.a == 0xFF && gb.regs.cpu.f == 0xF0
     assert gb.regs.cpu.sp == 2
 }
@@ -370,9 +370,9 @@ test "every base and CB encoding accounts for bus cycles on both branch paths" {
             let cycles = if mapped {
                 cpu_step(mut gb, rom, mut fb, mut audio)
             } else if mode == 2 {
-                cpu_cb(mut gb, rom, op, mut fb, mut audio)
+                cpu_cb(mut gb.regs, mut gb.mem, rom, op, mut fb, mut audio)
             } else {
-                cpu_execute(mut gb, rom, op, mut fb, mut audio)
+                cpu_execute(mut gb.regs, mut gb.mem, rom, op, mut fb, mut audio)
             }
             assert cycles == expected
             assert (gb.regs.cpu.f & 15) == 0
@@ -462,7 +462,7 @@ test "DMG Mode 2 OAM corruption matches Pan Docs row formulas at every dot" {
             if base >= 8 && base < 160 {
                 t_ref_oam(mut want, base, kind)
             }
-            bus_oam_corrupt(mut gb, 0xFE00, kind)
+            bus_oam_corrupt(mut gb.regs, mut gb.mem, 0xFE00, kind)
             assert t_oam_equal(gb, want)
             assert gb.regs.ppu.dot == dot
             assert gb.regs.cpu.total_m_cycles == 0
@@ -483,7 +483,7 @@ test "DMG OAM corruption respects address, model, mode and row boundaries" {
         if addr >= 0xFE00 && addr <= 0xFEFF {
             t_ref_oam(mut want, 48, 0)
         }
-        bus_oam_corrupt(mut gb, addr, 0)
+        bus_oam_corrupt(mut gb.regs, mut gb.mem, addr, 0)
         assert t_oam_equal(gb, want)
     }
 
@@ -497,9 +497,9 @@ test "DMG OAM corruption respects address, model, mode and row boundaries" {
         t_oam_init(mut gb)
         let want = Gb.new_raw(HwModel(MODEL_DMG))
         t_oam_init(mut want)
-        bus_oam_corrupt(mut gb, 0xFE00, 0)
-        bus_oam_corrupt(mut gb, 0xFE00, 1)
-        bus_oam_corrupt(mut gb, 0xFE00, 2)
+        bus_oam_corrupt(mut gb.regs, mut gb.mem, 0xFE00, 0)
+        bus_oam_corrupt(mut gb.regs, mut gb.mem, 0xFE00, 1)
+        bus_oam_corrupt(mut gb.regs, mut gb.mem, 0xFE00, 2)
         assert t_oam_equal(gb, want)
     }
 
@@ -512,7 +512,7 @@ test "DMG OAM corruption respects address, model, mode and row boundaries" {
         t_oam_init(mut gb)
         let want = Gb.new_raw(HwModel(MODEL_DMG))
         t_oam_init(mut want)
-        bus_oam_corrupt(mut gb, 0xFE00, 2)
+        bus_oam_corrupt(mut gb.regs, mut gb.mem, 0xFE00, 2)
         assert t_oam_equal(gb, want)
     }
 
@@ -528,7 +528,7 @@ test "DMG OAM corruption respects address, model, mode and row boundaries" {
             t_oam_init(mut want)
             let base = (dot.to_u64() / 4 + 1) * 8
             if base >= 8 && base < 160 { t_ref_oam(mut want, base, kind) }
-            bus_oam_corrupt(mut gb, 0xFE00, kind)
+            bus_oam_corrupt(mut gb.regs, mut gb.mem, 0xFE00, kind)
             assert t_oam_equal(gb, want)
         }
     }
@@ -556,7 +556,7 @@ test "DMG OAM corruption fires for LD A,(HL+/-), not (BC)/(DE), before the tick"
             cpu_set_pair(mut gb.regs.cpu, 1, 0xFE00)
         }
         t_ref_oam(mut want, 48, 1)
-        assert cpu_execute(mut gb, rom, op, mut fb, mut audio) == 2
+        assert cpu_execute(mut gb.regs, mut gb.mem, rom, op, mut fb, mut audio) == 2
         assert t_oam_equal(gb, want)
         assert gb.regs.ppu.dot == 24
         assert gb.regs.cpu.total_m_cycles == 1
@@ -584,7 +584,7 @@ test "DMG OAM corruption fires from INC/DEC rr IDU cycles using the old pair" {
             cpu_set_pair(mut gb.regs.cpu, rp, 0xFE00)
             t_ref_oam(mut want, 48, 0)
             let op: u8 = 0x03 + (rp << 4) + (dec << 3)
-            assert cpu_execute(mut gb, rom, op, mut fb, mut audio) == 2
+            assert cpu_execute(mut gb.regs, mut gb.mem, rom, op, mut fb, mut audio) == 2
             assert t_oam_equal(gb, want)
             assert gb.regs.ppu.dot == 24
             assert gb.regs.cpu.total_m_cycles == 1
@@ -602,7 +602,7 @@ test "DMG OAM corruption fires from INC/DEC rr IDU cycles using the old pair" {
     t_oam_init(mut gb)
     t_oam_init(mut want)
     cpu_set_pair(mut gb.regs.cpu, 1, 0x1234)
-    assert cpu_execute(mut gb, rom, 0x13, mut fb, mut audio) == 2
+    assert cpu_execute(mut gb.regs, mut gb.mem, rom, 0x13, mut fb, mut audio) == 2
     assert t_oam_equal(gb, want)
     assert gb.regs.ppu.dot == 24
     assert gb.regs.cpu.total_m_cycles == 1
@@ -627,7 +627,7 @@ test "PUSH and POP corrupt DMG OAM with SP drive and combined read" {
     t_ref_oam(mut want, 48, 0)
     t_ref_oam(mut want, 56, 0)
     t_ref_oam(mut want, 64, 0)
-    assert cpu_execute(mut gb, rom, 0xC5, mut fb, mut audio) == 4
+    assert cpu_execute(mut gb.regs, mut gb.mem, rom, 0xC5, mut fb, mut audio) == 4
     assert t_oam_equal(gb, want)
     assert gb.regs.cpu.sp == 0xFE00
     assert gb.regs.ppu.dot == 32
@@ -646,7 +646,7 @@ test "PUSH and POP corrupt DMG OAM with SP drive and combined read" {
     t_ref_oam(mut want_pop, 48, 2)
     t_ref_oam(mut want_pop, 48, 1)
     t_ref_oam(mut want_pop, 56, 1)
-    assert cpu_execute(mut pop, rom, 0xC1, mut fb, mut audio) == 3
+    assert cpu_execute(mut pop.regs, mut pop.mem, rom, 0xC1, mut fb, mut audio) == 3
     assert t_oam_equal(pop, want_pop)
     assert pop.regs.cpu.sp == 0xFE02
     assert pop.regs.ppu.dot == 28

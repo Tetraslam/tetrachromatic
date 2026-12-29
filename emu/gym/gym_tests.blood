@@ -25,6 +25,31 @@ priv fn test_lanes(n: u64) -> Vec<GymEnv> {
     lanes
 }
 
+test "gym rejects malformed register refinements before stepping or restoring" {
+    provide { std.tasks.PoolTasks } {
+        let lanes = test_lanes(2)
+        let rom = joypad_rom()
+        assert gym_init_batch(mut lanes, rom, 0) == 0
+        let slots = test_lanes(1)
+        let actions = [0u8; 2]
+        let fb = [42u32; 1]
+        let rewards = [9.0f32; 2]
+        let dones = [9u8; 2]
+        let offsets = [52u64, 62, 64, 65, 92, 94, 100, 113, 131, 145, 211, 214, 242, 243, 266, 269]
+        for off in offsets {
+            let original = lanes[1].regs_buf[off]
+            lanes[1].regs_buf[off] = 255
+            assert gym_step_batch(mut lanes, rom, actions, 1, 0, mut fb, mut rewards, mut dones, 0) == GYM_ERR_BUFFER
+            assert lanes[0].episode_steps == 0
+            assert rewards[0] == 9.0
+            slots[0].regs_buf = lanes[1].regs_buf
+            assert gym_snapshot_load(mut lanes, 0, slots, 0) == GYM_ERR_BUFFER
+            assert lanes[0].regs_buf[off] == original
+            lanes[1].regs_buf[off] = original
+        }
+    }
+}
+
 test "gym guards invalid lengths before stepping any lane" {
     provide { std.tasks.PoolTasks } {
         let lanes = test_lanes(2)
@@ -184,7 +209,7 @@ test "gym snapshot slots are independent and restore a different lane" {
         assert lanes[0].mem.wram[0] == 0
         assert lanes[1].mem.wram[0] == 0xDD
         for i in 0..512 { assert lanes[1].regs_buf[i] == slots[1].regs_buf[i] }
-        for i in 0..23040 { assert lanes[1].fb[i] == fb[i] }
+        for i in 0..23040 { assert lanes[1].fb.pixels[i] == fb[i] }
     }
 }
 

@@ -1,0 +1,45 @@
+namespace gb_gym
+
+// Exercise the frame scheduler against single-instruction stepping. cpu_step
+// advances exactly one machine cycle while halted and never coalesces.
+priv fn gym_compare_halt(rom: [u8]) {
+    let fast = gb_core.emu_new_auto(rom)
+    let slow = gb_core.emu_new_auto(rom)
+    fast.regs.apu.audio_enabled = false
+    slow.regs.apu.audio_enabled = false
+    let actual = gb_core.FrameSink.new()
+    let expected = gb_core.FrameSink.new()
+    let audio = gb_core.AudioSink.new()
+    for frame in 0..300 {
+        let action = ((frame / 16) * 31 & 255).to_u8()
+        gb_core.bus_set_buttons(mut fast.regs.bus, action)
+        gb_core.bus_set_buttons(mut slow.regs.bus, action)
+        let elapsed = gb_core.emu_step_frame(mut fast, rom, mut actual, mut audio)
+        let start = slow.regs.cpu.total_m_cycles
+        let limit: u64 = if slow.regs.cpu.double_speed { 36000 } else { 18000 }
+        slow.regs.ppu.frame_ready = false
+        while !slow.regs.ppu.frame_ready && slow.regs.cpu.total_m_cycles - start < limit {
+            let _ = gb_core.cpu_step(mut slow, rom, mut expected, mut audio)
+        }
+        assert elapsed == slow.regs.cpu.total_m_cycles - start
+        assert gym_regs_encode(fast.regs) == gym_regs_encode(slow.regs)
+        assert fast.mem.wram == slow.mem.wram
+        assert fast.mem.vram == slow.mem.vram
+        assert fast.mem.sram == slow.mem.sram
+        assert fast.mem.oam == slow.mem.oam
+        assert fast.mem.hram == slow.mem.hram
+        assert fast.mem.bg_pal == slow.mem.bg_pal
+        assert fast.mem.obj_pal == slow.mem.obj_pal
+        assert fast.mem.wave_ram == slow.mem.wave_ram
+        assert fast.mem.serial_buf == slow.mem.serial_buf
+        assert actual.pixels == expected.pixels
+    }
+}
+
+test "HALT bursts match single-cycle idle across 300 frames of each bundled game" {
+    provide { std.sys.SystemFs } {
+        let base = if std.sys.Fs.exists("../roms/kits-way-home.gbc")? { "../roms" } else { "../../roms" }
+        gym_compare_halt(std.sys.Fs.read("$base/kits-way-home.gbc")?)
+        gym_compare_halt(std.sys.Fs.read("$base/signal-lost.gb")?)
+    }
+}
