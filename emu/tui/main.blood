@@ -64,7 +64,13 @@ pub fn usage_text() -> str {
       --rows R        grid height in cells, 1..512 (default: 36)
       --tab 0|1|2     starting tab: 0 CPU, 1 PPU, 2 VRAM (default: 0)
       --ansi          emit ANSI escape output instead of plain text
-      --lcd-only      emit standalone 24-bit ANSI half-block LCD frame only
+      --lcd-only      emit only the LCD as a standalone 24-bit ANSI half-block
+                      frame (1:1 160x72 cells by default, aspect-fit to
+                      --cols x --rows)
+
+    environment:
+      NO_COLOR        non-empty value disables colour in --ansi output
+      TERM            "dumb" disables colour in --ansi output
 
     keys:
       Space           pause / resume emulation
@@ -97,12 +103,18 @@ priv fn cli_has_help(args: [str]) -> bool {
 }
 
 /// Returns the value following the flag at `i`, advancing `i` onto it.
+/// Rejects a token starting with `-` so a missing value does not swallow the
+/// next option (a literal path starting with `-` must be written `./-name`).
 priv fn cli_next_value(args: [str], mut i: u64, flag: str) -> str fails { CliError } {
     i += 1u64
     if i >= args.len() {
         fail CliError { msg: "$flag requires a value" }
     }
-    args[i].clone()
+    let v: str = args[i].clone()
+    if v.len() > 0u64 && v.byte(0) == '-' {
+        fail CliError { msg: "$flag: missing value before option $v" }
+    }
+    v
 }
 
 /// Parses a decimal flag value, mapping number failures to `CliError`.
@@ -136,6 +148,8 @@ priv fn parse_cli_args_inner(args: [str]) -> CliConfig fails { CliError } {
     }
     let cfg = CliConfig { mode: .Interactive }
     let saw_opt = false
+    let saw_cols = false
+    let saw_rows = false
     let i: u64 = 0u64
     while i < args.len() {
         let a: str = args[i].clone()
@@ -159,6 +173,7 @@ priv fn parse_cli_args_inner(args: [str]) -> CliConfig fails { CliError } {
             cfg.frames = n
         } else if a == "--cols" {
             saw_opt = true
+            saw_cols = true
             let raw = cli_next_value(args, mut i, "--cols")?
             let n = cli_parse_u64("--cols", raw)?
             if n == 0u64 || n > CLI_MAX_COLS.to_u64() {
@@ -167,6 +182,7 @@ priv fn parse_cli_args_inner(args: [str]) -> CliConfig fails { CliError } {
             cfg.cols = n.to_u16()
         } else if a == "--rows" {
             saw_opt = true
+            saw_rows = true
             let raw = cli_next_value(args, mut i, "--rows")?
             let n = cli_parse_u64("--rows", raw)?
             if n == 0u64 || n > CLI_MAX_ROWS.to_u64() {
@@ -206,6 +222,18 @@ priv fn parse_cli_args_inner(args: [str]) -> CliConfig fails { CliError } {
     if cfg.rom_path.len() == 0u64 {
         fail CliError { msg: "missing <rom.gb> (try --help)" }
     }
+    if cfg.lcd_only {
+        if !saw_cols && !saw_rows {
+            cfg.cols = 160u16
+            cfg.rows = 72u16
+        } else if saw_cols && !saw_rows {
+            let r: u64 = std.num.max<u64>((cfg.cols.to_u64() * 9u64) / 20u64, 1u64)
+            cfg.rows = if r > CLI_MAX_ROWS.to_u64() { CLI_MAX_ROWS } else { r.to_u16() }
+        } else if !saw_cols && saw_rows {
+            let c: u64 = std.num.max<u64>((cfg.rows.to_u64() * 20u64) / 9u64, 1u64)
+            cfg.cols = if c > CLI_MAX_COLS.to_u64() { CLI_MAX_COLS } else { c.to_u16() }
+        }
+    }
     cfg
 }
 
@@ -236,6 +264,27 @@ priv fn write_stdout_line(s: str) -> bool needs { std.sys.Stdio } {
     ok
 }
 
+/// Writes raw `s` to stdout without appending a newline; false on write failure.
+priv fn write_stdout_raw(s: str) -> bool needs { std.sys.Stdio } {
+    let ok: bool = try {
+        std.sys.Stdio.write_out(s)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+/// Writes a snapshot to stdout, adding a newline only when it lacks one.
+priv fn write_stdout_snapshot(s: str) -> bool needs { std.sys.Stdio } {
+    let n: u64 = s.len()
+    if n > 0u64 && s.byte(n - 1u64) == 10u8 {
+        write_stdout_raw(s)
+    } else {
+        write_stdout_line(s)
+    }
+}
+
 /// Writes usage to stdout and returns the help exit status.
 priv fn run_help() -> u8 needs { std.sys.Stdio } {
     if write_stdout_line(usage_text()) { 0u8 } else { 1u8 }
@@ -259,7 +308,7 @@ priv fn read_rom(path: str) -> Vec<u8> needs { std.sys.Fs } {
 }
 
 /// Runs one headless frame render for `cfg` and returns the exit status.
-priv fn run_headless(cfg: CliConfig) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+priv fn run_headless(cfg: CliConfig) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let rom: Vec<u8> = read_rom(cfg.rom_path)
     if rom.len() == 0u64 {
         std.sys.Stdio.eprintln("gb_tui: cannot read ROM: ${cfg.rom_path}")
@@ -269,16 +318,24 @@ priv fn run_headless(cfg: CliConfig) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     let app: DebuggerApp = DebuggerApp.new(move rom, name, DEFAULT_REWIND_CAP)
     app.step_n_frames(cfg.frames)
     app.tab = InspectorTab.from_index(cfg.tab.to_u64())
+    let no_color: str = std.sys.Env.var("NO_COLOR") ?? ""
+    let term: str = std.sys.Env.var("TERM") ?? ""
+    let color_ok: bool = no_color.len() == 0u64 && term != "dumb"
+    let caps: terminal.Caps = terminal.caps_for_env("xterm-256color", "truecolor", .None, .None, false)
+    let lcd_area: ui.tokens.Area = ui.tokens.Area.new(0u16, 0u16, cfg.cols, cfg.rows)
+    let lcd_fit: ViewportFit = compute_viewport_fit(lcd_area)
     let snap: str = if cfg.lcd_only {
-        render_fb_ansi_snapshot(app.fb, cfg.cols.to_u64(), cfg.rows.to_u64())
+        render_fb_ansi_snapshot(app.fb, lcd_fit.cols, lcd_fit.rows)
+    } else if cfg.ansi && color_ok {
+        render_headless_snapshot_with_caps(app, cfg.cols, cfg.rows, true, caps)
     } else {
-        render_headless_snapshot(app, cfg.cols, cfg.rows, cfg.ansi)
+        render_headless_snapshot(app, cfg.cols, cfg.rows, false)
     }
-    if write_stdout_line(snap) { 0u8 } else { 1u8 }
+    if write_stdout_snapshot(snap) { 0u8 } else { 1u8 }
 }
 
 /// Loads the ROM and runs the interactive TUI debugger.
-priv fn run_interactive_cmd(cfg: CliConfig) -> u8 needs { std.sys.Stdio, std.sys.Fs, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+priv fn run_interactive_cmd(cfg: CliConfig) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     let rom: Vec<u8> = read_rom(cfg.rom_path)
     if rom.len() == 0u64 {
         std.sys.Stdio.eprintln("gb_tui: cannot read ROM: ${cfg.rom_path}")
@@ -290,11 +347,11 @@ priv fn run_interactive_cmd(cfg: CliConfig) -> u8 needs { std.sys.Stdio, std.sys
 }
 
 /// Interactive terminal event loop for the debugger; returns the process exit status.
-pub fn run_interactive(mut app: DebuggerApp) -> u8 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+pub fn run_interactive(mut app: DebuggerApp) -> u8 needs { std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     let cfg: tui.RunConfig = tui.RunConfig {
         alt_screen: true,
         inline_rows: 0u16,
-        mouse: true,
+        mouse: false,
         kitty: true,
         probes: true,
         tick_ms: 0u64,
@@ -308,7 +365,7 @@ pub fn run_interactive(mut app: DebuggerApp) -> u8 needs { terminal.HostSys, ter
         return 1u8
     }
     let wch: terminal.WakeChannel = terminal.WakeChannel.open()
-    let caps: terminal.Caps = terminal.caps_for_env("xterm-256color", "truecolor", .None, .Some("ghostty"), false)
+    let caps: terminal.Caps = terminal.caps_from_env()
     let ws: terminal.Winsize = h.size()
     let cols: u16 = if ws.ws_col > 0u16 { ws.ws_col } else { CLI_DEFAULT_COLS }
     let rows: u16 = if ws.ws_row > 0u16 { ws.ws_row } else { CLI_DEFAULT_ROWS }

@@ -138,7 +138,7 @@ pub struct TimelineStatus {
 
 /// Frame scrubber bar of `width` inner cells wrapped in brackets, e.g. `[======|---]`.
 /// The cursor marker (`|`) sits at `cursor * (width - 1) / (span - 1)`, where `span` is
-/// `cap` (falling back to `avail` when `cap == 0`); cells before it are `=`, later cells `-`.
+/// `avail` (falling back to `cap` when `avail == 0`); cells before it are `=`, later cells `-`.
 @overflow(wrap)
 pub fn fmt_scrubber_bar(cursor: u64, avail: u64, cap: u64, width: u64) -> str {
     if width == 0u64 {
@@ -146,7 +146,7 @@ pub fn fmt_scrubber_bar(cursor: u64, avail: u64, cap: u64, width: u64) -> str {
     }
     let cap_lim: u64 = if cap > 1_000_000_000u64 { 1_000_000_000u64 } else { cap }
     let avail_lim: u64 = if avail > 1_000_000_000u64 { 1_000_000_000u64 } else { avail }
-    let span: u64 = if cap_lim > 0u64 { cap_lim } else { avail_lim }
+    let span: u64 = if avail_lim > 0u64 { avail_lim } else { cap_lim }
     let c_lim: u64 = if cursor > 1_000_000_000u64 { 1_000_000_000u64 } else { cursor }
     let c: u64 = if c_lim > span { span } else { c_lim }
     let raw_pos: u64 = if span > 1u64 && width > 1u64 {
@@ -239,8 +239,13 @@ pub fn draw_timeline_and_status<Msg>(mut v: tui.View<Msg>, info: TimelineStatus)
     bp_s.push(" | BP HIT @ ")
     bp_s.push(fmt_hex4(info.hit_addr))
 
-    let progress_span: u64 = if info.cap_frames > 0u64 { info.cap_frames } else { info.avail_frames }
-    let pm: u16 = panels_timeline_permille(info.cursor_frame, progress_span)
+    let pm: u16 = if info.avail_frames > 1u64 {
+        panels_timeline_permille(info.cursor_frame, info.avail_frames - 1u64)
+    } else if info.avail_frames == 1u64 {
+        1000u16
+    } else {
+        panels_timeline_permille(info.cursor_frame, info.cap_frames)
+    }
     let prog_fg: tui.Color = if info.paused { warn_fg } else { accent_fg }
     let mask: u8 = info.apu_mute_mask
 
@@ -260,10 +265,10 @@ pub fn draw_timeline_and_status<Msg>(mut v: tui.View<Msg>, info: TimelineStatus)
                 v.span(color_s, text_st)
                 v.span(" | ", quiet_st)
                 v.span("CH:", quiet_st)
-                v.span("1", if (mask & 1u8) != 0u8 { ch_off_st } else { ch_on_st })
-                v.span("2", if (mask & 2u8) != 0u8 { ch_off_st } else { ch_on_st })
-                v.span("3", if (mask & 4u8) != 0u8 { ch_off_st } else { ch_on_st })
-                v.span("4", if (mask & 8u8) != 0u8 { ch_off_st } else { ch_on_st })
+                v.span(if (mask & 1u8) != 0u8 { "-" } else { "1" }, if (mask & 1u8) != 0u8 { ch_off_st } else { ch_on_st })
+                v.span(if (mask & 2u8) != 0u8 { "-" } else { "2" }, if (mask & 2u8) != 0u8 { ch_off_st } else { ch_on_st })
+                v.span(if (mask & 4u8) != 0u8 { "-" } else { "3" }, if (mask & 4u8) != 0u8 { ch_off_st } else { ch_on_st })
+                v.span(if (mask & 8u8) != 0u8 { "-" } else { "4" }, if (mask & 8u8) != 0u8 { ch_off_st } else { ch_on_st })
                 if info.hit_bp {
                     v.span(bp_s, bp_st)
                 }
@@ -271,15 +276,15 @@ pub fn draw_timeline_and_status<Msg>(mut v: tui.View<Msg>, info: TimelineStatus)
         }
         v.progress(permille: pm, width: .Fill, foreground: prog_fg, track_color: track_fg)
         let hints: Vec<tui.kit.KeyHint> = [
-            tui.kit.KeyHint { key: "R/[", label: "Rewind" },
-            tui.kit.KeyHint { key: "]", label: "Fwd" },
+            tui.kit.KeyHint { key: "R/[/]", label: "Rewind" },
             tui.kit.KeyHint { key: "Space", label: "Pause" },
-            tui.kit.KeyHint { key: "N", label: "Step" },
-            tui.kit.KeyHint { key: "F", label: "Frame" },
+            tui.kit.KeyHint { key: "N/F", label: "Step" },
             tui.kit.KeyHint { key: "B", label: "BP" },
             tui.kit.KeyHint { key: "C", label: "Color" },
             tui.kit.KeyHint { key: "1-4", label: "APU" },
-            tui.kit.KeyHint { key: "Tab", label: "Panel" },
+            tui.kit.KeyHint { key: "V/M", label: "VRAM" },
+            tui.kit.KeyHint { key: "-/=", label: "Mem" },
+            tui.kit.KeyHint { key: "Tab", label: "Tab" },
             tui.kit.KeyHint { key: "Q", label: "Quit" },
         ]
         tui.kit.key_hints(mut v, "timeline-key-hints", hints)
@@ -358,6 +363,43 @@ priv fn panels_cpu_irq_style(th: tui.Theme, if_reg: u8, ie_reg: u8, bit: u8) -> 
     }
 }
 
+/// Flag glyph: the flag letter when set, `-` when clear.
+priv fn panels_cpu_flag_glyph(letter: str, active: u8) -> str {
+    let s: str = ""
+    if active != 0u8 {
+        s.push(letter)
+    } else {
+        s.push("-")
+    }
+    s
+}
+
+/// Explicit binary state text, e.g. `IME:ON` or `IME:OFF`.
+priv fn panels_cpu_state_text(label: str, active: u8) -> str {
+    let s: str = ""
+    s.push(label)
+    if active != 0u8 {
+        s.push(":ON")
+    } else {
+        s.push(":OFF")
+    }
+    s
+}
+
+/// Explicit interrupt label: uppercase when enabled, lowercase when disabled; `!` when pending.
+priv fn panels_cpu_irq_text(on_text: str, off_text: str, if_reg: u8, ie_reg: u8, bit: u8) -> str {
+    let s: str = ""
+    if (ie_reg & bit) != 0u8 {
+        s.push(on_text)
+    } else {
+        s.push(off_text)
+    }
+    if (if_reg & bit) != 0u8 {
+        s.push("!")
+    }
+    s
+}
+
 /// Emits `LABEL VALUE` spans inside an open `v.rich` scope.
 priv fn panels_cpu_emit_pair<Msg>(mut v: tui.View<Msg>, label: str, value: str, lbl_st: tui.Style, val_st: tui.Style) {
     v.span(label, lbl_st)
@@ -386,15 +428,31 @@ priv fn panels_draw_cpu_regs<Msg>(mut v: tui.View<Msg>, gb: gb_core.Gb) {
     let pc_s = fmt_hex4(cpu.pc)
 
     let f = cpu.f
-    let z_st = panels_cpu_flag_style(th, panels_bit_on(f, gb_core.FLAG_Z))
-    let n_st = panels_cpu_flag_style(th, panels_bit_on(f, gb_core.FLAG_N))
-    let h_st = panels_cpu_flag_style(th, panels_bit_on(f, gb_core.FLAG_H))
-    let c_st = panels_cpu_flag_style(th, panels_bit_on(f, gb_core.FLAG_C))
+    let z_on: u8 = panels_bit_on(f, gb_core.FLAG_Z)
+    let n_on: u8 = panels_bit_on(f, gb_core.FLAG_N)
+    let h_on: u8 = panels_bit_on(f, gb_core.FLAG_H)
+    let c_on: u8 = panels_bit_on(f, gb_core.FLAG_C)
+    let z_st = panels_cpu_flag_style(th, z_on)
+    let n_st = panels_cpu_flag_style(th, n_on)
+    let h_st = panels_cpu_flag_style(th, h_on)
+    let c_st = panels_cpu_flag_style(th, c_on)
+    let z_ch: str = panels_cpu_flag_glyph("Z", z_on)
+    let n_ch: str = panels_cpu_flag_glyph("N", n_on)
+    let h_ch: str = panels_cpu_flag_glyph("H", h_on)
+    let c_ch: str = panels_cpu_flag_glyph("C", c_on)
 
-    let ime_st = panels_cpu_badge_style(th, th.ok, if cpu.ime { 1u8 } else { 0u8 })
-    let halt_st = panels_cpu_badge_style(th, th.warn, if cpu.halted { 1u8 } else { 0u8 })
-    let stop_st = panels_cpu_badge_style(th, th.warn, if cpu.stopped { 1u8 } else { 0u8 })
-    let speed_st = panels_cpu_badge_style(th, th.accent, if cpu.double_speed { 1u8 } else { 0u8 })
+    let ime_on: u8 = if cpu.ime { 1u8 } else { 0u8 }
+    let halt_on: u8 = if cpu.halted { 1u8 } else { 0u8 }
+    let stop_on: u8 = if cpu.stopped { 1u8 } else { 0u8 }
+    let speed_on: u8 = if cpu.double_speed { 1u8 } else { 0u8 }
+    let ime_st = panels_cpu_badge_style(th, th.ok, ime_on)
+    let halt_st = panels_cpu_badge_style(th, th.warn, halt_on)
+    let stop_st = panels_cpu_badge_style(th, th.warn, stop_on)
+    let speed_st = panels_cpu_badge_style(th, th.accent, speed_on)
+    let ime_s: str = panels_cpu_state_text("IME", ime_on)
+    let halt_s: str = panels_cpu_state_text("HALT", halt_on)
+    let stop_s: str = panels_cpu_state_text("STOP", stop_on)
+    let speed_s: str = panels_cpu_state_text("2X", speed_on)
 
     let if_s = fmt_hex2(bus.if_reg)
     let ie_s = fmt_hex2(bus.ie_reg)
@@ -403,6 +461,11 @@ priv fn panels_draw_cpu_regs<Msg>(mut v: tui.View<Msg>, gb: gb_core.Gb) {
     let tmr_st = panels_cpu_irq_style(th, bus.if_reg, bus.ie_reg, gb_core.IRQ_TIMER)
     let ser_st = panels_cpu_irq_style(th, bus.if_reg, bus.ie_reg, gb_core.IRQ_SERIAL)
     let joy_st = panels_cpu_irq_style(th, bus.if_reg, bus.ie_reg, gb_core.IRQ_JOYPAD)
+    let vbl_s: str = panels_cpu_irq_text("VBL", "vbl", bus.if_reg, bus.ie_reg, gb_core.IRQ_VBLANK)
+    let stat_s: str = panels_cpu_irq_text("STAT", "stat", bus.if_reg, bus.ie_reg, gb_core.IRQ_STAT)
+    let tmr_s: str = panels_cpu_irq_text("TMR", "tmr", bus.if_reg, bus.ie_reg, gb_core.IRQ_TIMER)
+    let ser_s: str = panels_cpu_irq_text("SER", "ser", bus.if_reg, bus.ie_reg, gb_core.IRQ_SERIAL)
+    let joy_s: str = panels_cpu_irq_text("JOY", "joy", bus.if_reg, bus.ie_reg, gb_core.IRQ_JOYPAD)
 
     let div_s = fmt_hex2((timer.sys_counter >> 8u16).to_u8())
     let tima_s = fmt_hex2(timer.tima)
@@ -417,77 +480,109 @@ priv fn panels_draw_cpu_regs<Msg>(mut v: tui.View<Msg>, gb: gb_core.Gb) {
     let m_s = panels_cpu_dec(cpu.total_m_cycles)
     let t_s = panels_cpu_dec(cpu.total_t_cycles)
 
-    v.rich { v =>
-        panels_cpu_emit_pair(mut v, "AF", af_s, lbl_st, val_st)
-        v.span("  ", sep_st)
-        panels_cpu_emit_pair(mut v, "BC", bc_s, lbl_st, val_st)
-        v.span("  ", sep_st)
-        panels_cpu_emit_pair(mut v, "DE", de_s, lbl_st, val_st)
-        v.span("  ", sep_st)
-        panels_cpu_emit_pair(mut v, "HL", hl_s, lbl_st, val_st)
-        v.span("  ", sep_st)
-        panels_cpu_emit_pair(mut v, "SP", sp_s, lbl_st, val_st)
-        v.span("  ", sep_st)
-        panels_cpu_emit_pair(mut v, "PC", pc_s, lbl_st, val_st)
+    // Inspector pane width: vw - floor(vw * 42 / 100) - 1 for vw >= 72 (side-by-side),
+    // else vw (stacked). Pane >= 54 cells (52 cells of GPRs + 2 margin) corresponds
+    // to terminal width >= 94; below that split GPRs onto two rows so PC is never cut.
+    let vw: u16 = v.width()
+    let narrow: bool = if vw >= 72u16 {
+        (vw.to_u64() - (vw.to_u64() * 42u64) / 100u64 - 1u64) < 54u64
+    } else {
+        vw.to_u64() < 54u64
     }
 
-    v.row_keyed("cpu-regs-status", width: .Fill, height: .fixed(1), gap: 1) { v =>
-        v.rich { v =>
-            v.span("FLAGS ", lbl_st)
-            v.span("[", sep_st)
-            v.span("Z", z_st)
-            v.span("N", n_st)
-            v.span("H", h_st)
-            v.span("C", c_st)
-            v.span("]", sep_st)
+    v.col_keyed("cpu-regs", width: .Fill, height: .Hug, gap: 0) { v =>
+        if narrow {
+            v.rich(height: .fixed(1)) { v =>
+                panels_cpu_emit_pair(mut v, "AF", af_s, lbl_st, val_st)
+                v.span("  ", sep_st)
+                panels_cpu_emit_pair(mut v, "BC", bc_s, lbl_st, val_st)
+                v.span("  ", sep_st)
+                panels_cpu_emit_pair(mut v, "DE", de_s, lbl_st, val_st)
+            }
+            v.rich(height: .fixed(1)) { v =>
+                panels_cpu_emit_pair(mut v, "HL", hl_s, lbl_st, val_st)
+                v.span("  ", sep_st)
+                panels_cpu_emit_pair(mut v, "SP", sp_s, lbl_st, val_st)
+                v.span("  ", sep_st)
+                panels_cpu_emit_pair(mut v, "PC", pc_s, lbl_st, val_st)
+            }
+        } else {
+            v.rich(height: .fixed(1)) { v =>
+                panels_cpu_emit_pair(mut v, "AF", af_s, lbl_st, val_st)
+                v.span("  ", sep_st)
+                panels_cpu_emit_pair(mut v, "BC", bc_s, lbl_st, val_st)
+                v.span("  ", sep_st)
+                panels_cpu_emit_pair(mut v, "DE", de_s, lbl_st, val_st)
+                v.span("  ", sep_st)
+                panels_cpu_emit_pair(mut v, "HL", hl_s, lbl_st, val_st)
+                v.span("  ", sep_st)
+                panels_cpu_emit_pair(mut v, "SP", sp_s, lbl_st, val_st)
+                v.span("  ", sep_st)
+                panels_cpu_emit_pair(mut v, "PC", pc_s, lbl_st, val_st)
+            }
         }
-        v.spacer(.Fill, .fixed(1))
-        v.badge("IME", ime_st)
-        v.badge("HALT", halt_st)
-        v.badge("STOP", stop_st)
-        v.badge("DOUBLE-SPEED", speed_st)
-    }
 
-    v.rich { v =>
-        panels_cpu_emit_pair(mut v, "IF", if_s, lbl_st, val_st)
-        v.span(" ", sep_st)
-        panels_cpu_emit_pair(mut v, "IE", ie_s, lbl_st, val_st)
-        v.span("  ", sep_st)
-        v.span("VBL", vbl_st)
-        v.span(" ", sep_st)
-        v.span("STAT", stat_st)
-        v.span(" ", sep_st)
-        v.span("TMR", tmr_st)
-        v.span(" ", sep_st)
-        v.span("SER", ser_st)
-        v.span(" ", sep_st)
-        v.span("JOY", joy_st)
-    }
+        v.row_keyed("cpu-regs-status", width: .Fill, height: .fixed(1), gap: 1) { v =>
+            v.rich(height: .fixed(1)) { v =>
+                v.span("FLAGS ", lbl_st)
+                v.span("[", sep_st)
+                v.span(z_ch, z_st)
+                v.span(n_ch, n_st)
+                v.span(h_ch, h_st)
+                v.span(c_ch, c_st)
+                v.span("]", sep_st)
+                v.span(" ", sep_st)
+                v.span(ime_s, ime_st)
+                v.span(" ", sep_st)
+                v.span(halt_s, halt_st)
+                v.span(" ", sep_st)
+                v.span(stop_s, stop_st)
+                v.span(" ", sep_st)
+                v.span(speed_s, speed_st)
+            }
+        }
 
-    v.rich { v =>
-        panels_cpu_emit_pair(mut v, "DIV", div_s, lbl_st, val_st)
-        v.span("  ", sep_st)
-        panels_cpu_emit_pair(mut v, "TIMA", tima_s, lbl_st, val_st)
-        v.span("  ", sep_st)
-        panels_cpu_emit_pair(mut v, "TMA", tma_s, lbl_st, val_st)
-        v.span("  ", sep_st)
-        panels_cpu_emit_pair(mut v, "TAC", tac_s, lbl_st, val_st)
-    }
+        v.rich(height: .fixed(1)) { v =>
+            panels_cpu_emit_pair(mut v, "IF", if_s, lbl_st, val_st)
+            v.span(" ", sep_st)
+            panels_cpu_emit_pair(mut v, "IE", ie_s, lbl_st, val_st)
+            v.span("  ", sep_st)
+            v.span(vbl_s, vbl_st)
+            v.span(" ", sep_st)
+            v.span(stat_s, stat_st)
+            v.span(" ", sep_st)
+            v.span(tmr_s, tmr_st)
+            v.span(" ", sep_st)
+            v.span(ser_s, ser_st)
+            v.span(" ", sep_st)
+            v.span(joy_s, joy_st)
+        }
 
-    v.rich { v =>
-        panels_cpu_emit_pair(mut v, "ROM", rom_s, lbl_st, val_st)
-        v.span("  ", sep_st)
-        panels_cpu_emit_pair(mut v, "WRAM", wram_s, lbl_st, val_st)
-        v.span("  ", sep_st)
-        panels_cpu_emit_pair(mut v, "VRAM", vram_s, lbl_st, val_st)
-        v.span("  ", sep_st)
-        panels_cpu_emit_pair(mut v, "MODEL", model_s, lbl_st, val_st)
-    }
+        v.rich(height: .fixed(1)) { v =>
+            panels_cpu_emit_pair(mut v, "DIV", div_s, lbl_st, val_st)
+            v.span("  ", sep_st)
+            panels_cpu_emit_pair(mut v, "TIMA", tima_s, lbl_st, val_st)
+            v.span("  ", sep_st)
+            panels_cpu_emit_pair(mut v, "TMA", tma_s, lbl_st, val_st)
+            v.span("  ", sep_st)
+            panels_cpu_emit_pair(mut v, "TAC", tac_s, lbl_st, val_st)
+        }
 
-    v.rich { v =>
-        panels_cpu_emit_pair(mut v, "M-CYCLES", m_s, lbl_st, val_st)
-        v.span("  ", sep_st)
-        panels_cpu_emit_pair(mut v, "T-CYCLES", t_s, lbl_st, val_st)
+        v.rich(height: .fixed(1)) { v =>
+            panels_cpu_emit_pair(mut v, "ROM", rom_s, lbl_st, val_st)
+            v.span("  ", sep_st)
+            panels_cpu_emit_pair(mut v, "WRAM", wram_s, lbl_st, val_st)
+            v.span("  ", sep_st)
+            panels_cpu_emit_pair(mut v, "VRAM", vram_s, lbl_st, val_st)
+            v.span("  ", sep_st)
+            panels_cpu_emit_pair(mut v, "MODEL", model_s, lbl_st, val_st)
+        }
+
+        v.rich(height: .fixed(1)) { v =>
+            panels_cpu_emit_pair(mut v, "M-CYCLES", m_s, lbl_st, val_st)
+            v.span("  ", sep_st)
+            panels_cpu_emit_pair(mut v, "T-CYCLES", t_s, lbl_st, val_st)
+        }
     }
 }
 
@@ -568,7 +663,7 @@ priv fn panels_draw_disasm<Msg>(mut v: tui.View<Msg>, gb: gb_core.Gb, rom: [u8],
     let hit = panels_disasm_hit_text(dbg)
     let shown_bps = if bp_n > 4u64 { 4u64 } else { bp_n }
 
-    v.col_keyed("disasm", width: .Fill, gap: 1) { v =>
+    v.col_keyed("disasm", width: .Fill, height: .Fill, gap: 0) { v =>
         if hit.len() > 0u64 {
             v.row_keyed("disasm-hit", width: .Fill, height: .fixed(1)) { v =>
                 v.rich(height: .fixed(1)) { v =>
@@ -631,7 +726,7 @@ priv fn panels_draw_disasm<Msg>(mut v: tui.View<Msg>, gb: gb_core.Gb, rom: [u8],
 
 /// CPU / disassembly inspector panel: CPU hardware state followed by the live disasm window.
 pub fn draw_cpu_disasm_panel<Msg>(mut v: tui.View<Msg>, gb: gb_core.Gb, rom: [u8], dbg: gb_core.DebugState, disasm_rows: u64) {
-    v.col_keyed("cpu-disasm-panel", width: .Fill, height: .Hug, gap: 1) { v =>
+    v.col_keyed("cpu-disasm-panel", width: .Fill, height: .Fill, gap: 0) { v =>
         panels_draw_cpu_regs(mut v, gb)
         v.divider()
         panels_draw_disasm(mut v, gb, rom, dbg, disasm_rows)
@@ -649,6 +744,17 @@ priv fn panels_ppu_bit_style(value: u8, mask: u8, on_fg: tui.Color, on_bg: tui.C
     } else {
         tui.Style { foreground: off_fg, dim: true }
     }
+}
+
+/// Explicit bit label: `on_text` when set, `off_text` when clear.
+priv fn panels_ppu_bit_text(on_text: str, off_text: str, value: u8, mask: u8) -> str {
+    let s: str = ""
+    if (value & mask) != 0u8 {
+        s.push(on_text)
+    } else {
+        s.push(off_text)
+    }
+    s
 }
 
 /// PPU registers section: timing, LCDC/STAT bit breakdown, scroll/window, palettes.
@@ -681,6 +787,22 @@ priv fn panels_draw_ppu_regs<Msg>(mut v: tui.View<Msg>, gb: gb_core.Gb) {
         "Draw"
     } else {
         "Unknown"
+    }
+    let ie_lyc: str = if (stat & 0x40u8) != 0u8 { "LYC" } else { "lyc" }
+    let ie_m2: str = if (stat & 0x20u8) != 0u8 { "M2" } else { "m2" }
+    let ie_m1: str = if (stat & 0x10u8) != 0u8 { "M1" } else { "m1" }
+    let ie_m0: str = if (stat & 0x08u8) != 0u8 { "M0" } else { "m0" }
+    let live_lyc: str = if ppu.lyc_eq { "LYC=1" } else { "LYC=0" }
+    let live_mode: str = if ppu.mode == 0u8 {
+        "M0"
+    } else if ppu.mode == 1u8 {
+        "M1"
+    } else if ppu.mode == 2u8 {
+        "M2"
+    } else if ppu.mode == 3u8 {
+        "M3"
+    } else {
+        "M?"
     }
 
     v.col_keyed("ppu-regs", width: .Fill, height: .Hug, gap: 0) { v =>
@@ -723,34 +845,40 @@ priv fn panels_draw_ppu_regs<Msg>(mut v: tui.View<Msg>, gb: gb_core.Gb) {
         v.row_keyed("ppu-regs-lcdc", width: .Fill, height: .fixed(1), gap: 1) { v =>
             v.text("LCDC", foreground: th.title.foreground, bold: true)
             v.rich { v =>
-                v.span("LCD", panels_ppu_bit_style(lcdc, 0x80u8, on_fg, lcdc_bg, off_fg))
+                v.span(panels_ppu_bit_text("LCD", "lcd", lcdc, 0x80u8), panels_ppu_bit_style(lcdc, 0x80u8, on_fg, lcdc_bg, off_fg))
                 v.span(" ", gap_st)
-                v.span("WMap", panels_ppu_bit_style(lcdc, 0x40u8, on_fg, lcdc_bg, off_fg))
+                v.span(panels_ppu_bit_text("WMap", "wmap", lcdc, 0x40u8), panels_ppu_bit_style(lcdc, 0x40u8, on_fg, lcdc_bg, off_fg))
                 v.span(" ", gap_st)
-                v.span("WIN", panels_ppu_bit_style(lcdc, 0x20u8, on_fg, lcdc_bg, off_fg))
+                v.span(panels_ppu_bit_text("WIN", "win", lcdc, 0x20u8), panels_ppu_bit_style(lcdc, 0x20u8, on_fg, lcdc_bg, off_fg))
                 v.span(" ", gap_st)
-                v.span("Tile", panels_ppu_bit_style(lcdc, 0x10u8, on_fg, lcdc_bg, off_fg))
+                v.span(panels_ppu_bit_text("Tile", "tile", lcdc, 0x10u8), panels_ppu_bit_style(lcdc, 0x10u8, on_fg, lcdc_bg, off_fg))
                 v.span(" ", gap_st)
-                v.span("BMap", panels_ppu_bit_style(lcdc, 0x08u8, on_fg, lcdc_bg, off_fg))
+                v.span(panels_ppu_bit_text("BMap", "bmap", lcdc, 0x08u8), panels_ppu_bit_style(lcdc, 0x08u8, on_fg, lcdc_bg, off_fg))
                 v.span(" ", gap_st)
-                v.span("8x16", panels_ppu_bit_style(lcdc, 0x04u8, on_fg, lcdc_bg, off_fg))
+                v.span(panels_ppu_bit_text("8x16", "8x8", lcdc, 0x04u8), panels_ppu_bit_style(lcdc, 0x04u8, on_fg, lcdc_bg, off_fg))
                 v.span(" ", gap_st)
-                v.span("OBJ", panels_ppu_bit_style(lcdc, 0x02u8, on_fg, lcdc_bg, off_fg))
+                v.span(panels_ppu_bit_text("OBJ", "obj", lcdc, 0x02u8), panels_ppu_bit_style(lcdc, 0x02u8, on_fg, lcdc_bg, off_fg))
                 v.span(" ", gap_st)
-                v.span("BG", panels_ppu_bit_style(lcdc, 0x01u8, on_fg, lcdc_bg, off_fg))
+                v.span(panels_ppu_bit_text("BG", "bg", lcdc, 0x01u8), panels_ppu_bit_style(lcdc, 0x01u8, on_fg, lcdc_bg, off_fg))
             }
         }
 
         v.row_keyed("ppu-regs-stat", width: .Fill, height: .fixed(1), gap: 1) { v =>
             v.text("STAT", foreground: th.title.foreground, bold: true)
             v.rich { v =>
-                v.span("LYC=", panels_ppu_bit_style(stat, 0x40u8, on_fg, stat_bg, off_fg))
+                v.span("IE:", quiet_st)
+                v.span(ie_lyc, panels_ppu_bit_style(stat, 0x40u8, on_fg, stat_bg, off_fg))
                 v.span(" ", gap_st)
-                v.span("M2", panels_ppu_bit_style(stat, 0x20u8, on_fg, stat_bg, off_fg))
+                v.span(ie_m2, panels_ppu_bit_style(stat, 0x20u8, on_fg, stat_bg, off_fg))
                 v.span(" ", gap_st)
-                v.span("M1", panels_ppu_bit_style(stat, 0x10u8, on_fg, stat_bg, off_fg))
+                v.span(ie_m1, panels_ppu_bit_style(stat, 0x10u8, on_fg, stat_bg, off_fg))
                 v.span(" ", gap_st)
-                v.span("M0", panels_ppu_bit_style(stat, 0x08u8, on_fg, stat_bg, off_fg))
+                v.span(ie_m0, panels_ppu_bit_style(stat, 0x08u8, on_fg, stat_bg, off_fg))
+                v.span(" | ", gap_st)
+                v.span("LIVE:", quiet_st)
+                v.span(live_lyc, if ppu.lyc_eq { ok_st } else { miss_st })
+                v.span(" ", gap_st)
+                v.span(live_mode, value_st)
             }
         }
 
@@ -874,6 +1002,12 @@ priv fn panels_oam_pal_label(attr: u8) -> str {
     s
 }
 
+/// True when OAM `(x, y)` places any pixel of the 8x8 sprite on screen
+/// (including sprites partially clipped by a screen edge).
+priv fn panels_oam_visible(x: u8, y: u8) -> bool {
+    y > 0u8 && y < 160u8 && x > 0u8 && x < 168u8
+}
+
 /// Active OAM sprite table (up to 10 on-screen entries): idx, screen X/Y, tile, attr,
 /// and decoded `PRI Y X PAL VBK` flags.
 priv fn panels_draw_oam<Msg>(mut v: tui.View<Msg>, gb: gb_core.Gb) {
@@ -885,13 +1019,25 @@ priv fn panels_draw_oam<Msg>(mut v: tui.View<Msg>, gb: gb_core.Gb) {
     let faint_st = tui.Style { foreground: th.faint.foreground, attributes: th.faint.attributes }
     let accent_st = tui.Style { foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true }
     let warn_st = tui.Style { foreground: th.warn.foreground, attributes: th.warn.attributes, bold: true }
-    let line_s: str = "line sprites: "
+    let line_s: str = "line: "
     line_s.push_u64(gb.regs.ppu.line_sprite_count.to_u64())
+    let active: u64 = 0
+    for i in 0..40u64 {
+        let base: u64 = i * 4u64
+        let y: u8 = gb.mem.oam[base]
+        let x: u8 = gb.mem.oam[base + 1u64]
+        if panels_oam_visible(x, y) {
+            active = active + 1u64
+        }
+    }
+    let active_s: str = "active: "
+    active_s.push_u64(active)
+    active_s.push("/40")
     v.col_keyed("oam", width: .Fill, gap: 0) { v =>
         v.row_keyed("oam_head", width: .Fill, height: .fixed(1), gap: 1) { v =>
             v.text("OAM SPRITES", height: .fixed(1), foreground: title_st.foreground, attributes: title_st.attributes, bold: true)
-            v.text("X/Y = OAM-8/-16", height: .fixed(1), foreground: faint_st.foreground, attributes: faint_st.attributes)
             v.spacer(.Fill, .fixed(1))
+            v.text(active_s, height: .fixed(1), foreground: quiet_st.foreground, attributes: quiet_st.attributes)
             v.text(line_s, height: .fixed(1), foreground: quiet_st.foreground, attributes: quiet_st.attributes)
         }
         v.row_keyed("oam_cols", width: .Fill, height: .fixed(1), gap: 1) { v =>
@@ -901,6 +1047,7 @@ priv fn panels_draw_oam<Msg>(mut v: tui.View<Msg>, gb: gb_core.Gb) {
             v.text("TILE", width: .fixed(4), height: .fixed(1), foreground: quiet_st.foreground, attributes: quiet_st.attributes, align: .End)
             v.text("ATTR", width: .fixed(4), height: .fixed(1), foreground: quiet_st.foreground, attributes: quiet_st.attributes, align: .End)
             v.text("FLAGS", height: .fixed(1), foreground: quiet_st.foreground, attributes: quiet_st.attributes)
+            v.text("X/Y=OAM-8/-16", height: .fixed(1), foreground: faint_st.foreground, attributes: faint_st.attributes)
         }
         let shown: u64 = 0
         for i in 0..40u64 {
@@ -910,7 +1057,8 @@ priv fn panels_draw_oam<Msg>(mut v: tui.View<Msg>, gb: gb_core.Gb) {
                 let x: u8 = gb.mem.oam[base + 1u64]
                 let tile: u8 = gb.mem.oam[base + 2u64]
                 let attr: u8 = gb.mem.oam[base + 3u64]
-                if x >= 8u8 && x < 168u8 && y >= 16u8 && y < 160u8 {
+                // Partially visible sprites: 8 px wide, 8/16 px tall, screen offset (-8, -16).
+                if panels_oam_visible(x, y) {
                     shown = shown + 1u64
                     v.indexed(i) { v =>
                         v.row_keyed("oam_row", width: .Fill, height: .fixed(1), gap: 1) { v =>
@@ -918,10 +1066,10 @@ priv fn panels_draw_oam<Msg>(mut v: tui.View<Msg>, gb: gb_core.Gb) {
                             idx_s.push_u64(i)
                             v.text(idx_s, width: .fixed(3), height: .fixed(1), foreground: quiet_st.foreground, attributes: quiet_st.attributes, align: .End)
                             let sx_s: str = ""
-                            sx_s.push_u64(x.to_u64() - 8u64)
+                            sx_s.push_i64(x.to_i64() - 8i64)
                             v.text(sx_s, width: .fixed(3), height: .fixed(1), foreground: text_st.foreground, attributes: text_st.attributes, align: .End)
                             let sy_s: str = ""
-                            sy_s.push_u64(y.to_u64() - 16u64)
+                            sy_s.push_i64(y.to_i64() - 16i64)
                             v.text(sy_s, width: .fixed(3), height: .fixed(1), foreground: text_st.foreground, attributes: text_st.attributes, align: .End)
                             v.text(fmt_hex2(tile), width: .fixed(4), height: .fixed(1), foreground: text_st.foreground, attributes: text_st.attributes, align: .End)
                             v.text(fmt_hex2(attr), width: .fixed(4), height: .fixed(1), foreground: text_st.foreground, attributes: text_st.attributes, align: .End)
@@ -935,11 +1083,11 @@ priv fn panels_draw_oam<Msg>(mut v: tui.View<Msg>, gb: gb_core.Gb) {
                             let pal_on: bool = if cgb { (attr & 7u8) != 0u8 } else { (attr & 16u8) != 0u8 }
                             let at: u8 = attr
                             v.rich { v =>
-                                v.span("PRI", if (at & 128u8) != 0u8 { warn_st } else { faint_st })
+                                v.span(if (at & 128u8) != 0u8 { "PRI" } else { "---" }, if (at & 128u8) != 0u8 { warn_st } else { faint_st })
                                 v.span(" ", quiet_st)
-                                v.span("Y", if (at & 64u8) != 0u8 { text_st } else { faint_st })
+                                v.span(if (at & 64u8) != 0u8 { "Y" } else { "-" }, if (at & 64u8) != 0u8 { text_st } else { faint_st })
                                 v.span(" ", quiet_st)
-                                v.span("X", if (at & 32u8) != 0u8 { text_st } else { faint_st })
+                                v.span(if (at & 32u8) != 0u8 { "X" } else { "-" }, if (at & 32u8) != 0u8 { text_st } else { faint_st })
                                 v.span(" ", quiet_st)
                                 v.span(pal_s, if pal_on { accent_st } else { quiet_st })
                                 if cgb {
@@ -974,7 +1122,7 @@ pub fn draw_ppu_panel<Msg>(mut v: tui.View<Msg>, gb: gb_core.Gb) {
 // ---------------------------------------------------------------------------
 
 /// VRAM inspector: bank/tilemap header, painted canvas, stats line, and an 8-row
-/// hex+ASCII memory viewer starting at `mem_cursor & 0xFFF0`.
+/// hex+ASCII memory viewer (8 bytes/row, 64 bytes) starting at `mem_cursor & 0xFFF0`.
 pub fn draw_vram_panel<Msg>(mut v: tui.View<Msg>, gb: gb_core.Gb, rom: [u8], vram_bank: gb_core.VramBank, tilemap_sel: u8, mem_cursor: u16) {
     let th = v.theme()
     let bank_label: str = if vram_bank.to_u64() == 1u64 { "VRAM Bank 1" } else { "VRAM Bank 0" }
@@ -986,171 +1134,99 @@ pub fn draw_vram_panel<Msg>(mut v: tui.View<Msg>, gb: gb_core.Gb, rom: [u8], vra
     let value_st: tui.Style = .{ foreground: th.text.foreground, attributes: th.text.attributes }
     let accent_st: tui.Style = .{ foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true }
 
-    v.col_keyed("vram-panel", width: .Fill, height: .Hug, gap: 0) { v =>
+    v.col_keyed("vram-panel", width: .Fill, height: .Fill, gap: 0) { v =>
         v.row_keyed("vram-hdr", width: .Fill, height: .fixed(1u16), gap: 1) { v =>
             v.text(bank_label, foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
             v.spacer(.Fill, .fixed(1u16))
             v.text(map_label, foreground: th.accent.foreground, attributes: th.accent.attributes)
         }
 
-        v.canvas("vram_canvas", width: .Fill, height: .fixed(10u16), tag: CANVAS_TAG_VRAM)
+        v.canvas("vram_canvas", width: .Fill, height: .Fill, tag: CANVAS_TAG_VRAM)
 
         v.rich { v =>
             v.span("Tile data ", label_st)
             v.span("8000-97FF", value_st)
-            v.span("  2bpp 16B/tile  Map ", label_st)
+            v.span(" 16B/t  Map ", label_st)
             v.span(map_suffix, accent_st)
             v.span("  Mem ", label_st)
             v.span(base_hex, accent_st)
         }
 
         for row in 0u64..8u64 {
-            let row_off: u16 = (row * 16u64).to_u16()
-            let line: str = panels_vram_mem_row(gb, rom, base_addr, row_off)
+            let row_off: u16 = (row * 8u64).to_u16()
+            let line: str = panels_vram_mem_row(gb, rom, vram_bank, base_addr, row_off)
             v.text(line, width: .Fill, height: .fixed(1u16), foreground: th.text.foreground, attributes: th.text.attributes)
         }
     }
 }
 
-/// Paints the VRAM canvas using truecolor half-block cells (`▀`, upper pixel = fg,
-/// lower pixel = bg). Left half: tile preview from the selected VRAM bank (16 tiles
-/// across = 128 px). Right half: BG tilemap preview (0x9800 / 0x9C00). Zero heap or
-/// stack allocations; all addresses are bounded to VRAM.
+/// Paints the VRAM canvas: left half is the 128x192 tile sheet for the selected VRAM
+/// bank, right half is the 256x256 BG tilemap (0x9800 / 0x9C00), with a 1-column dark
+/// separator. Pixel data comes from `gb_core`'s debug renderers (LCDC.4 signed
+/// addressing, CGB attributes/bank/flip, DMG BGP all handled there).
 pub fn paint_vram_canvas(gb: gb_core.Gb, vram_bank: gb_core.VramBank, tilemap_sel: u8, area: ui.tokens.Area, mut g: terminal.Grid) {
+    if area.is_empty() { return }
+
+    let tiles = Vec.with_capacity<u32>(24576u64)
+    for _i in 0u64..24576u64 {
+        tiles.push(0u32)
+    }
+    gb_core.ppu_debug_render_vram_tiles(gb.regs.ppu, gb.mem, gb.regs.bus.model, vram_bank, mut tiles)
+
+    let map_buf = Vec.with_capacity<u32>(65536u64)
+    for _i in 0u64..65536u64 {
+        map_buf.push(0u32)
+    }
+    gb_core.ppu_debug_render_tilemap(gb.regs.ppu, gb.mem, gb.regs.bus.model, tilemap_sel, mut map_buf)
+
     let cols: u64 = area.w.to_u64()
-    let raw_rows: u64 = area.h.to_u64()
-    if cols == 0u64 || raw_rows == 0u64 { return }
-
-    let rows: u64 = std.num.min<u64>(raw_rows, 128u64)
-    let bank_off: u64 = vram_bank.to_u64() * 8192u64
-    let map_base: u64 = if tilemap_sel == 0u8 { 0x1800u64 } else { 0x1C00u64 }
-    let base_col: u64 = area.x.to_u64()
-    let base_row: u64 = area.y.to_u64()
-
     let left_cols: u64 = cols / 2u64
-    let right_x0: u64 = left_cols + 1u64
-    let right_cols: u64 = if cols > right_x0 { cols - right_x0 } else { 0u64 }
-    let left_draw: u64 = std.num.min<u64>(left_cols, 128u64)
-    let right_draw: u64 = std.num.min<u64>(right_cols, 128u64)
+    let right_x: u64 = left_cols + 1u64
+    let right_cols: u64 = if cols > right_x { cols - right_x } else { 0u64 }
+    let left_area: ui.tokens.Area = ui.tokens.Area.new(area.x, area.y, left_cols.to_u16(), area.h)
+    let right_area: ui.tokens.Area = ui.tokens.Area.new((area.x.to_u64() + right_x).to_u16(), area.y, right_cols.to_u16(), area.h)
 
-    // Left half: 16 tiles wide (128 px), tile index = tile_row * 16 + tile_col.
-    for c in 0u64..left_draw {
-        let tx: u64 = c / 8u64
-        let bx: u8 = (c % 8u64).to_u8()
-        for r in 0u64..rows {
-            let py0: u64 = r * 2u64
-            let py1: u64 = py0 + 1u64
-            let tile0: u16 = ((py0 / 8u64) * 16u64 + tx).to_u16()
-            let tile1: u16 = ((py1 / 8u64) * 16u64 + tx).to_u16()
-            let ci0: u8 = panels_vram_tile_ci(gb, bank_off, tile0, bx, (py0 % 8u64).to_u8())
-            let ci1: u8 = panels_vram_tile_ci(gb, bank_off, tile1, bx, (py1 % 8u64).to_u8())
-            let up: u32 = panels_vram_color(gb, 0u8, ci0)
-            let lo: u32 = panels_vram_color(gb, 0u8, ci1)
-            panels_vram_put_cell(mut g, base_col + c, base_row + r, up, lo)
-        }
+    if left_cols > 0u64 && right_cols > 0u64 {
+        let sep_x: u16 = (area.x.to_u64() + left_cols).to_u16()
+        let sep_area: ui.tokens.Area = ui.tokens.Area.new(sep_x, area.y, 1u16, area.h)
+        let dark: terminal.Color = terminal.Color.Rgb { r: 12u8, g: 14u8, b: 18u8 }
+        let sep_st: terminal.Style = terminal.Style { fg: dark, bg: dark, attr: terminal.ATTR_NONE }
+        terminal.fill_rect(mut g, sep_area, std.text.Char(0x20), sep_st)
     }
 
-    // Right half: 32x32-tile BG map; unsigned tile indices.
-    for c in 0u64..right_draw {
-        let tx: u64 = c / 8u64
-        let bx: u8 = (c % 8u64).to_u8()
-        for r in 0u64..rows {
-            let py0: u64 = r * 2u64
-            let py1: u64 = py0 + 1u64
-            let cell0: u64 = (py0 / 8u64) * 32u64 + tx
-            let cell1: u64 = (py1 / 8u64) * 32u64 + tx
-            let tile0: u8 = gb.mem.vram[bank_off + map_base + cell0]
-            let tile1: u8 = gb.mem.vram[bank_off + map_base + cell1]
-            let ci0: u8 = panels_vram_tile_ci(gb, bank_off, tile0.to_u16(), bx, (py0 % 8u64).to_u8())
-            let ci1: u8 = panels_vram_tile_ci(gb, bank_off, tile1.to_u16(), bx, (py1 % 8u64).to_u8())
-            let pal0: u8 = panels_vram_map_pal(gb, map_base, cell0)
-            let pal1: u8 = panels_vram_map_pal(gb, map_base, cell1)
-            let up: u32 = panels_vram_color(gb, pal0, ci0)
-            let lo: u32 = panels_vram_color(gb, pal1, ci1)
-            panels_vram_put_cell(mut g, base_col + right_x0 + c, base_row + r, up, lo)
-        }
-    }
+    paint_rgba_halfblock(tiles.view_of(), 128u64, 192u64, left_area, mut g)
+    paint_rgba_halfblock(map_buf.view_of(), 256u64, 256u64, right_area, mut g)
 }
 
-/// One hex+ASCII memory row: `AAAA: XX ... XX  ascii` (16 bytes).
+/// Peek one byte for the VRAM hex viewer. Addresses 0x8000-0x9FFF read the
+/// selected `vram_bank` directly, ignoring the hardware VBK register; every
+/// other address uses non-intrusive `bus_peek`.
+priv fn panels_vram_peek(gb: gb_core.Gb, rom: [u8], vram_bank: gb_core.VramBank, addr: u16) -> u8 {
+    if addr >= 0x8000u16 && addr <= 0x9FFFu16 {
+        return gb.mem.vram[vram_bank.to_u64() * 8192u64 + (addr - 0x8000u16).to_u64()]
+    }
+    gb_core.bus_peek(gb, rom, addr)
+}
+
+/// One hex+ASCII memory row: `AAAA: XX XX XX XX XX XX XX XX  abcdefgh` (8 bytes, 39 chars).
 @overflow(wrap)
-priv fn panels_vram_mem_row(gb: gb_core.Gb, rom: [u8], base: u16, row_off: u16) -> str {
+priv fn panels_vram_mem_row(gb: gb_core.Gb, rom: [u8], vram_bank: gb_core.VramBank, base: u16, row_off: u16) -> str {
     let row_addr: u16 = base.wrapping_add(row_off)
     let s: str = ""
     s.push(fmt_hex4(row_addr))
     s.push(": ")
-    for i in 0u64..16u64 {
+    for i in 0u64..8u64 {
         let addr: u16 = row_addr.wrapping_add(i.to_u16())
-        let b: u8 = gb_core.bus_peek(gb, rom, addr)
+        let b: u8 = panels_vram_peek(gb, rom, vram_bank, addr)
         s.push(fmt_hex2(b))
         s.push(" ")
     }
     s.push(" ")
-    for i in 0u64..16u64 {
+    for i in 0u64..8u64 {
         let addr: u16 = row_addr.wrapping_add(i.to_u16())
-        let b: u8 = gb_core.bus_peek(gb, rom, addr)
+        let b: u8 = panels_vram_peek(gb, rom, vram_bank, addr)
         let ch: u8 = if b >= 0x20u8 && b <= 0x7Eu8 { b } else { 46u8 }
         s.push_byte(ch)
     }
     s
-}
-
-/// 2bpp tile pixel color index (0..3) from VRAM at `bank_off` for `tile`.
-priv fn panels_vram_tile_ci(gb: gb_core.Gb, bank_off: u64, tile: u16, px: u8, py: u8) -> u8 {
-    let off: u64 = bank_off + tile.to_u64() * 16u64 + py.to_u64() * 2u64
-    let lo: u8 = gb.mem.vram[off]
-    let hi: u8 = gb.mem.vram[off + 1u64]
-    let bit: u8 = 7u8 - px
-    let lo_bit: u8 = (lo >> bit) & 1u8
-    let hi_bit: u8 = (hi >> bit) & 1u8
-    lo_bit | (hi_bit << 1u8)
-}
-
-/// CGB BG attribute palette index from VRAM bank 1; DMG has no attribute map.
-priv fn panels_vram_map_pal(gb: gb_core.Gb, map_base: u64, cell: u64) -> u8 {
-    if gb.regs.bus.model == gb_core.MODEL_CGB {
-        let attr: u8 = gb.mem.vram[8192u64 + map_base + cell]
-        attr & 7u8
-    } else {
-        0u8
-    }
-}
-
-/// ABGR packed pixel color: CGB palette `pal` via RGB555 conversion, DMG via BGP shades.
-priv fn panels_vram_color(gb: gb_core.Gb, pal: u8, ci: u8) -> u32 {
-    if gb.regs.bus.model == gb_core.MODEL_CGB {
-        let off: u64 = pal.to_u64() * 8u64 + ci.to_u64() * 2u64
-        let lo: u8 = gb.mem.bg_pal[off]
-        let hi: u8 = gb.mem.bg_pal[off + 1u64]
-        let word: u16 = lo.to_u16() | (hi.to_u16() << 8u16)
-        gb_core.rgb555_to_rgba(word & 0x7FFFu16, gb.regs.ppu.color_mode)
-    } else {
-        let shift: u8 = ci * 2u8
-        let shade: u8 = (gb.regs.ppu.bgp >> shift) & 3u8
-        if shade == 0u8 {
-            0xFFD0F8E0u32
-        } else if shade == 1u8 {
-            0xFF70C088u32
-        } else if shade == 2u8 {
-            0xFF566834u32
-        } else {
-            0xFF201808u32
-        }
-    }
-}
-
-/// Paints one half-block cell: `upper` as fg, `lower` as bg, glyph U+2580.
-priv fn panels_vram_put_cell(mut g: terminal.Grid, col: u64, row: u64, upper: u32, lower: u32) {
-    let fg: terminal.Color = terminal.Color.Rgb {
-        r: (upper & 0xFFu32).to_u8(),
-        g: ((upper >> 8u32) & 0xFFu32).to_u8(),
-        b: ((upper >> 16u32) & 0xFFu32).to_u8(),
-    }
-    let bg: terminal.Color = terminal.Color.Rgb {
-        r: (lower & 0xFFu32).to_u8(),
-        g: ((lower >> 8u32) & 0xFFu32).to_u8(),
-        b: ((lower >> 16u32) & 0xFFu32).to_u8(),
-    }
-    let st: terminal.Style = terminal.Style { fg: fg, bg: bg, attr: terminal.ATTR_NONE }
-    terminal.put_char(mut g, col, row, std.text.Char(0x2580u32), st)
 }

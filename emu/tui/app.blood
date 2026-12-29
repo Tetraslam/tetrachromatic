@@ -7,6 +7,11 @@ pub const DEFAULT_REWIND_CAP: u64 = 300
 priv const FPS_X10_NOMINAL: u64 = 600u64
 priv const MEM_SCROLL_STEP: u16 = 16u16
 priv const MEM_CURSOR_MAX: u16 = 0xFFF0u16
+/// Highest cursor value that can step down by MEM_SCROLL_STEP without overflowing u16.
+priv const MEM_SCROLL_LIMIT: u16 = 0xFFE0u16
+/// Legacy-terminal joypad hold in frames (~100 ms at 60 fps) when the terminal sends no key releases.
+priv const JOYPAD_HOLD_FRAMES: u8 = 6u8
+priv const JOYPAD_BUTTON_COUNT: u64 = 8u64
 
 /// One user or widget message handled by `DebuggerApp`.
 @derive(std.Eq, std.Show, Copy)
@@ -45,6 +50,8 @@ pub struct DebuggerApp {
     pub fps_x10: u64
     pub frames_run: u64
     pub joypad_mask: u8
+    pub joypad_ttl: [u8; 8]
+    pub saw_key_release: bool
     pub should_quit: bool
 }
 
@@ -69,22 +76,42 @@ pub fn DebuggerApp.new(move rom: Vec<u8>, rom_name: str, rewind_cap: u64) -> Deb
         fps_x10: FPS_X10_NOMINAL,
         frames_run: 0u64,
         joypad_mask: 0u8,
+        joypad_ttl: [0u8; 8],
+        saw_key_release: false,
         should_quit: false,
     }
     app.refresh_fb_preview()
     app
 }
 
-/// Renders a preview frame of the current machine state into `app.fb` without mutating `app.gb`.
+/// Fills `fb` with opaque black (same contents as `FrameSink.new()`).
+priv fn clear_fb(mut fb: gb_core.FrameSink) {
+    for i in 0u64..gb_core.FB_LEN {
+        fb.pixels[i] = 0xFF000000u32
+    }
+}
+
+/// Renders the frame ending at the rewind cursor's machine state into `app.fb`
+/// without mutating `app.gb`: replay one frame from snapshot `cursor - 1` in the
+/// current color mode. At `cursor == 0` no frame exists, so `app.fb` stays blank.
 pub fn DebuggerApp.refresh_fb_preview(mut app: DebuggerApp) {
-    let tmp: gb_core.Gb = app.gb.clone()
+    clear_fb(mut app.fb)
+    if app.rewind.cursor == 0u64 || app.rewind.count == 0u64 || app.rewind.cursor >= app.rewind.count {
+        return
+    }
+    let prev: u64 = app.rewind.cursor - 1u64
+    let phys: u64 = (app.rewind.oldest_frame() + prev) % app.rewind.capacity
+    let tmp: gb_core.Gb = app.rewind.slots[phys].clone()
+    tmp.regs.ppu.color_mode = app.gb.regs.ppu.color_mode
     let _ = gb_core.emu_step_frame(mut tmp, app.rom.view_of(), mut app.fb, mut app.audio)
 }
 
 /// Advances one full frame unless a breakpoint stops at the current PC. Returns
 /// true when a frame was emulated; on a breakpoint hit sets `paused` and returns
-/// false without advancing. A breakpoint at the PC reached after the frame pauses
-/// the debugger too.
+/// false without advancing. With breakpoints set, the frame is stepped one
+/// instruction at a time so a hit at an intermediate PC stops on that exact PC
+/// without finishing the frame. A breakpoint at the PC reached when the frame
+/// completes pauses the debugger but still counts the frame.
 pub fn DebuggerApp.step_one_frame(mut app: DebuggerApp) -> bool {
     let pc: u16 = app.gb.regs.cpu.pc
     if app.dbg.check_breakpoint(pc) {
@@ -92,11 +119,41 @@ pub fn DebuggerApp.step_one_frame(mut app: DebuggerApp) -> bool {
         return false
     }
     app.dbg.clear_hits()
-    let _ = gb_core.emu_step_frame(mut app.gb, app.rom.view_of(), mut app.fb, mut app.audio)
+    if app.dbg.bp_count == 0u8 {
+        let _ = gb_core.emu_step_frame(mut app.gb, app.rom.view_of(), mut app.fb, mut app.audio)
+    } else {
+        if !step_frame_watched(mut app) {
+            app.paused = true
+            return false
+        }
+    }
     app.rewind.push(app.gb)
     app.frames_run = app.frames_run + 1u64
+    joypad_tick_ttl(mut app)
     if app.dbg.check_breakpoint(app.gb.regs.cpu.pc) {
         app.paused = true
+    }
+    true
+}
+
+/// Runs one frame one instruction at a time, checking breakpoints at every
+/// intermediate instruction boundary. Returns false on a mid-frame hit with the
+/// frame left incomplete; returns true when the frame boundary (VBlank or the
+/// M-cycle budget) is reached. Audio is cleared and `frame_ready` reset as in
+/// `emu_step_frame`.
+priv fn step_frame_watched(mut app: DebuggerApp) -> bool {
+    app.audio.clear()
+    app.gb.regs.ppu.frame_ready = false
+    let start_m: u64 = app.gb.regs.cpu.total_m_cycles
+    let max_m: u64 = if app.gb.regs.cpu.double_speed { 36000u64 } else { 18000u64 }
+    while !app.gb.regs.ppu.frame_ready && (app.gb.regs.cpu.total_m_cycles - start_m) < max_m {
+        let _ = gb_core.cpu_step(mut app.gb, app.rom.view_of(), mut app.fb, mut app.audio)
+        let elapsed: u64 = app.gb.regs.cpu.total_m_cycles - start_m
+        if !app.gb.regs.ppu.frame_ready && elapsed < max_m {
+            if app.dbg.check_breakpoint(app.gb.regs.cpu.pc) {
+                return false
+            }
+        }
     }
     true
 }
@@ -111,11 +168,11 @@ pub fn DebuggerApp.step_n_frames(mut app: DebuggerApp, n: u64) {
 }
 
 /// Retires exactly one CPU instruction, staying off the frame-granular rewind ring.
+/// Scanlines drawn by `cpu_step` remain in `app.fb` as a live partial frame.
 pub fn DebuggerApp.step_one_instruction(mut app: DebuggerApp) {
     app.dbg.clear_hits()
     let _ = gb_core.cpu_step(mut app.gb, app.rom.view_of(), mut app.fb, mut app.audio)
     app.paused = true
-    app.refresh_fb_preview()
 }
 
 /// Restores the previous rewind snapshot into `gb` and previews its pixels.
@@ -149,13 +206,13 @@ pub fn DebuggerApp.toggle_breakpoint_at_pc(mut app: DebuggerApp) -> bool {
 pub fn DebuggerApp.cycle_color_mode(mut app: DebuggerApp) -> gb_core.ColorMode {
     let next: gb_core.ColorMode = next_color_mode(app.gb.regs.ppu.color_mode)
     app.gb.regs.ppu.color_mode = next
-    if app.gb.regs.cpu.stopped {
+    if app.rewind.cursor > 0u64 && !app.gb.regs.cpu.stopped {
+        app.refresh_fb_preview()
+    } else {
         for i in 0u64..gb_core.FB_LEN {
             let rgb: Rgb8 = unpack_abgr(app.fb.pixels[i])
             app.fb.pixels[i] = pack_abgr(recolor_rgb_for_mode(rgb, next))
         }
-    } else {
-        app.refresh_fb_preview()
     }
     next
 }
@@ -200,8 +257,13 @@ pub fn DebuggerApp.apply_msg(mut app: DebuggerApp, msg: AppMsg) -> tui.Action {
         AppMsg.SelectTab { idx } => { app.tab = InspectorTab.from_index(idx.to_u64()) }
         AppMsg.ToggleVramBank => { app.vram_bank = if app.vram_bank == 0u8 { 1u8 } else { 0u8 } }
         AppMsg.ToggleTilemap => { app.tilemap_sel = if app.tilemap_sel == 0u8 { 1u8 } else { 0u8 } }
-        AppMsg.MemScrollUp => { app.mem_cursor = if app.mem_cursor >= MEM_SCROLL_STEP { app.mem_cursor - MEM_SCROLL_STEP } else { 0u16 } }
-        AppMsg.MemScrollDown => { app.mem_cursor = if app.mem_cursor <= MEM_CURSOR_MAX { app.mem_cursor + MEM_SCROLL_STEP } else { MEM_CURSOR_MAX } }
+        AppMsg.MemScrollUp => {
+            let cur: u16 = if app.mem_cursor > MEM_CURSOR_MAX { MEM_CURSOR_MAX } else { app.mem_cursor }
+            app.mem_cursor = if cur >= MEM_SCROLL_STEP { cur - MEM_SCROLL_STEP } else { 0u16 }
+        },
+        AppMsg.MemScrollDown => {
+            app.mem_cursor = if app.mem_cursor > MEM_SCROLL_LIMIT { MEM_CURSOR_MAX } else { app.mem_cursor + MEM_SCROLL_STEP }
+        },
         AppMsg.Quit => {
             app.should_quit = true
             return tui.Action.Quit
@@ -253,12 +315,59 @@ priv fn joypad_bit_for_key(code: u32) -> u8 {
     0u8
 }
 
+/// Slot index 0..7 for one single-bit joypad mask; 8 for any non-button value.
+priv fn joypad_bit_index(bit: u8) -> u64 {
+    if bit == gb_core.BTN_RIGHT { return 0u64 }
+    if bit == gb_core.BTN_LEFT { return 1u64 }
+    if bit == gb_core.BTN_UP { return 2u64 }
+    if bit == gb_core.BTN_DOWN { return 3u64 }
+    if bit == gb_core.BTN_A { return 4u64 }
+    if bit == gb_core.BTN_B { return 5u64 }
+    if bit == gb_core.BTN_SELECT { return 6u64 }
+    if bit == gb_core.BTN_START { return 7u64 }
+    8u64
+}
+
+/// Marks that the terminal reports key releases; clears any pending legacy hold countdowns
+/// so they cannot fire after a release-capable terminal takes over.
+priv fn joypad_note_release(mut app: DebuggerApp) {
+    if app.saw_key_release { return }
+    app.saw_key_release = true
+    for i in 0u64..JOYPAD_BUTTON_COUNT {
+        app.joypad_ttl[i] = 0u8
+    }
+}
+
+/// On a legacy terminal, decays each held button after its frame has run; when a countdown
+/// reaches zero the button bit is cleared from `joypad_mask` and pushed to the bus.
+priv fn joypad_tick_ttl(mut app: DebuggerApp) {
+    if app.saw_key_release { return }
+    for i in 0u64..JOYPAD_BUTTON_COUNT {
+        let ttl: u8 = app.joypad_ttl[i]
+        if ttl > 0u8 {
+            let next: u8 = ttl - 1u8
+            app.joypad_ttl[i] = next
+            if next == 0u8 {
+                let bit: u8 = 1u8 << i.to_u8()
+                let cleared: u8 = app.joypad_mask & (0xFFu8 ^ bit)
+                if cleared != app.joypad_mask {
+                    app.joypad_mask = cleared
+                    gb_core.bus_set_buttons(mut app.gb.regs.bus, app.joypad_mask)
+                }
+            }
+        }
+    }
+}
+
 /// Handles one terminal event: joypad press/release, hotkeys, and resizes.
 pub fn DebuggerApp.handle_event(mut app: DebuggerApp, ev: terminal.Event) -> tui.Action {
     match ev {
         terminal.Event.Key { code, mods, kind, .. } => {
             let bit: u8 = joypad_bit_for_key(code)
             if kind == terminal.KEY_RELEASE {
+                joypad_note_release(mut app)
+                let idx: u64 = joypad_bit_index(bit)
+                if idx < JOYPAD_BUTTON_COUNT { app.joypad_ttl[idx] = 0u8 }
                 if bit == 0u8 { return tui.Action.None }
                 let cleared: u8 = app.joypad_mask & (0xFFu8 ^ bit)
                 if cleared == app.joypad_mask { return tui.Action.None }
@@ -267,6 +376,8 @@ pub fn DebuggerApp.handle_event(mut app: DebuggerApp, ev: terminal.Event) -> tui
                 return tui.Action.Redraw
             }
             if bit != 0u8 && (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) == 0u8 {
+                let idx: u64 = joypad_bit_index(bit)
+                if idx < JOYPAD_BUTTON_COUNT { app.joypad_ttl[idx] = JOYPAD_HOLD_FRAMES }
                 app.joypad_mask = app.joypad_mask | bit
                 gb_core.bus_set_buttons(mut app.gb.regs.bus, app.joypad_mask)
                 return tui.Action.Redraw
@@ -275,6 +386,71 @@ pub fn DebuggerApp.handle_event(mut app: DebuggerApp, ev: terminal.Event) -> tui
         },
         terminal.Event.Resize { cols: _, rows: _, width: _, height: _, inband: _ } => tui.Action.Redraw,
         _ => tui.Action.None,
+    }
+}
+
+/// Rows the inspector pane receives at viewport `vw x vh`, mirroring the fixed
+/// chrome in `draw_view` and the `Fill` distribution in `tui.engine.flex`/`place`:
+/// status bar (1) + tab strip (1) on top, timeline strip (3) when `vh >= 12`, and a
+/// 1-row gap between the viewport and inspector panes in stacked and tiny layouts.
+priv fn inspector_rows(vw: u16, vh: u16) -> u64 {
+    if vh < 12u16 {
+        if vh <= 3u16 { return 0u64 }
+        return (vh - 3u16).to_u64() / 2u64
+    }
+    let body: u64 = (vh - 5u16).to_u64()
+    if vw >= 72u16 { return body }
+    let rem: u64 = body - 1u64
+    let share: u64 = (rem * 2u64) / 5u64
+    let r: u64 = rem % 5u64
+    if r == 2u64 || r == 4u64 { share + 1u64 } else { share }
+}
+
+/// Instruction rows that fit the CPU/Disasm panel without vertical clipping.
+/// `draw_cpu_disasm_panel` is a `gap: 0` column holding cpu-regs (R rows),
+/// a divider (1), and the disasm column (hit banner h + summary 1 + N rows):
+/// `total = R + 2 + h + N`. Reserve R = 7 (the compact two-line GPR layout used on
+/// narrow panes; 6 rows fits with one spare row) so every width fits without
+/// overflowing. Mirrors `panels_disasm_clamped_rows`' 1..=64 window.
+priv fn cpu_disasm_fit_rows(avail_rows: u64, hit_rows: u64) -> u64 {
+    let fixed_rows: u64 = 7u64 + 2u64 + hit_rows
+    let fit: u64 = if avail_rows > fixed_rows { avail_rows - fixed_rows } else { 1u64 }
+    if fit > 64u64 { 64u64 } else { fit }
+}
+
+/// One tab entry: bracketed when active, plain otherwise.
+priv fn draw_tab_entry<Msg>(mut v: tui.View<Msg>, tab: InspectorTab, active_idx: u64, active_st: tui.Style, idle_st: tui.Style) {
+    if tab.index() == active_idx {
+        v.span("[", active_st)
+        v.span(tab.label(), active_st)
+        v.span("]", active_st)
+    } else {
+        v.span(tab.label(), idle_st)
+    }
+}
+
+/// 1-row inspector tab strip with explicit `" | "` separators and a bracketed active
+/// tab, so selection and tab boundaries stay legible in plain-text captures.
+priv fn draw_tab_strip(mut v: tui.View<AppMsg>, active: InspectorTab) {
+    let th = v.theme()
+    let active_st: tui.Style = tui.Style {
+        foreground: th.accent.foreground,
+        background: th.selected,
+        attributes: th.accent.attributes,
+        bold: true,
+        underline: true,
+    }
+    let idle_st: tui.Style = tui.Style { foreground: th.quiet.foreground, attributes: th.quiet.attributes }
+    let sep_st: tui.Style = tui.Style { foreground: th.faint.foreground, attributes: th.faint.attributes }
+    let active_idx: u64 = active.index()
+    v.row_keyed("tabs", width: .Fill, height: .fixed(1), background: th.sunken, padding: .x(1)) { v =>
+        v.rich(height: .fixed(1)) { v =>
+            draw_tab_entry(mut v, InspectorTab.CpuDisasm, active_idx, active_st, idle_st)
+            v.span(" | ", sep_st)
+            draw_tab_entry(mut v, InspectorTab.PpuPalettesOam, active_idx, active_st, idle_st)
+            v.span(" | ", sep_st)
+            draw_tab_entry(mut v, InspectorTab.VramTilemapHex, active_idx, active_st, idle_st)
+        }
     }
 }
 
@@ -297,7 +473,13 @@ pub fn DebuggerApp.draw_view(app: DebuggerApp, mut v: tui.View<AppMsg>) {
     let frame: u64 = app.frames_run
     let cursor: u64 = app.rewind.cursor
     let retained: u64 = app.rewind.count
-    let disasm_rows: u64 = if vh > 12u16 { (vh - 10u16).to_u64() } else { 4u64 }
+    let side_by_side: bool = vw >= 72u16 && vh >= 12u16
+    let hit_rows: u64 = if app.dbg.hit_bp || app.dbg.hit_wp { 1u64 } else { 0u64 }
+    let disasm_rows: u64 = if app.tab == InspectorTab.CpuDisasm {
+        cpu_disasm_fit_rows(inspector_rows(vw, vh), hit_rows)
+    } else {
+        1u64
+    }
     let left: str = if rom.len() > 0u64 { "tetrachromatic  $rom" } else { "tetrachromatic" }
     let right: str = if vw >= 76u16 {
         "${state}  ${mode}  f${frame}  rw ${cursor}/${retained}"
@@ -307,12 +489,8 @@ pub fn DebuggerApp.draw_view(app: DebuggerApp, mut v: tui.View<AppMsg>) {
     let info: TimelineStatus = app.timeline_status()
     v.col_keyed("root", width: .Fill, height: .Fill) { v =>
         tui.kit.status_bar(mut v, "status", left, right)
-        let items: Vec<tui.kit.TabItem> = Vec.with_capacity<tui.kit.TabItem>(3u64)
-        items.push(tui.kit.TabItem { label: InspectorTab.CpuDisasm.label() })
-        items.push(tui.kit.TabItem { label: InspectorTab.PpuPalettesOam.label() })
-        items.push(tui.kit.TabItem { label: InspectorTab.VramTilemapHex.label() })
-        tui.kit.tabs(mut v, "tabs", items, app.tab.index())
-        if vw >= 72u16 && vh >= 12u16 {
+        draw_tab_strip(mut v, app.tab)
+        if side_by_side {
             v.row_keyed("body", width: .Fill, height: .Fill, gap: 1) { v =>
                 v.col_keyed("viewport_pane", width: .percent(42u8), height: .Fill, clip: true) { v =>
                     declare_lcd_viewport(mut v, app.gb.regs.ppu.color_mode, app.paused)
@@ -357,15 +535,27 @@ pub fn DebuggerApp.paint_canvases(app: DebuggerApp, d: tui.engine.Decl, l: tui.e
 }
 
 /// Renders one offscreen frame and returns either ANSI escape output or captured grid text.
+/// Uses generic truecolor terminal caps (no terminal-program override); callers that
+/// need environment-derived caps should call `render_headless_snapshot_with_caps`.
 pub fn render_headless_snapshot(app: DebuggerApp, cols: u16, rows: u16, ansi: bool) -> str {
-    let caps: terminal.Caps = terminal.caps_for_env("xterm-256color", "truecolor", .None, .Some("ghostty"), false)
+    let caps: terminal.Caps = terminal.caps_for_env("xterm-256color", "truecolor", .None, .None, false)
+    render_headless_snapshot_with_caps(app, cols, rows, ansi, caps)
+}
+
+/// Renders one offscreen frame with explicit terminal capabilities. ANSI output ends with
+/// `ESC [ 0 m ESC [ ? 25 h` so the terminal is never left with active SGR colors or a
+/// hidden cursor.
+pub fn render_headless_snapshot_with_caps(app: DebuggerApp, cols: u16, rows: u16, ansi: bool, caps: terminal.Caps) -> str {
     let rt: tui.Runtime<AppMsg> = tui.Runtime.new<AppMsg>(cols, rows, ui.tokens.Theme.Dark, caps, tui.RunConfig {})
     let _ = rt.render_with_canvas(0u64, |mut v| { app.draw_view(mut v) }, |d: tui.engine.Decl, l: tui.engine.Laid, mut g: terminal.Grid| -> () {
         app.paint_canvases(d, l, mut g)
     })
     if ansi {
-        std.text.from_utf8_lossy(rt.out.view_of())
-    } else {
-        rt.capture_text()
+        let body: str = std.text.from_utf8_lossy(rt.out.view_of())
+        let out: str = ""
+        out.push(body)
+        out.push("\u{1b}[0m\u{1b}[?25h")
+        return out
     }
+    rt.capture_text()
 }

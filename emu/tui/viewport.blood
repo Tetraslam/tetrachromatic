@@ -83,22 +83,39 @@ pub fn recolor_rgb_for_mode(rgb: Rgb8, mode: gb_core.ColorMode) -> Rgb8 {
     unpack_abgr(gb_core.rgb555_to_rgba(rgb555, mode))
 }
 
-/// Fit the 160x144 LCD (a 20:9 half-block cell box) centered inside `area`.
-/// Empty areas yield a zero box at `(area.x, area.y)`; non-empty areas yield at least 1x1.
-pub fn compute_viewport_fit(area: ui.tokens.Area) -> ViewportFit {
+/// Fit an arbitrary `src_w x src_h` pixel image, drawn as half-block cells (1 cell = 1x2 px),
+/// centered inside `area`. Cell aspect is `(2 * src_w) : src_h`.
+/// Degenerate sources (`src_w == 0 || src_h == 0`) and empty areas yield a zero box at
+/// `(area.x, area.y)`; non-empty areas with a valid source yield at least 1x1.
+pub fn compute_aspect_fit(area: ui.tokens.Area, src_w: u64, src_h: u64) -> ViewportFit {
     let x0: u64 = area.x.to_u64()
     let y0: u64 = area.y.to_u64()
     let w: u64 = area.w.to_u64()
     let h: u64 = area.h.to_u64()
-    if area.is_empty() {
+    if area.is_empty() || src_w == 0u64 || src_h == 0u64 {
         return ViewportFit { x: x0, y: y0, cols: 0, rows: 0 }
     }
-    let width_limited: bool = w * 9u64 <= h * 20u64
-    let cols: u64 = if width_limited { w } else { std.num.max<u64>((h * 20u64) / 9u64, 1u64) }
-    let rows: u64 = if width_limited { std.num.max<u64>((w * 9u64) / 20u64, 1u64) } else { h }
+    let src_w2: u64 = std.u64.saturating_mul(src_w, 2u64)
+    let width_limited: bool = std.u64.saturating_mul(w, src_h) <= std.u64.saturating_mul(h, src_w2)
+    let cols: u64 = if width_limited {
+        w
+    } else {
+        std.num.max<u64>(std.u64.saturating_mul(h, src_w2) / src_h, 1u64)
+    }
+    let rows: u64 = if width_limited {
+        std.num.max<u64>(std.u64.saturating_mul(w, src_h) / src_w2, 1u64)
+    } else {
+        h
+    }
     let cx: u64 = x0 + (w - cols) / 2u64
     let cy: u64 = y0 + (h - rows) / 2u64
     ViewportFit { x: cx, y: cy, cols, rows }
+}
+
+/// Fit the 160x144 LCD (a 20:9 half-block cell box) centered inside `area`.
+/// Empty areas yield a zero box at `(area.x, area.y)`; non-empty areas yield at least 1x1.
+pub fn compute_viewport_fit(area: ui.tokens.Area) -> ViewportFit {
+    compute_aspect_fit(area, gb_core.SCREEN_W, gb_core.SCREEN_H)
 }
 
 /// Nearest-neighbor framebuffer sample, clamping coordinates to 0..159 x 0..143.
@@ -106,18 +123,6 @@ pub fn sample_fb_pixel(fb: gb_core.FrameSink, x: u64, y: u64) -> Rgb8 {
     let cx: u64 = if x >= gb_core.SCREEN_W { gb_core.SCREEN_W - 1u64 } else { x }
     let cy: u64 = if y >= gb_core.SCREEN_H { gb_core.SCREEN_H - 1u64 } else { y }
     unpack_abgr(fb.pixels[cy * gb_core.SCREEN_W + cx])
-}
-
-/// Nearest sample of one half-row of a `cols x rows` cell grid (`parity` 0 = upper, 1 = lower).
-priv fn vp_sample_fb_scaled(fb: gb_core.FrameSink, cols: u64, rows: u64, cx: u64, cy: u64, parity: u64) -> Rgb8 {
-    if cols == 0 || rows == 0 { return Rgb8 { r: 0, g: 0, b: 0 } }
-    let c: u64 = if cols > VP_MAX_CELL_GRID { VP_MAX_CELL_GRID } else { cols }
-    let r: u64 = if rows > VP_MAX_CELL_GRID { VP_MAX_CELL_GRID } else { rows }
-    let gx: u64 = if cx >= c { c - 1u64 } else { cx }
-    let gy: u64 = if cy >= r { r - 1u64 } else { cy }
-    let sx: u64 = (gx * gb_core.SCREEN_W) / c
-    let sy: u64 = ((gy * 2u64 + parity) * gb_core.SCREEN_H) / (r * 2u64)
-    sample_fb_pixel(fb, sx, sy)
 }
 
 /// Box-average one half-row of a `cols x rows` cell grid from a row-major packed RGBA buffer.
@@ -180,7 +185,7 @@ pub fn paint_rgba_halfblock(pixels: [u32], src_w: u64, src_h: u64, area: ui.toke
     terminal.fill_rect(mut g, area, std.text.Char(0x20), vp_bezel_style())
     let plen: u64 = pixels.len
     if src_w == 0 || src_h == 0 || src_w > plen || src_h > plen { return }
-    let fit: ViewportFit = compute_viewport_fit(area)
+    let fit: ViewportFit = compute_aspect_fit(area, src_w, src_h)
     if fit.cols == 0 || fit.rows == 0 { return }
     let half_char: std.text.Char = std.text.Char(HALF_BLOCK_UPPER)
     let cy: u64 = 0
@@ -243,34 +248,54 @@ pub fn declare_lcd_viewport<Msg>(mut v: tui.View<Msg>, mode: gb_core.ColorMode, 
     }
 }
 
-/// One cell of a 24-bit ANSI truecolor half-block snapshot: `CSI 38;2;r;g;b m CSI 48;2;r;g;b m` + `▀`.
-priv fn vp_push_ansi_cell(mut out: std.bytes.Bytes, upper: Rgb8, lower: Rgb8) {
-    out.push_str("\u{1b}[38;2;")
-    out.push_u64(upper.r.to_u64())
+/// Append one 24-bit truecolor SGR sequence (`prefix` is `CSI 38;2;` or `CSI 48;2;`) + `r;g;b m`.
+priv fn vp_push_sgr(mut out: std.bytes.Bytes, prefix: str, c: Rgb8) {
+    out.push_str(prefix)
+    out.push_u64(c.r.to_u64())
     out.push_byte(';')
-    out.push_u64(upper.g.to_u64())
+    out.push_u64(c.g.to_u64())
     out.push_byte(';')
-    out.push_u64(upper.b.to_u64())
-    out.push_str("m\u{1b}[48;2;")
-    out.push_u64(lower.r.to_u64())
-    out.push_byte(';')
-    out.push_u64(lower.g.to_u64())
-    out.push_byte(';')
-    out.push_u64(lower.b.to_u64())
-    out.push_str("m\u{2580}")
+    out.push_u64(c.b.to_u64())
+    out.push_str("m")
 }
 
 /// Render the 160x144 framebuffer as standalone 24-bit ANSI truecolor (`cols x rows` cells),
-/// each row terminated by `\u{1b}[0m\n`. Returns "" for zero or unscalably large grids.
+/// box-averaging each half-cell over the source, coalescing adjacent identical SGR colors
+/// within a row, and terminating each row with `\u{1b}[0m\n`. Returns "" for zero or
+/// unscalably large grids.
 pub fn render_fb_ansi_snapshot(fb: gb_core.FrameSink, cols: u64, rows: u64) -> str {
     if cols == 0 || rows == 0 { return "" }
+    if cols > VP_MAX_CELL_GRID || rows > VP_MAX_CELL_GRID { return "" }
     if cols > std.u64.MAX / gb_core.SCREEN_W || rows > std.u64.MAX / (gb_core.SCREEN_H * 2u64) { return "" }
+    let native: bool = cols == gb_core.SCREEN_W && rows == gb_core.SCREEN_H / 2u64
+    let pixels: [u32] = fb.pixels[..]
     let out = std.bytes.Bytes.new()
+    let black: Rgb8 = Rgb8 { r: 0u8, g: 0u8, b: 0u8 }
     for cy in 0..rows {
+        let has_prev: bool = false
+        let prev_up: Rgb8 = black
+        let prev_lo: Rgb8 = black
         for cx in 0..cols {
-            let up: Rgb8 = vp_sample_fb_scaled(fb, cols, rows, cx, cy, 0u64)
-            let lo: Rgb8 = vp_sample_fb_scaled(fb, cols, rows, cx, cy, 1u64)
-            vp_push_ansi_cell(mut out, up, lo)
+            let up: Rgb8 = if native {
+                sample_fb_pixel(fb, cx, cy * 2u64)
+            } else {
+                vp_sample_rgba_scaled(pixels, gb_core.SCREEN_W, gb_core.SCREEN_H, cols, rows, cx, cy, 0u64)
+            }
+            let lo: Rgb8 = if native {
+                sample_fb_pixel(fb, cx, cy * 2u64 + 1u64)
+            } else {
+                vp_sample_rgba_scaled(pixels, gb_core.SCREEN_W, gb_core.SCREEN_H, cols, rows, cx, cy, 1u64)
+            }
+            if !has_prev || up != prev_up {
+                vp_push_sgr(mut out, "\u{1b}[38;2;", up)
+            }
+            if !has_prev || lo != prev_lo {
+                vp_push_sgr(mut out, "\u{1b}[48;2;", lo)
+            }
+            out.push_str("\u{2580}")
+            has_prev = true
+            prev_up = up
+            prev_lo = lo
         }
         out.push_str("\u{1b}[0m\n")
     }

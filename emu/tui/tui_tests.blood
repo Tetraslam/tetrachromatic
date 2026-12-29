@@ -181,6 +181,52 @@ test "gb_tui_vp_compute_viewport_fit_sizes" {
     assert f_zh.cols == 0u64 && f_zh.rows == 0u64
 }
 
+test "gb_tui_vp_compute_aspect_fit_terminal_sizes" {
+    // 80x24: height-limited to 53x24, centered horizontally at x=13.
+    let a80x24: ui.tokens.Area = ui.tokens.Area.new(0u16, 0u16, 80u16, 24u16)
+    let f80x24: ViewportFit = compute_viewport_fit(a80x24)
+    assert f80x24.cols == 53u64 && f80x24.rows == 24u64
+    assert f80x24.x == 13u64 && f80x24.y == 0u64
+    assert f80x24.x + f80x24.cols <= a80x24.w.to_u64()
+    assert f80x24.y + f80x24.rows <= a80x24.h.to_u64()
+    assert compute_aspect_fit(a80x24, gb_core.SCREEN_W, gb_core.SCREEN_H) == f80x24
+
+    // 100x36: exact 20:9 -> 80x36 centered at x=10.
+    let a100x36: ui.tokens.Area = ui.tokens.Area.new(0u16, 0u16, 100u16, 36u16)
+    let f100x36: ViewportFit = compute_viewport_fit(a100x36)
+    assert f100x36.cols == 80u64 && f100x36.rows == 36u64
+    assert f100x36.x == 10u64 && f100x36.y == 0u64
+
+    // 120x40: height-limited to 88x40 with 16-cell margins.
+    let a120x40: ui.tokens.Area = ui.tokens.Area.new(0u16, 0u16, 120u16, 40u16)
+    let f120x40: ViewportFit = compute_viewport_fit(a120x40)
+    assert f120x40.cols == 88u64 && f120x40.rows == 40u64
+    assert f120x40.x == 16u64 && f120x40.y == 0u64
+
+    // 160x50: height-limited to 111x50 with 24-cell left margin, 25 right.
+    let a160x50: ui.tokens.Area = ui.tokens.Area.new(0u16, 0u16, 160u16, 50u16)
+    let f160x50: ViewportFit = compute_viewport_fit(a160x50)
+    assert f160x50.cols == 111u64 && f160x50.rows == 50u64
+    assert f160x50.x == 24u64 && f160x50.y == 0u64
+
+    // 80x36 and 160x72 are exact aspect matches.
+    let a80x36: ui.tokens.Area = ui.tokens.Area.new(0u16, 0u16, 80u16, 36u16)
+    let f80x36: ViewportFit = compute_viewport_fit(a80x36)
+    assert f80x36.cols == 80u64 && f80x36.rows == 36u64
+    assert f80x36.x == 0u64 && f80x36.y == 0u64
+
+    let a160x72: ui.tokens.Area = ui.tokens.Area.new(0u16, 0u16, 160u16, 72u16)
+    let f160x72: ViewportFit = compute_viewport_fit(a160x72)
+    assert f160x72.cols == 160u64 && f160x72.rows == 72u64
+    assert f160x72.x == 0u64 && f160x72.y == 0u64
+
+    // 80x25 fractional rounding: floor(25*320/144) = 55, x = (80-55)/2 = 12.
+    let a80x25: ui.tokens.Area = ui.tokens.Area.new(0u16, 0u16, 80u16, 25u16)
+    let f80x25: ViewportFit = compute_viewport_fit(a80x25)
+    assert f80x25.cols == 55u64 && f80x25.rows == 25u64
+    assert f80x25.x == 12u64 && f80x25.y == 0u64
+}
+
 test "gb_tui_vp_paint_lcd_viewport_halfblock_colors" {
     assert HALF_BLOCK_UPPER == 0x2580u32
     assert CANVAS_TAG_LCD != CANVAS_TAG_VRAM
@@ -287,17 +333,85 @@ test "gb_tui_vp_render_fb_ansi_snapshot_truecolor" {
     assert !s.contains("\u{1b}[38;2;0;0;255m\u{1b}[48;2;255;0;0m")
 
     let cells: u64 = cols * rows
+    // Each solid-color row emits one coalesced SGR pair; every cell is still one half block.
     assert vp_count_substr(s, "\u{2580}") == cells
-    assert vp_count_substr(s, "\u{1b}[38;2;") == cells
-    assert vp_count_substr(s, "\u{1b}[48;2;") == cells
+    assert vp_count_substr(s, "\u{1b}[38;2;") == rows
+    assert vp_count_substr(s, "\u{1b}[48;2;") == rows
     assert vp_count_substr(s, "\u{1b}[0m") == rows
     assert vp_count_substr(s, "\n") == rows
     assert vp_count_substr(s, "\u{1b}[0m\n") == rows
+
+    // Exact row-major stream: two solid red rows then two solid blue rows.
+    let red_row: str = "\u{1b}[38;2;255;0;0m\u{1b}[48;2;255;0;0m\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{1b}[0m\n"
+    let blue_row: str = "\u{1b}[38;2;0;0;255m\u{1b}[48;2;0;0;255m\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{1b}[0m\n"
+    let expected: str = "${red_row}${red_row}${blue_row}${blue_row}"
+    assert s == expected
+    assert s.len() == expected.len()
 
     // Zero-sized grids produce an empty snapshot.
     let empty_cols: str = render_fb_ansi_snapshot(fb, 0u64, rows)
     let empty_rows: str = render_fb_ansi_snapshot(fb, cols, 0u64)
     assert empty_cols.len() == 0u64 && empty_rows.len() == 0u64
+}
+
+test "gb_tui_vp_render_fb_ansi_snapshot_native_160x72_and_coalescing" {
+    // 160x72 native snapshot uses the fast `sample_fb_pixel` path: upper half red, lower blue.
+    let fb: gb_core.FrameSink = gb_core.FrameSink.new()
+    for y in 0u64..gb_core.SCREEN_H {
+        let word: u32 = if y < 72u64 { 0xFF0000FFu32 } else { 0xFFFF0000u32 }
+        for x in 0u64..gb_core.SCREEN_W {
+            fb.pixels[y * gb_core.SCREEN_W + x] = word
+        }
+    }
+    let s: str = render_fb_ansi_snapshot(fb, 160u64, 72u64)
+    assert s.len() == 37080u64
+    assert vp_count_substr(s, "\u{2580}") == 160u64 * 72u64
+    assert vp_count_substr(s, "\u{1b}[0m\n") == 72u64
+    // 36 solid red rows then 36 solid blue rows -> one SGR pair per row.
+    assert vp_count_substr(s, "\u{1b}[38;2;") == 72u64
+    assert vp_count_substr(s, "\u{1b}[48;2;") == 72u64
+    assert vp_count_substr(s, "\u{1b}[38;2;255;0;0m") == 36u64
+    assert vp_count_substr(s, "\u{1b}[38;2;0;0;255m") == 36u64
+    assert s.starts_with("\u{1b}[38;2;255;0;0m\u{1b}[48;2;255;0;0m\u{2580}")
+    assert s.ends_with("\u{1b}[0m\n")
+    // 159->160 boundary: last native pixel in row 0 is red, row 71 is blue.
+    // Only 36+36 SGR pairs means rows never leak colors across the red/blue seam.
+
+    // Coalescing merges only adjacent identical colors: left half red, right half blue
+    // gives two SGR pairs per row (4 cells of each color for an 8-cell row).
+    let fb2: gb_core.FrameSink = gb_core.FrameSink.new()
+    for y in 0u64..gb_core.SCREEN_H {
+        for x in 0u64..gb_core.SCREEN_W {
+            let word: u32 = if x < 80u64 { 0xFF0000FFu32 } else { 0xFFFF0000u32 }
+            fb2.pixels[y * gb_core.SCREEN_W + x] = word
+        }
+    }
+    let s2: str = render_fb_ansi_snapshot(fb2, 8u64, 4u64)
+    assert vp_count_substr(s2, "\u{2580}") == 32u64
+    assert vp_count_substr(s2, "\u{1b}[38;2;255;0;0m") == 4u64
+    assert vp_count_substr(s2, "\u{1b}[38;2;0;0;255m") == 4u64
+    assert vp_count_substr(s2, "\u{1b}[48;2;") == 8u64
+    assert vp_count_substr(s2, "\u{1b}[38;2;") == 8u64
+    assert vp_count_substr(s2, "\u{1b}[0m\n") == 4u64
+    // The blue SGR must appear immediately before the fifth half block of each row.
+    assert s2.contains("\u{1b}[38;2;0;0;255m\u{1b}[48;2;0;0;255m\u{2580}\u{2580}\u{2580}\u{2580}\u{1b}[0m\n")
+
+    // Every image cell has a distinct pair (alternating columns) -> no coalescing.
+    let fb3: gb_core.FrameSink = gb_core.FrameSink.new()
+    for y in 0u64..gb_core.SCREEN_H {
+        for x in 0u64..gb_core.SCREEN_W {
+            let r: u32 = if (x / 20u64) % 2u64 == 0u64 { 0xFFu32 } else { 0x00u32 }
+            fb3.pixels[y * gb_core.SCREEN_W + x] = if (y / 18u64) % 2u64 == 0u64 {
+                r | 0xFF000000u32
+            } else {
+                (r << 16u32) | 0xFF000000u32
+            }
+        }
+    }
+    let s3: str = render_fb_ansi_snapshot(fb3, 8u64, 4u64)
+    assert vp_count_substr(s3, "\u{1b}[38;2;") == 32u64
+    assert vp_count_substr(s3, "\u{1b}[48;2;") == 32u64
+    assert vp_count_substr(s3, "\u{1b}[0m\n") == 4u64
 }
 
 test "gb_tui_vp_sample_fb_pixel" {
@@ -477,7 +591,12 @@ test "gb_tui_cpu_disasm_panel_shows_registers_and_live_disasm" {
     assert ta.contains("HL 000D")
     assert ta.contains("SP FFFE")
     assert ta.contains("PC 0100")
-    assert ta.contains("[ZNHC]")
+    // Post-boot CGB F=0x80 has only Z set; plain-text mode spells every flag and badge.
+    assert ta.contains("FLAGS [Z---]")
+    assert ta.contains("IME:OFF")
+    assert ta.contains("HALT:OFF")
+    assert ta.contains("STOP:OFF")
+    assert ta.contains("2X:OFF")
     assert ta.contains("NOP")
     assert ta.contains("LD A,$$42")
     assert ta.contains("INC B")
@@ -504,7 +623,38 @@ test "gb_tui_cpu_disasm_panel_flags" {
     let n2: u64 = ta.draw(|mut v| { app.draw_view(mut v) })
     assert n2 > 0u64
     assert ta.contains("AF 1100")
-    assert ta.contains("FLAGS")
+    assert ta.contains("FLAGS [----]")
+}
+
+test "gb_tui_cpu_disasm_panel_flags_and_hw_state_table" {
+    let app = cpu_new_app()
+    let ta: tui.TestApp<AppMsg> = tui.TestApp.new<AppMsg>(120u16, 40u16)
+    let f_vals: [u8; 6] = [0x00u8, 0x80u8, 0x40u8, 0x20u8, 0x10u8, 0xF0u8]
+    let f_glyphs: [str; 6] = ["[----]", "[Z---]", "[-N--]", "[--H-]", "[---C]", "[ZNHC]"]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        app.gb.regs.cpu.f = f_vals[i]
+        let n: u64 = ta.draw(|mut v| { app.draw_view(mut v) })
+        assert n > 0u64
+        assert ta.contains("FLAGS ${f_glyphs[i]} IME:OFF HALT:OFF STOP:OFF 2X:OFF")
+        i = i + 1u64
+    }
+    // Hardware state badges: plain-text ON/OFF, independent of the flag glyphs.
+    app.gb.regs.cpu.f = 0x00u8
+    app.gb.regs.cpu.ime = true
+    app.gb.regs.cpu.halted = true
+    app.gb.regs.cpu.stopped = true
+    app.gb.regs.cpu.double_speed = true
+    let n_on: u64 = ta.draw(|mut v| { app.draw_view(mut v) })
+    assert n_on > 0u64
+    assert ta.contains("FLAGS [----] IME:ON HALT:ON STOP:ON 2X:ON")
+    app.gb.regs.cpu.ime = false
+    app.gb.regs.cpu.halted = false
+    app.gb.regs.cpu.stopped = false
+    app.gb.regs.cpu.double_speed = false
+    let n_off: u64 = ta.draw(|mut v| { app.draw_view(mut v) })
+    assert n_off > 0u64
+    assert ta.contains("FLAGS [----] IME:OFF HALT:OFF STOP:OFF 2X:OFF")
 }
 
 test "gb_tui_cpu_disasm_panel_breakpoint_and_pc_markers" {
@@ -575,6 +725,142 @@ test "gb_tui_cpu_disasm_panel_animates_pc_after_instruction" {
     let after: str = ta.text()
     assert std.text.contains(after, "INC B")
     assert std.text.contains(after, "PC 0103")
+}
+
+/// Counts UTF-8 scalars in `s`; every glyph Tab 0 emits is display width 1.
+priv fn tab0_codepoints(s: str) -> u64 {
+    let n: u64 = s.len()
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if (s.byte(i) & 0xC0u8) != 0x80u8 {
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+    count
+}
+
+/// Deterministic Tab 0 at `cols x rows`: fresh synthetic CGB post-boot state
+/// (PC=0100, NOP at PC, ROM=1, WRAM=1, VRAM=0, MODEL=CGB, cycles 0, no BPs).
+priv fn tab0_assert_visible(cols: u16, rows: u16) {
+    let app = cpu_new_app()
+    let ta: tui.TestApp<AppMsg> = tui.TestApp.new<AppMsg>(cols, rows)
+    let n: u64 = ta.draw(|mut v| { app.draw_view(mut v) })
+    assert n > 0u64
+    let text: str = ta.text()
+    assert text.contains("AF 1180")
+    assert text.contains("PC 0100")
+    assert text.contains("ROM 1")
+    assert text.contains("WRAM 1")
+    assert text.contains("VRAM 0")
+    assert text.contains("MODEL CGB")
+    assert text.contains("M-CYCLES 0")
+    assert text.contains("T-CYCLES 0")
+    assert text.contains("BP: 0/32")
+    assert text.contains("WP: 0/16")
+    assert text.contains("NOP")
+    assert text.contains("> 0100")
+    assert text.contains("ROM 1  WRAM 1  VRAM 0  MODEL CGB")
+    assert text.contains("M-CYCLES 0  T-CYCLES 0")
+    assert text.contains("FLAGS [Z---] IME:OFF HALT:OFF STOP:OFF 2X:OFF")
+    // PC row is never ellipsized or glued to an adjacent field.
+    assert text.contains("PC 0100")
+    assert !text.contains("PC 0\u{2026}")
+    assert !text.contains("PC\u{2026}")
+    // Rows fit the requested width in display cells.
+    let r: u64 = 0u64
+    while r < rows.to_u64() {
+        assert tab0_codepoints(ta.row(r)) <= cols.to_u64()
+        r = r + 1u64
+    }
+}
+
+test "gb_tui_tab0_full_register_and_cycle_visibility_all_sizes" {
+    tab0_assert_visible(80u16, 24u16)
+    tab0_assert_visible(100u16, 36u16)
+    tab0_assert_visible(120u16, 40u16)
+    tab0_assert_visible(160u16, 50u16)
+}
+
+test "gb_tui_tab0_no_ellipsis_all_sizes" {
+    let sizes: [[u16; 2]; 4] = [[80u16, 24u16], [100u16, 36u16], [120u16, 40u16], [160u16, 50u16]]
+    let s: u64 = 0u64
+    while s < 4u64 {
+        let app = cpu_new_app()
+        let ta: tui.TestApp<AppMsg> = tui.TestApp.new<AppMsg>(sizes[s][0], sizes[s][1])
+        let n: u64 = ta.draw(|mut v| { app.draw_view(mut v) })
+        assert n > 0u64
+        let text: str = ta.text()
+        assert !text.contains("\u{2026}")
+        assert text.contains("PC 0100")
+        assert text.contains("NOP")
+        assert text.contains("M-CYCLES 0  T-CYCLES 0")
+        s = s + 1u64
+    }
+}
+
+test "gb_tui_cpu_disasm_panel_hit_banner_keeps_rows_at_80x24" {
+    // Breakpoint at the current PC pauses immediately; the hit banner costs one row
+    // and `disasm_rows` is recomputed so no fixed register/cycle row is clipped.
+    let app = cpu_new_app()
+    let _ = app.toggle_breakpoint_at_pc()
+    let stopped: bool = app.step_one_frame()
+    assert !stopped
+    assert app.dbg.hit_bp
+    assert app.dbg.hit_addr == 0x0100u16
+    let ta: tui.TestApp<AppMsg> = tui.TestApp.new<AppMsg>(80u16, 24u16)
+    let n: u64 = ta.draw(|mut v| { app.draw_view(mut v) })
+    assert n > 0u64
+    let text: str = ta.text()
+    assert text.contains("HIT @ 0100")
+    assert text.contains("BP: 1/32")
+    assert text.contains("ROM 1  WRAM 1  VRAM 0  MODEL CGB")
+    assert text.contains("M-CYCLES 0  T-CYCLES 0")
+    assert text.contains("PC 0100")
+    assert text.contains("NOP")
+    // Every register/cycle/disasm row fits; the timeline scrubber itself may trim
+    // its trailing BP indicator when a hit banner is active at 80 columns.
+    let r: u64 = 0u64
+    while r < 24u64 {
+        let groove: str = ta.row(r)
+        if groove.contains("PC 0100") || groove.contains("M-CYCLES") || groove.contains("BP: 1/32")
+            || groove.contains("HIT @ 0100") || groove.contains("NOP")
+        {
+            assert !groove.contains("\u{2026}")
+            assert tab0_codepoints(groove) <= 80u64
+        }
+        r = r + 1u64
+    }
+}
+
+test "gb_tui_tab_strip_separators_at_80_cols" {
+    let app = cpu_new_app()
+    let ta: tui.TestApp<AppMsg> = tui.TestApp.new<AppMsg>(80u16, 24u16)
+
+    app.tab = InspectorTab.CpuDisasm
+    let n0: u64 = ta.draw(|mut v| { app.draw_view(mut v) })
+    assert n0 > 0u64
+    let row0: str = ta.row(1u64)
+    assert row0 == " [CPU / Disasm] | PPU / Pal / OAM | VRAM / Map / Hex"
+    assert vp_count_substr(row0, " | ") == 2u64
+    assert !row0.contains("OAM VRAM")
+    assert !row0.contains("OAMVRAM")
+    assert !row0.contains("Disasm PPU")
+
+    app.tab = InspectorTab.PpuPalettesOam
+    let n1: u64 = ta.draw(|mut v| { app.draw_view(mut v) })
+    assert n1 > 0u64
+    let row1: str = ta.row(1u64)
+    assert row1 == " CPU / Disasm | [PPU / Pal / OAM] | VRAM / Map / Hex"
+    assert vp_count_substr(row1, " | ") == 2u64
+
+    app.tab = InspectorTab.VramTilemapHex
+    let n2: u64 = ta.draw(|mut v| { app.draw_view(mut v) })
+    assert n2 > 0u64
+    let row2: str = ta.row(1u64)
+    assert row2 == " CPU / Disasm | PPU / Pal / OAM | [VRAM / Map / Hex]"
+    assert vp_count_substr(row2, " | ") == 2u64
 }
 
 // ---------------------------------------------------------------------------
@@ -838,6 +1124,679 @@ test "gb_tui_vram_paint_vram_canvas_nonblank" {
     assert colored > 0u64
 }
 
+/// Asserts one canvas half-block cell's upper (fg) and lower (bg) RGB8 colors.
+priv fn vram_assert_cell(g: terminal.Grid, col: u64, row: u64, up: Rgb8, lo: Rgb8) {
+    let c: terminal.Cell = terminal.cell(g, col, row)
+    assert terminal.unpack_glyph(c.a) == 0x2580u32
+    assert terminal.unpack_fg(c.b) == terminal.Color.Rgb { r: up.r, g: up.g, b: up.b }
+    assert terminal.unpack_bg(c.b) == terminal.Color.Rgb { r: lo.r, g: lo.g, b: lo.b }
+}
+
+/// RGB555 word -> RGB8 via the core's COLOR_RAW mapping.
+priv fn vram_rgb555_raw(word: u16) -> Rgb8 {
+    unpack_abgr(gb_core.rgb555_to_rgba(word, gb_core.ColorMode(gb_core.COLOR_RAW)))
+}
+
+priv fn vram_set_bg_pal(mut mem: gb_core.GbMem, pal: u64, idx: u64, word: u16) {
+    let off: u64 = pal * 8u64 + idx * 2u64
+    mem.bg_pal[off] = (word & 0xFFu16).to_u8()
+    mem.bg_pal[off + 1u64] = ((word >> 8u16) & 0xFFu16).to_u8()
+}
+
+/// Fills all 8 rows of a tile at byte offset `off` (relative to VRAM 0x8000).
+priv fn vram_fill_tile(mut mem: gb_core.GbMem, off: u64, lo: u8, hi: u8) {
+    for row in 0u64..8u64 {
+        mem.vram[off + row * 2u64] = lo
+        mem.vram[off + row * 2u64 + 1u64] = hi
+    }
+}
+
+test "gb_tui_vram_tilemap_signed_lcdc4_addressing" {
+    let model = gb_core.HwModel(gb_core.MODEL_DMG)
+    let gb = gb_core.Gb.new_raw(model)
+    gb.regs.ppu.color_mode = gb_core.ColorMode(gb_core.COLOR_RAW)
+    gb.regs.ppu.bgp = 0xE4u8
+    gb.regs.ppu.lcdc = 0x81u8 // LCDC.4=0 signed 0x8800 area; BG map 0x9800; LCD+BG on
+
+    vram_fill_tile(mut gb.mem, 0x0000u64, 0x00u8, 0x00u8) // 0x8000
+    vram_fill_tile(mut gb.mem, 0x0800u64, 0xFFu8, 0xFFu8) // 0x8800
+    vram_fill_tile(mut gb.mem, 0x1000u64, 0xF0u8, 0x0Fu8) // 0x9000
+    gb.mem.vram[0x1800u64] = 0u8
+    gb.mem.vram[0x1801u64] = 128u8
+    gb.mem.vram[0x1820u64] = 128u8
+    gb.mem.vram[0x1A33u64] = 128u8
+
+    let out = [0u32; 65536]
+    gb_core.ppu_debug_render_tilemap(gb.regs.ppu, gb.mem, model, 0u8, mut out)
+
+    // (0,0) tile ID 0 signed -> 0x9000 (left index1, right index2), NOT 0x8000 index0.
+    assert out[0] == 0xFFAAAAAAu32
+    assert out[3] == 0xFFAAAAAAu32
+    assert out[4] == 0xFF555555u32
+    assert out[7] == 0xFF555555u32
+    assert out[7u64 * 256u64] == 0xFFAAAAAAu32
+    assert out[7u64 * 256u64 + 7u64] == 0xFF555555u32
+    // (1,0) tile ID 128 signed -> 0x8800 all index3, NOT 0x8000 index0.
+    assert out[8] == 0xFF000000u32
+    assert out[15] == 0xFF000000u32
+    assert out[7u64 * 256u64 + 8u64] == 0xFF000000u32
+    // (0,1) and (19,17): 32-byte map stride and same 0x8800 data.
+    assert out[8u64 * 256u64] == 0xFF000000u32
+    assert out[136u64 * 256u64 + 152u64] == 0xFF000000u32
+    assert out[143u64 * 256u64 + 159u64] == 0xFF000000u32
+
+    // Canvas path: area 513x128 -> right pane x=257..512, 1:1 map pixels.
+    let area: ui.tokens.Area = ui.tokens.Area.new(0u16, 0u16, 513u16, 128u16)
+    let g: terminal.Grid = terminal.new_grid(513u64, 128u64)
+    paint_vram_canvas(gb, gb_core.VramBank(0u8), 0u8, area, mut g)
+    let grey1: Rgb8 = Rgb8 { r: 170u8, g: 170u8, b: 170u8 }
+    let grey2: Rgb8 = Rgb8 { r: 85u8, g: 85u8, b: 85u8 }
+    let black: Rgb8 = Rgb8 { r: 0u8, g: 0u8, b: 0u8 }
+
+    // (0,0) tile ID 0: tile cell tx=0 -> cols 257..264, rows 0..3.
+    vram_assert_cell(g, 257u64, 0u64, grey1, grey1)
+    vram_assert_cell(g, 260u64, 3u64, grey1, grey1)
+    vram_assert_cell(g, 261u64, 0u64, grey2, grey2)
+    vram_assert_cell(g, 264u64, 3u64, grey2, grey2)
+    // (1,0) cols 265..272, (0,1) cols 257..264 rows 4..7, (19,17) cols 409..416 rows 68..71.
+    vram_assert_cell(g, 265u64, 0u64, black, black)
+    vram_assert_cell(g, 272u64, 3u64, black, black)
+    vram_assert_cell(g, 257u64, 4u64, black, black)
+    vram_assert_cell(g, 409u64, 68u64, black, black)
+    vram_assert_cell(g, 416u64, 71u64, black, black)
+
+    // Toggle LCDC.4=1: tile ID 0 now uses 0x8000 index0 white; tile ID 128 still 0x8800 black.
+    gb.regs.ppu.lcdc = 0x91u8
+    gb_core.ppu_debug_render_tilemap(gb.regs.ppu, gb.mem, model, 0u8, mut out)
+    assert out[0] == 0xFFFFFFFFu32
+    assert out[7] == 0xFFFFFFFFu32
+    assert out[8] == 0xFF000000u32
+    let g2: terminal.Grid = terminal.new_grid(513u64, 128u64)
+    paint_vram_canvas(gb, gb_core.VramBank(0u8), 0u8, area, mut g2)
+    let white: Rgb8 = Rgb8 { r: 255u8, g: 255u8, b: 255u8 }
+    vram_assert_cell(g2, 257u64, 0u64, white, white)
+    vram_assert_cell(g2, 261u64, 0u64, white, white)
+    vram_assert_cell(g2, 265u64, 0u64, black, black)
+}
+
+test "gb_tui_vram_tilemap_cgb_bank1_attributes" {
+    let model = gb_core.HwModel(gb_core.MODEL_CGB)
+    let gb = gb_core.Gb.new_raw(model)
+    gb.regs.ppu.color_mode = gb_core.ColorMode(gb_core.COLOR_RAW)
+    gb.regs.ppu.lcdc = 0x91u8
+    gb.regs.bus.vram_bank = gb_core.VramBank(1u8)
+
+    vram_set_bg_pal(mut gb.mem, 0u64, 0u64, 0x0000u16)
+    vram_set_bg_pal(mut gb.mem, 0u64, 1u64, 0x001Fu16)
+    vram_set_bg_pal(mut gb.mem, 0u64, 2u64, 0x03E0u16)
+    vram_set_bg_pal(mut gb.mem, 0u64, 3u64, 0x7FFFu16)
+    vram_set_bg_pal(mut gb.mem, 2u64, 0u64, 0x7FFFu16)
+    vram_set_bg_pal(mut gb.mem, 2u64, 1u64, 0x7C00u16)
+    vram_set_bg_pal(mut gb.mem, 2u64, 2u64, 0x001Fu16)
+    vram_set_bg_pal(mut gb.mem, 2u64, 3u64, 0x03E0u16)
+
+    vram_fill_tile(mut gb.mem, 16u64, 0xF0u8, 0x0Fu8) // tile 1
+    vram_fill_tile(mut gb.mem, 32u64, 0xFFu8, 0xFFu8) // tile 2
+    vram_fill_tile(mut gb.mem, 48u64, 0x00u8, 0x00u8) // tile 3 bank0
+    for row in 0u64..4u64 {
+        gb.mem.vram[64u64 + row * 2u64] = 0xFFu8
+        gb.mem.vram[65u64 + row * 2u64] = 0x00u8
+    }
+    for row in 4u64..8u64 {
+        gb.mem.vram[64u64 + row * 2u64] = 0x00u8
+        gb.mem.vram[65u64 + row * 2u64] = 0xFFu8
+    }
+    vram_fill_tile(mut gb.mem, 0x2000u64 + 48u64, 0xFFu8, 0xFFu8) // tile 3 bank1
+    for row in 0u64..4u64 {
+        gb.mem.vram[0x2050u64 + row * 2u64] = 0x0Fu8
+        gb.mem.vram[0x2051u64 + row * 2u64] = 0x00u8
+    }
+    for row in 4u64..8u64 {
+        gb.mem.vram[0x2050u64 + row * 2u64] = 0x0Fu8
+        gb.mem.vram[0x2051u64 + row * 2u64] = 0xFFu8
+    }
+
+    gb.mem.vram[0x1800u64] = 1u8
+    gb.mem.vram[0x3800u64] = 0x02u8
+    gb.mem.vram[0x1801u64] = 2u8
+    gb.mem.vram[0x3801u64] = 0x00u8
+    gb.mem.vram[0x1802u64] = 1u8
+    gb.mem.vram[0x3802u64] = 0x20u8
+    gb.mem.vram[0x1803u64] = 4u8
+    gb.mem.vram[0x3803u64] = 0x40u8
+    gb.mem.vram[0x1804u64] = 3u8
+    gb.mem.vram[0x3804u64] = 0x08u8
+    gb.mem.vram[0x1805u64] = 5u8
+    gb.mem.vram[0x3805u64] = 0x6Au8
+
+    let c_red: u32 = 0xFF0000FFu32
+    let c_green: u32 = 0xFF00FF00u32
+    let c_white: u32 = 0xFFFFFFFFu32
+    let c_blue: u32 = 0xFFFF0000u32
+
+    let out = [0u32; 65536]
+    gb_core.ppu_debug_render_tilemap(gb.regs.ppu, gb.mem, model, 0u8, mut out)
+    // tx=0: palette 2, left index1 blue / right index2 red.
+    assert out[0] == c_blue && out[3] == c_blue
+    assert out[4] == c_red && out[7] == c_red
+    assert out[7u64 * 256u64] == c_blue && out[7u64 * 256u64 + 7u64] == c_red
+    // tx=1: tile ID 2 from bank0 -> solid index3 white (bank1 attr 0 as tile id would be tile0 black).
+    assert out[8] == c_white && out[15] == c_white
+    // tx=2: X flip -> left palette0 index2 green / right index1 red.
+    assert out[16] == c_green && out[19] == c_green
+    assert out[20] == c_red && out[23] == c_red
+    // tx=3: Y flip -> top palette0 index2 green / bottom index1 red.
+    assert out[24] == c_green && out[24u64 + 3u64 * 256u64] == c_green
+    assert out[24u64 + 4u64 * 256u64] == c_red && out[31u64 + 7u64 * 256u64] == c_red
+    // tx=4: VBK bit3 selects bank1 tile3 solid index3 white (bank0 copy is black).
+    assert out[32] == c_white && out[39] == c_white && out[39u64 + 7u64 * 256u64] == c_white
+    // tx=5: combined attr 0x6A (pal2, VBK1, X flip, Y flip).
+    assert out[40] == c_green && out[43] == c_green
+    assert out[44] == c_red && out[47] == c_red
+    assert out[40u64 + 4u64 * 256u64] == c_blue
+    assert out[47u64 + 4u64 * 256u64] == c_white
+
+    let area: ui.tokens.Area = ui.tokens.Area.new(0u16, 0u16, 513u16, 128u16)
+    let g0: terminal.Grid = terminal.new_grid(513u64, 128u64)
+    paint_vram_canvas(gb, gb_core.VramBank(0u8), 0u8, area, mut g0)
+    let black: Rgb8 = vram_rgb555_raw(0x0000u16)
+    let red: Rgb8 = vram_rgb555_raw(0x001Fu16)
+    let green: Rgb8 = vram_rgb555_raw(0x03E0u16)
+    let white: Rgb8 = vram_rgb555_raw(0x7FFFu16)
+    let blue: Rgb8 = vram_rgb555_raw(0x7C00u16)
+
+    // Right pane: tx spans cols 257+8*tx..+7, rows 0..3.
+    vram_assert_cell(g0, 257u64, 0u64, blue, blue)
+    vram_assert_cell(g0, 264u64, 3u64, red, red)
+    vram_assert_cell(g0, 265u64, 0u64, white, white)
+    vram_assert_cell(g0, 273u64, 0u64, green, green)
+    vram_assert_cell(g0, 280u64, 3u64, red, red)
+    vram_assert_cell(g0, 281u64, 0u64, green, green)
+    vram_assert_cell(g0, 281u64, 2u64, red, red)
+    vram_assert_cell(g0, 289u64, 0u64, white, white)
+    vram_assert_cell(g0, 297u64, 0u64, green, green)
+    vram_assert_cell(g0, 301u64, 0u64, red, red)
+    vram_assert_cell(g0, 297u64, 2u64, blue, blue)
+    vram_assert_cell(g0, 301u64, 2u64, white, white)
+
+    // Selected sheet bank changes only the left tile sheet; map stays bank0+attr bank1.
+    let g1: terminal.Grid = terminal.new_grid(513u64, 128u64)
+    paint_vram_canvas(gb, gb_core.VramBank(1u8), 0u8, area, mut g1)
+    vram_assert_cell(g1, 257u64, 0u64, blue, blue)
+    vram_assert_cell(g1, 265u64, 0u64, white, white)
+    vram_assert_cell(g1, 289u64, 0u64, white, white)
+    vram_assert_cell(g1, 297u64, 2u64, blue, blue)
+    // Left sheet: bank1 tile3 (offset 0x2030) solid index3 white; bank0 tile3 is black.
+    vram_assert_cell(g1, 75u64, 0u64, white, white)
+    vram_assert_cell(g0, 75u64, 0u64, black, black)
+}
+
+test "gb_tui_vram_canvas_tile_sheet_full_384_tiles" {
+    let model = gb_core.HwModel(gb_core.MODEL_CGB)
+    let gb = gb_core.Gb.new_raw(model)
+    gb.regs.ppu.color_mode = gb_core.ColorMode(gb_core.COLOR_RAW)
+    gb.regs.ppu.lcdc = 0x91u8
+    vram_set_bg_pal(mut gb.mem, 0u64, 0u64, 0x0000u16) // black
+    vram_set_bg_pal(mut gb.mem, 0u64, 1u64, 0x001Fu16) // red
+    vram_set_bg_pal(mut gb.mem, 0u64, 2u64, 0x03E0u16) // green
+    vram_set_bg_pal(mut gb.mem, 0u64, 3u64, 0x7C00u16) // blue
+
+    // Mark every tile's pixel (0,0) as index1 (red).
+    for tile in 0u64..384u64 {
+        gb.mem.vram[tile * 16u64] = 0x80u8
+    }
+    // Tile 0 pixel (0,0) -> index2 (green); tile 383 pixel (7,7) -> index3 (blue).
+    gb.mem.vram[0] = 0x00u8
+    gb.mem.vram[1] = 0x80u8
+    gb.mem.vram[383u64 * 16u64 + 14u64] = 0x01u8
+    gb.mem.vram[383u64 * 16u64 + 15u64] = 0x01u8
+
+    // Core renderer: 16 cols x 24 rows = 384 tiles at 128x192.
+    let buf = [0u32; 24576]
+    gb_core.ppu_debug_render_vram_tiles(gb.regs.ppu, gb.mem, model, gb_core.VramBank(0u8), mut buf)
+    let marked: u64 = 0
+    for tile in 0u64..384u64 {
+        let dst: u64 = (tile / 16u64) * 1024u64 + (tile % 16u64) * 8u64
+        if buf[dst] == 0xFF0000FFu32 {
+            marked = marked + 1u64
+        }
+    }
+    assert marked == 383u64 // all tiles except tile 0, whose (0,0) is green
+    assert buf[0] == 0xFF00FF00u32
+    assert buf[24575] == 0xFFFF0000u32
+
+    let area: ui.tokens.Area = ui.tokens.Area.new(0u16, 0u16, 513u16, 128u16)
+    let g: terminal.Grid = terminal.new_grid(513u64, 128u64)
+    paint_vram_canvas(gb, gb_core.VramBank(0u8), 0u8, area, mut g)
+    let black: Rgb8 = vram_rgb555_raw(0x0000u16)
+    let blue: Rgb8 = vram_rgb555_raw(0x7C00u16)
+    let green: Rgb8 = vram_rgb555_raw(0x03E0u16)
+
+    // Left fit box is x=43..212, y=0..127 (170x128). Tile 0's (0,0) appears at first fit cell.
+    vram_assert_cell(g, 43u64, 0u64, green, green)
+    // Tile 383's bottom-right pixel appears at last fit cell (212,127) lower half; upper is index0 black.
+    vram_assert_cell(g, 212u64, 127u64, black, blue)
+
+    let left_half: u64 = 0
+    for row in 0u64..128u64 {
+        for col in 0u64..256u64 {
+            let c: terminal.Cell = terminal.cell(g, col, row)
+            if terminal.unpack_glyph(c.a) == 0x2580u32 {
+                left_half = left_half + 1u64
+            }
+        }
+    }
+    assert left_half == 170u64 * 128u64 // full sheet fit, no crop/truncation
+    assert terminal.unpack_glyph(terminal.cell(g, 0u64, 0u64).a) == 0x20u32
+    assert terminal.unpack_glyph(terminal.cell(g, 213u64, 0u64).a) == 0x20u32
+    assert terminal.unpack_glyph(terminal.cell(g, 256u64, 0u64).a) == 0x20u32 // separator
+
+    let right_half: u64 = 0
+    for row in 0u64..128u64 {
+        for col in 0u64..256u64 {
+            let c: terminal.Cell = terminal.cell(g, 257u64 + col, row)
+            if terminal.unpack_glyph(c.a) == 0x2580u32 {
+                right_half = right_half + 1u64
+            }
+        }
+    }
+    assert right_half == 256u64 * 128u64 // full 256x256 tilemap
+}
+
+test "gb_tui_vram_hex_full_ascii_column_100x36_and_80x24" {
+    let rom: Vec<u8> = make_test_rom()
+    let app: DebuggerApp = DebuggerApp.new(move rom, "test.gb", DEFAULT_REWIND_CAP)
+    app.tab = InspectorTab.VramTilemapHex
+    app.mem_cursor = 0xC000u16
+    for i in 0u64..8u64 {
+        app.gb.mem.wram[i] = (0x41u64 + i).to_u8()
+    }
+    let row: str = panels_vram_mem_row(app.gb, app.rom.view_of(), gb_core.VramBank(0u8), 0xC000u16, 0u16)
+    assert row == "C000: 41 42 43 44 45 46 47 48  ABCDEFGH"
+    assert row.len() == 39u64
+    assert !row.contains("\u{2026}")
+
+    let ta100: tui.TestApp<AppMsg> = tui.TestApp.new<AppMsg>(100u16, 36u16)
+    let n1: u64 = ta100.draw(|mut v| { app.draw_view(mut v) })
+    assert n1 > 0u64
+    assert ta100.contains("C000: 41 42 43 44 45 46 47 48  ABCDEFGH")
+    assert ta100.contains("ABCDEFGH")
+    assert !ta100.contains("\u{2026}")
+
+    let ta80: tui.TestApp<AppMsg> = tui.TestApp.new<AppMsg>(80u16, 24u16)
+    let n2: u64 = ta80.draw(|mut v| { app.draw_view(mut v) })
+    assert n2 > 0u64
+    assert ta80.contains("C000: 41 42 43 44 45 46 47 48  ABCDEFGH")
+    assert ta80.contains("ABCDEFGH")
+    assert !ta80.contains("\u{2026}")
+}
+
+test "gb_tui_vram_hex_respects_selected_bank_not_hardware_vbk" {
+    let rom: Vec<u8> = make_test_rom()
+    let app: DebuggerApp = DebuggerApp.new(move rom, "test.gb", DEFAULT_REWIND_CAP)
+    app.tab = InspectorTab.VramTilemapHex
+    app.mem_cursor = 0x8000u16
+    for i in 0u64..8u64 {
+        app.gb.mem.vram[i] = (0x41u64 + i).to_u8()
+        app.gb.mem.vram[0x2000u64 + i] = (0x61u64 + i).to_u8()
+    }
+    // Hardware VBK says bank 1, but the panel must follow app.vram_bank.
+    app.gb.regs.bus.vram_bank = gb_core.VramBank(1u8)
+    app.vram_bank = gb_core.VramBank(0u8)
+
+    let row0: str = panels_vram_mem_row(app.gb, app.rom.view_of(), gb_core.VramBank(0u8), 0x8000u16, 0u16)
+    let row1: str = panels_vram_mem_row(app.gb, app.rom.view_of(), gb_core.VramBank(1u8), 0x8000u16, 0u16)
+    assert row0 == "8000: 41 42 43 44 45 46 47 48  ABCDEFGH"
+    assert row1 == "8000: 61 62 63 64 65 66 67 68  abcdefgh"
+    assert row0 != row1
+    assert panels_vram_peek(app.gb, app.rom.view_of(), gb_core.VramBank(0u8), 0x8000u16) == 0x41u8
+    assert panels_vram_peek(app.gb, app.rom.view_of(), gb_core.VramBank(1u8), 0x8000u16) == 0x61u8
+    // Raw bus_peek follows hardware VBK, proving the panel's bank arg is what differs.
+    assert gb_core.bus_peek(app.gb, app.rom.view_of(), 0x8000u16) == 0x61u8
+
+    let ta: tui.TestApp<AppMsg> = tui.TestApp.new<AppMsg>(100u16, 36u16)
+    let n0: u64 = ta.draw(|mut v| { app.draw_view(mut v) })
+    assert n0 > 0u64
+    assert ta.contains("VRAM Bank 0")
+    assert ta.contains("8000: 41 42 43 44 45 46 47 48  ABCDEFGH")
+    assert !ta.contains("abcdefgh")
+
+    app.vram_bank = gb_core.VramBank(1u8)
+    let n1: u64 = ta.draw(|mut v| { app.draw_view(mut v) })
+    assert n1 > 0u64
+    assert ta.contains("VRAM Bank 1")
+    assert ta.contains("8000: 61 62 63 64 65 66 67 68  abcdefgh")
+
+    let ta80: tui.TestApp<AppMsg> = tui.TestApp.new<AppMsg>(80u16, 24u16)
+    let n2: u64 = ta80.draw(|mut v| { app.draw_view(mut v) })
+    assert n2 > 0u64
+    assert ta80.contains("abcdefgh")
+}
+
+test "gb_tui_ppu_oam_partially_visible_signed_coords_and_hidden_edges" {
+    let app: DebuggerApp = ppu_pal_oam_new_app()
+    app.tab = InspectorTab.PpuPalettesOam
+    // Predicate boundaries: clipped sprites included, off-screen edges excluded.
+    assert panels_oam_visible(3u8, 5u8)
+    assert panels_oam_visible(1u8, 1u8)
+    assert panels_oam_visible(1u8, 50u8)
+    assert panels_oam_visible(167u8, 159u8)
+    assert !panels_oam_visible(0u8, 50u8)
+    assert !panels_oam_visible(50u8, 0u8)
+    assert !panels_oam_visible(50u8, 160u8)
+    assert !panels_oam_visible(168u8, 50u8)
+
+    // Entry 0: Y=5 X=3 -> screen X=-5, Y=-11, tile 0x42.
+    app.gb.mem.oam[0] = 5u8
+    app.gb.mem.oam[1] = 3u8
+    app.gb.mem.oam[2] = 0x42u8
+    app.gb.mem.oam[3] = 0u8
+    let ta: tui.TestApp<AppMsg> = tui.TestApp.new<AppMsg>(120u16, 40u16)
+    let n: u64 = ta.draw(|mut v| { app.draw_view(mut v) })
+    assert n > 0u64
+    assert ta.contains("active: 1/40")
+    assert ta.contains("-5 -11")
+    assert ta.contains("  42   00")
+    assert ta.contains("--- - - PAL0 VBK0")
+    assert !ta.contains("no active sprites")
+
+    // Replace with four off-screen edge entries: x=0, y=0, y=160, x=168.
+    let app2: DebuggerApp = ppu_pal_oam_new_app()
+    app2.tab = InspectorTab.PpuPalettesOam
+    for i in 0u64..40u64 {
+        let base: u64 = i * 4u64
+        app2.gb.mem.oam[base] = 0u8
+        app2.gb.mem.oam[base + 1u64] = 0u8
+        app2.gb.mem.oam[base + 2u64] = 0u8
+        app2.gb.mem.oam[base + 3u64] = 0u8
+    }
+    app2.gb.mem.oam[0] = 0u8
+    app2.gb.mem.oam[1] = 50u8
+    app2.gb.mem.oam[2] = 0xB1u8
+    app2.gb.mem.oam[4] = 50u8
+    app2.gb.mem.oam[5] = 0u8
+    app2.gb.mem.oam[6] = 0xB2u8
+    app2.gb.mem.oam[8] = 160u8
+    app2.gb.mem.oam[9] = 50u8
+    app2.gb.mem.oam[10] = 0xB3u8
+    app2.gb.mem.oam[12] = 50u8
+    app2.gb.mem.oam[13] = 168u8
+    app2.gb.mem.oam[14] = 0xB4u8
+    let n2: u64 = ta.draw(|mut v| { app2.draw_view(mut v) })
+    assert n2 > 0u64
+    assert ta.contains("active: 0/40")
+    assert ta.contains("no active sprites")
+    assert vp_count_substr(ta.text(), "VBK0") == 0u64
+}
+
+test "gb_tui_ppu_oam_caps_visible_list_at_ten_global" {
+    let app: DebuggerApp = ppu_pal_oam_new_app()
+    app.tab = InspectorTab.PpuPalettesOam
+    for i in 0u64..12u64 {
+        let base: u64 = i * 4u64
+        app.gb.mem.oam[base] = 0x50u8
+        app.gb.mem.oam[base + 1u64] = (0x30u64 + i).to_u8()
+        app.gb.mem.oam[base + 2u64] = (0xE0u64 + i).to_u8()
+        app.gb.mem.oam[base + 3u64] = 0u8
+    }
+    let ta: tui.TestApp<AppMsg> = tui.TestApp.new<AppMsg>(120u16, 40u16)
+    let n: u64 = ta.draw(|mut v| { app.draw_view(mut v) })
+    assert n > 0u64
+    let text: str = ta.text()
+    assert ta.contains("active: 12/40")
+    assert ta.contains("line: 0")
+    assert vp_count_substr(text, "VBK0") == 10u64
+    assert ta.contains("E0")
+    assert ta.contains("E9")
+    assert !ta.contains("EA")
+    assert !ta.contains("EB")
+}
+
+test "gb_tui_ppu_stat_ie_enables_vs_live_coincidence_and_mode" {
+    let app: DebuggerApp = ppu_pal_oam_new_app()
+    app.tab = InspectorTab.PpuPalettesOam
+    // All four STAT enables set; live coincidence off, mode 3.
+    app.gb.regs.ppu.stat = 0x78u8
+    app.gb.regs.ppu.lyc_eq = false
+    app.gb.regs.ppu.mode = gb_core.PpuMode(3u8)
+    let ta: tui.TestApp<AppMsg> = tui.TestApp.new<AppMsg>(120u16, 40u16)
+    let n0: u64 = ta.draw(|mut v| { app.draw_view(mut v) })
+    assert n0 > 0u64
+    assert ta.contains("STAT IE:LYC M2 M1 M0 | LIVE:LYC=0 M3")
+
+    // Clear every enable bit: IE labels go lowercase, LIVE stays unchanged.
+    app.gb.regs.ppu.stat = 0x00u8
+    let n1: u64 = ta.draw(|mut v| { app.draw_view(mut v) })
+    assert n1 > 0u64
+    assert ta.contains("STAT IE:lyc m2 m1 m0 | LIVE:LYC=0 M3")
+
+    // LIVE follows coincidence/mode only, independent of IE bits.
+    app.gb.regs.ppu.stat = 0x08u8
+    app.gb.regs.ppu.lyc_eq = true
+    app.gb.regs.ppu.mode = gb_core.PpuMode(0u8)
+    let n2: u64 = ta.draw(|mut v| { app.draw_view(mut v) })
+    assert n2 > 0u64
+    assert ta.contains("STAT IE:lyc m2 m1 M0 | LIVE:LYC=1 M0")
+
+    // Each enable bit maps to its own label.
+    app.gb.regs.ppu.stat = 0x40u8
+    let n3: u64 = ta.draw(|mut v| { app.draw_view(mut v) })
+    assert n3 > 0u64
+    assert ta.contains("IE:LYC m2 m1 m0")
+    app.gb.regs.ppu.stat = 0x20u8
+    let n4: u64 = ta.draw(|mut v| { app.draw_view(mut v) })
+    assert n4 > 0u64
+    assert ta.contains("IE:lyc M2 m1 m0")
+    app.gb.regs.ppu.stat = 0x10u8
+    let n5: u64 = ta.draw(|mut v| { app.draw_view(mut v) })
+    assert n5 > 0u64
+    assert ta.contains("IE:lyc m2 M1 m0")
+    app.gb.regs.ppu.stat = 0x08u8
+    let n6: u64 = ta.draw(|mut v| { app.draw_view(mut v) })
+    assert n6 > 0u64
+    assert ta.contains("IE:lyc m2 m1 M0")
+
+    // LIVE mode names track ppu.mode with coincidence held constant.
+    app.gb.regs.ppu.stat = 0x00u8
+    app.gb.regs.ppu.lyc_eq = false
+    app.gb.regs.ppu.mode = gb_core.PpuMode(1u8)
+    let n7: u64 = ta.draw(|mut v| { app.draw_view(mut v) })
+    assert n7 > 0u64
+    assert ta.contains("LIVE:LYC=0 M1")
+    app.gb.regs.ppu.mode = gb_core.PpuMode(2u8)
+    let n8: u64 = ta.draw(|mut v| { app.draw_view(mut v) })
+    assert n8 > 0u64
+    assert ta.contains("LIVE:LYC=0 M2")
+}
+
+priv fn tl_status(cursor: u64, avail: u64, cap: u64) -> TimelineStatus {
+    TimelineStatus {
+        cursor_frame: cursor,
+        avail_frames: avail,
+        cap_frames: cap,
+        fps_x10: 600u64,
+        is_cgb: true,
+        double_speed: false,
+        paused: true,
+        color_mode: gb_core.ColorMode(gb_core.COLOR_CHROMATIC_UVC),
+        apu_mute_mask: 0u8,
+        hit_bp: false,
+        hit_addr: 0u16,
+    }
+}
+
+/// Renders `draw_timeline_and_status` at 120x8 and returns the 120-cell progress row (row 1).
+priv fn tl_progress_row(cursor: u64, avail: u64, cap: u64) -> str {
+    let info: TimelineStatus = tl_status(cursor, avail, cap)
+    let ta: tui.TestApp<AppMsg> = tui.TestApp.new<AppMsg>(120u16, 8u16)
+    let n: u64 = ta.draw(|mut v| { draw_timeline_and_status(mut v, info) })
+    assert n > 0u64
+    ta.row(1u64)
+}
+
+test "gb_tui_timeline_scrubber_and_progress_scale_to_avail" {
+    let full: str = fmt_scrubber_bar(220u64, 221u64, 300u64, 12u64)
+    assert full == "[===========|]"
+    assert full.ends_with("|]")
+    assert vp_count_substr(full, "=") == 11u64
+    assert !std.text.contains(full, "-")
+
+    let mid: str = fmt_scrubber_bar(110u64, 221u64, 300u64, 12u64)
+    assert mid == "[=====|------]"
+    assert vp_count_substr(mid, "=") == 5u64
+    assert vp_count_substr(mid, "-") == 6u64
+
+    let zero: str = fmt_scrubber_bar(0u64, 221u64, 300u64, 12u64)
+    assert zero == "[|-----------]"
+
+    // Cursor past avail clamps to span; avail == 0 falls back to cap; width 0 -> [].
+    assert fmt_scrubber_bar(500u64, 221u64, 300u64, 12u64) == "[===========|]"
+    assert fmt_scrubber_bar(150u64, 0u64, 300u64, 12u64) == "[=====|------]"
+    assert fmt_scrubber_bar(0u64, 0u64, 300u64, 12u64) == "[|-----------]"
+    assert fmt_scrubber_bar(0u64, 221u64, 300u64, 0u64) == "[]"
+
+    // Permille: 0, 50%, 100% and the unrounded 995/1000 near-tail case.
+    assert panels_timeline_permille(0u64, 220u64) == 0u16
+    assert panels_timeline_permille(110u64, 220u64) == 500u16
+    assert panels_timeline_permille(220u64, 220u64) == 1000u16
+    assert panels_timeline_permille(219u64, 220u64) == 995u16
+    assert panels_timeline_permille(1u64, 0u64) == 0u16
+    assert panels_timeline_permille(5000u64, 10u64) == 1000u16
+
+    // Panel text: scrubber fixes to avail and frame total uses avail.
+    let info: TimelineStatus = tl_status(220u64, 221u64, 300u64)
+    let ta: tui.TestApp<AppMsg> = tui.TestApp.new<AppMsg>(120u16, 8u16)
+    let n: u64 = ta.draw(|mut v| { draw_timeline_and_status(mut v, info) })
+    assert n > 0u64
+    assert ta.contains("[===========|]")
+    assert ta.contains("frame 220/221")
+
+    // Progress bar rows at width 120: pm 1000 / 500 / 0.
+    let bar_full: str = tl_progress_row(220u64, 221u64, 300u64)
+    assert vp_count_substr(bar_full, "\u{2588}") == 120u64
+    assert vp_count_substr(bar_full, "\u{2591}") == 0u64
+
+    let bar_mid: str = tl_progress_row(110u64, 221u64, 300u64)
+    assert vp_count_substr(bar_mid, "\u{2588}") == 60u64
+    assert vp_count_substr(bar_mid, "\u{2591}") == 60u64
+
+    let bar_zero: str = tl_progress_row(0u64, 221u64, 300u64)
+    assert vp_count_substr(bar_zero, "\u{2588}") == 0u64
+    assert vp_count_substr(bar_zero, "\u{2591}") == 120u64
+
+    // avail == 1 special case: progress treats the single frame as 1000 permille (all filled).
+    let bar_one: str = tl_progress_row(0u64, 1u64, 300u64)
+    assert vp_count_substr(bar_one, "\u{2588}") == 120u64
+    assert vp_count_substr(bar_one, "\u{2591}") == 0u64
+    assert fmt_scrubber_bar(0u64, 1u64, 300u64, 12u64) == "[|-----------]"
+}
+
+test "gb_tui_cli_parse_lcd_only_dims" {
+    let interactive: CliConfig = parse_cli_args(["rom.gb"])
+    assert interactive.mode == CliMode.Interactive
+    assert interactive.rom_path == "rom.gb"
+    assert interactive.frames == 1u64
+    assert interactive.cols == 100u16
+    assert interactive.rows == 36u16
+    assert interactive.tab == 0u8
+    assert !interactive.ansi && !interactive.lcd_only
+
+    let cfg: CliConfig = parse_cli_args(["--headless-render", "rom.gb", "--lcd-only"])
+    assert cfg.mode == CliMode.Headless
+    assert cfg.lcd_only
+    assert cfg.cols == 160u16
+    assert cfg.rows == 72u16
+    let a160: ui.tokens.Area = ui.tokens.Area.new(0u16, 0u16, cfg.cols, cfg.rows)
+    let f160: ViewportFit = compute_viewport_fit(a160)
+    assert f160.cols == 160u64 && f160.rows == 72u64
+    assert f160.x == 0u64 && f160.y == 0u64
+
+    // --cols 80 derives 36 rows via (80*9)/20, exact 20:9 half-block box.
+    let cfg80: CliConfig = parse_cli_args(["--headless-render", "rom.gb", "--lcd-only", "--cols", "80"])
+    assert cfg80.cols == 80u16
+    assert cfg80.rows == 36u16
+    let a80: ui.tokens.Area = ui.tokens.Area.new(0u16, 0u16, cfg80.cols, cfg80.rows)
+    let f80: ViewportFit = compute_viewport_fit(a80)
+    assert f80.cols == 80u64 && f80.rows == 36u64
+    assert f80.x == 0u64 && f80.y == 0u64
+
+    // --rows 36 derives 80 cols via (36*20)/9.
+    let cfg_r: CliConfig = parse_cli_args(["--headless-render", "rom.gb", "--lcd-only", "--rows", "36"])
+    assert cfg_r.cols == 80u16
+    assert cfg_r.rows == 36u16
+
+    // Both flags given: no derivation, values preserved.
+    let cfg_b: CliConfig = parse_cli_args(["--headless-render", "rom.gb", "--lcd-only", "--cols", "80", "--rows", "20"])
+    assert cfg_b.cols == 80u16
+    assert cfg_b.rows == 20u16
+
+    // Help wins over parsing.
+    assert parse_cli_args(["--help"]).mode == CliMode.Help
+    assert parse_cli_args(["-h"]).mode == CliMode.Help
+    assert parse_cli_args(["--headless-render", "rom.gb", "--help"]).mode == CliMode.Help
+
+    // --lcd-only is a headless-only option.
+    let bad: CliConfig = parse_cli_args(["--lcd-only", "rom.gb"])
+    assert bad.mode == CliMode.Invalid
+    assert bad.message == "headless options require --headless-render <rom.gb>"
+
+    // Usage advertises the env and lcd-only contract.
+    let usage: str = usage_text()
+    assert usage.contains("--lcd-only")
+    assert usage.contains("NO_COLOR")
+    assert usage.contains("160x72")
+}
+
+test "gb_tui_cli_rejects_flag_like_and_invalid_values" {
+    let a: CliConfig = parse_cli_args(["--headless-render", "rom.gb", "--cols", "--rows", "24"])
+    assert a.mode == CliMode.Invalid
+    assert a.message == "--cols: missing value before option --rows"
+
+    let b: CliConfig = parse_cli_args(["--headless-render", "rom.gb", "--cols", "-5"])
+    assert b.mode == CliMode.Invalid
+    assert b.message == "--cols: missing value before option -5"
+
+    let c: CliConfig = parse_cli_args(["--headless-render", "rom.gb", "--rows"])
+    assert c.mode == CliMode.Invalid
+    assert c.message == "--rows requires a value"
+
+    let d: CliConfig = parse_cli_args(["--headless-render", "--cols", "80"])
+    assert d.mode == CliMode.Invalid
+    assert d.message == "--headless-render: missing value before option --cols"
+
+    let e: CliConfig = parse_cli_args(["--headless-render", "rom.gb", "--cols", "0"])
+    assert e.mode == CliMode.Invalid
+    assert e.message == "--cols must be between 1 and 1024"
+
+    let f: CliConfig = parse_cli_args(["--headless-render", "rom.gb", "--cols", "1025"])
+    assert f.mode == CliMode.Invalid
+    assert f.message == "--cols must be between 1 and 1024"
+
+    let g: CliConfig = parse_cli_args(["--headless-render", "rom.gb", "--rows", "513"])
+    assert g.mode == CliMode.Invalid
+    assert g.message == "--rows must be between 1 and 512"
+
+    let h: CliConfig = parse_cli_args(["--headless-render", "rom.gb", "--tab", "3"])
+    assert h.mode == CliMode.Invalid
+    assert h.message == "--tab must be 0, 1, or 2"
+
+    let i: CliConfig = parse_cli_args(["--headless-render", "rom.gb", "--frames", "0"])
+    assert i.mode == CliMode.Invalid
+    assert i.message == "--frames must be at least 1"
+
+    let j: CliConfig = parse_cli_args(["--headless-render", "rom.gb", "--bogus"])
+    assert j.mode == CliMode.Invalid
+    assert j.message == "unknown option: --bogus"
+
+    let k: CliConfig = parse_cli_args(["--ansi", "rom.gb"])
+    assert k.mode == CliMode.Invalid
+    assert k.message == "headless options require --headless-render <rom.gb>"
+
+    let l: CliConfig = parse_cli_args(["--headless-render", "rom.gb", "extra.gb"])
+    assert l.mode == CliMode.Invalid
+    assert l.message == "unexpected argument: extra.gb"
+}
+
 test "gb_tui_fmt_scrubber_bar_shapes" {
     let r0: str = fmt_scrubber_bar(0u64, 0u64, 300u64, 10u64)
     assert r0.starts_with("[")
@@ -924,10 +1883,41 @@ test "gb_tui_draw_timeline_direct" {
     assert ta.contains("CGB 2x")
     assert ta.contains("PAUSED")
     assert ta.contains("Chromatic LCD")
-    assert ta.contains("CH:1234")
+    // mute mask 0x0A mutes channels 2 and 4 -> positions show '-' instead of the digit.
+    assert ta.contains("CH:1-3-")
+    assert !ta.contains("CH:1234")
     assert ta.contains("BP HIT @ 0100")
     assert ta.contains("Rewind")
     assert ta.contains("Quit")
+}
+
+test "gb_tui_timeline_apu_mute_mask_chars" {
+    let base: TimelineStatus = TimelineStatus {
+        cursor_frame: 120u64,
+        avail_frames: 300u64,
+        cap_frames: 300u64,
+        fps_x10: 600u64,
+        is_cgb: true,
+        double_speed: true,
+        paused: true,
+        color_mode: gb_core.ColorMode(gb_core.COLOR_CHROMATIC_LCD),
+        apu_mute_mask: 0x00u8,
+        hit_bp: true,
+        hit_addr: 0x0100u16,
+    }
+    let masks: [u8; 5] = [0x00u8, 0x0Au8, 0xFFu8, 0x01u8, 0x08u8]
+    let glyphs: [str; 5] = ["CH:1234", "CH:1-3-", "CH:----", "CH:-234", "CH:123-"]
+    let ta: tui.TestApp<AppMsg> = tui.TestApp.new<AppMsg>(120u16, 8u16)
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let info: TimelineStatus = base
+        info.apu_mute_mask = masks[i]
+        let n: u64 = ta.draw(|mut v| { draw_timeline_and_status(mut v, info) })
+        assert n > 0u64
+        assert ta.contains(glyphs[i])
+        assert ta.contains("${glyphs[i]} | BP HIT @ 0100")
+        i = i + 1u64
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1196,9 +2186,448 @@ test "gb_tui_app_handle_event_routes_key" {
     assert app.should_quit
 }
 
+test "gb_tui_headless_ansi_snapshot_ends_with_reset_and_cursor_restore" {
+    let rom: Vec<u8> = make_test_rom()
+    let app: DebuggerApp = DebuggerApp.new(move rom, "test.gb", DEFAULT_REWIND_CAP)
+    let suffix: str = "\u{1b}[0m\u{1b}[?25h"
+
+    // Generic truecolor caps path: ANSI body + exactly one reset/cursor-restore tail.
+    let ansi: str = render_headless_snapshot(app, 100u16, 36u16, true)
+    assert ansi.len() > suffix.len()
+    assert ansi.ends_with(suffix)
+    assert vp_count_substr(ansi, suffix) == 1u64
+    assert vp_count_substr(ansi, "\u{1b}[?25h") == 1u64
+    assert ansi.contains("\u{1b}[38;2;")
+    assert ansi.contains("tetrachromatic")
+
+    // Explicit caps path, including mono/no-color caps: the tail is appended unconditionally.
+    let mono: terminal.Caps = terminal.caps_for_env("dumb", "", .None, .None, true)
+    let ansi2: str = render_headless_snapshot_with_caps(app, 80u16, 24u16, true, mono)
+    assert ansi2.len() > suffix.len()
+    assert ansi2.ends_with(suffix)
+    assert vp_count_substr(ansi2, "\u{1b}[0m\u{1b}[?25h") == 1u64
+    assert vp_count_substr(ansi2, "\u{1b}[?25h") == 1u64
+
+    // Plain-text mode is pure captured grid: no ESC bytes at all.
+    let plain: str = render_headless_snapshot(app, 100u16, 36u16, false)
+    assert plain.len() > 0u64
+    assert plain.contains("tetrachromatic")
+    assert !plain.contains("\u{1b}")
+    assert plain.contains("FLAGS [Z---] IME:OFF HALT:OFF STOP:OFF 2X:OFF")
+    let plain2: str = render_headless_snapshot_with_caps(app, 80u16, 24u16, false, mono)
+    assert plain2.len() > 0u64
+    assert !plain2.contains("\u{1b}")
+    assert plain2.contains("AF 1180")
+}
+
+test "gb_tui_app_mem_scroll_clamps_at_edges_without_trapping" {
+    let app = app_make()
+    // PgDn / '=' at the top of the u16 range must clamp and never overflow-trap.
+    app.mem_cursor = 0xFFF0u16
+    let a1: tui.Action = app.handle_key(terminal.KEY_PAGE_DOWN, 0u8)
+    assert a1 is tui.Action.Redraw
+    assert app.mem_cursor == 0xFFF0u16
+    let a2: tui.Action = app.handle_key(61u32, 0u8)
+    assert a2 is tui.Action.Redraw
+    assert app.mem_cursor == 0xFFF0u16
+    app.mem_cursor = 0xFFFFu16
+    let a3: tui.Action = app.handle_key(terminal.KEY_PAGE_DOWN, 0u8)
+    assert a3 is tui.Action.Redraw
+    assert app.mem_cursor == 0xFFF0u16
+    app.mem_cursor = 0xFFFFu16
+    let a4: tui.Action = app.handle_key(61u32, 0u8)
+    assert a4 is tui.Action.Redraw
+    assert app.mem_cursor == 0xFFF0u16
+
+    // Interior scroll: 0xFFD0 -> 0xFFE0 -> 0xFFF0 -> clamp at 0xFFF0.
+    app.mem_cursor = 0xFFD0u16
+    let _ = app.apply_msg(AppMsg.MemScrollDown)
+    assert app.mem_cursor == 0xFFE0u16
+    let _ = app.apply_msg(AppMsg.MemScrollDown)
+    assert app.mem_cursor == 0xFFF0u16
+    let _ = app.apply_msg(AppMsg.MemScrollDown)
+    assert app.mem_cursor == 0xFFF0u16
+    app.mem_cursor = 0xFFE1u16
+    let _ = app.apply_msg(AppMsg.MemScrollDown)
+    assert app.mem_cursor == 0xFFF0u16
+
+    // Repeated PgDn from 0: never traps, stays within 0..=0xFFF0.
+    app.mem_cursor = 0x8000u16
+    let i: u64 = 0u64
+    while i < 3000u64 {
+        let _ = app.apply_msg(AppMsg.MemScrollDown)
+        assert app.mem_cursor <= 0xFFF0u16
+        i = i + 1u64
+    }
+
+    // PgUp / '-' at the bottom of the range must clamp to 0 and never underflow.
+    app.mem_cursor = 0x0000u16
+    let b1: tui.Action = app.handle_key(terminal.KEY_PAGE_UP, 0u8)
+    assert b1 is tui.Action.Redraw
+    assert app.mem_cursor == 0x0000u16
+    let b2: tui.Action = app.handle_key(45u32, 0u8)
+    assert b2 is tui.Action.Redraw
+    assert app.mem_cursor == 0x0000u16
+    app.mem_cursor = 0x0010u16
+    let _ = app.apply_msg(AppMsg.MemScrollUp)
+    assert app.mem_cursor == 0x0000u16
+    let _ = app.apply_msg(AppMsg.MemScrollUp)
+    assert app.mem_cursor == 0x0000u16
+    app.mem_cursor = 0x000Fu16
+    let _ = app.apply_msg(AppMsg.MemScrollUp)
+    assert app.mem_cursor == 0x0000u16
+
+    // Memory cursor survives a redraw of the VRAM tab without mutation.
+    app.tab = InspectorTab.VramTilemapHex
+    app.mem_cursor = 0xFFF0u16
+    let ta: tui.TestApp<AppMsg> = tui.TestApp.new<AppMsg>(100u16, 36u16)
+    let d: u64 = ta.draw(|mut v| { app.draw_view(mut v) })
+    assert d > 0u64
+    assert ta.contains("Mem FFF0")
+    assert ta.contains("FFF0:")
+    assert app.mem_cursor == 0xFFF0u16
+}
+
+test "gb_tui_app_mid_frame_breakpoint_stops_at_exact_pc" {
+    // `make_test_rom`: 0x0100 NOP, 0x0101 LD A,$42, 0x0103 INC B, 0x0104 JP $0100.
+    let app = app_make()
+    assert app.gb.regs.cpu.pc == 0x0100u16
+    assert app.dbg.add_breakpoint(0x0103u16)
+    assert app.frames_run == 0u64
+    let avail_before: u64 = app.rewind.available_frames()
+    let ran: bool = app.step_one_frame()
+    assert !ran
+    assert app.gb.regs.cpu.pc == 0x0103u16
+    assert app.dbg.hit_bp
+    assert app.dbg.hit_addr == 0x0103u16
+    assert app.paused
+    assert app.gb.regs.cpu.a == 0x42u8
+    assert app.gb.regs.cpu.b == 0x00u8
+    // NOP (1 M) + LD A,$42 (2 M) = 3 M-cycles = 12 dots into scanline 0 mode 2.
+    assert app.gb.regs.cpu.total_m_cycles == 3u64
+    assert app.gb.regs.ppu.mode == 2u8
+    assert app.gb.regs.ppu.dot == 12u16
+    assert app.frames_run == 0u64
+    assert app.rewind.available_frames() == avail_before
+    // No scanline has been drawn yet: framebuffer is still the opaque-black clear fill.
+    assert app_fb_nonblank(app.fb) == 0u64
+
+    // The partial frame is visible: the hit banner shows the exact mid-frame PC.
+    app.tab = InspectorTab.CpuDisasm
+    let ta: tui.TestApp<AppMsg> = tui.TestApp.new<AppMsg>(120u16, 40u16)
+    let d: u64 = ta.draw(|mut v| { app.draw_view(mut v) })
+    assert d > 0u64
+    assert ta.contains("HIT @ 0103")
+    assert ta.contains("PC 0103")
+    assert ta.contains("INC B")
+    assert ta.contains("BP: 1/32")
+
+    // Stepping one instruction clears the hit and advances to the next loop address.
+    app.step_one_instruction()
+    assert app.gb.regs.cpu.pc == 0x0104u16
+    assert !app.dbg.hit_bp
+    // From 0x0104 the JP $0100 loop reaches the 0x0103 breakpoint mid-frame again.
+    let ran2: bool = app.step_one_frame()
+    assert !ran2
+    assert app.gb.regs.cpu.pc == 0x0103u16
+    assert app.dbg.hit_bp
+    assert app.dbg.hit_addr == 0x0103u16
+    assert app.paused
+    assert app.frames_run == 0u64
+}
+
+test "gb_tui_app_legacy_joypad_auto_releases" {
+    let app = app_make()
+    assert !app.saw_key_release
+    assert app.joypad_mask == 0u8
+    // Arrow press with no release event (legacy terminal) starts a TTL countdown.
+    let press: terminal.Event = terminal.Event.Key { code: terminal.KEY_UP, mods: 0u8, kind: terminal.KEY_PRESS }
+    let act: tui.Action = app.handle_event(press)
+    assert act is tui.Action.Redraw
+    assert app.joypad_mask == gb_core.BTN_UP
+    assert app.gb.regs.bus.buttons == gb_core.BTN_UP
+    // UP occupies joypad TTL slot 2 with the 6-frame legacy hold.
+    assert app.joypad_ttl[2] == 6u8
+    // Still held after 5 frames, released once the 6-frame TTL expires.
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let _ = app.step_one_frame()
+        assert app.joypad_mask == gb_core.BTN_UP
+        assert app.gb.regs.bus.buttons == gb_core.BTN_UP
+        i = i + 1u64
+    }
+    assert app.joypad_ttl[2] == 1u8
+    let _ = app.step_one_frame()
+    assert app.joypad_ttl[2] == 0u8
+    assert app.joypad_mask == 0u8
+    assert app.gb.regs.bus.buttons == 0u8
+
+    // Independent buttons keep independent countdowns.
+    let right_press: terminal.Event = terminal.Event.Key { code: terminal.KEY_RIGHT, mods: 0u8, kind: terminal.KEY_PRESS }
+    let _ = app.handle_event(right_press)
+    let _ = app.step_one_frame()
+    let _ = app.step_one_frame()
+    let _ = app.step_one_frame()
+    let down_press: terminal.Event = terminal.Event.Key { code: terminal.KEY_DOWN, mods: 0u8, kind: terminal.KEY_PRESS }
+    let _ = app.handle_event(down_press)
+    assert (app.joypad_mask & gb_core.BTN_RIGHT) == gb_core.BTN_RIGHT
+    assert (app.joypad_mask & gb_core.BTN_DOWN) == gb_core.BTN_DOWN
+    // RIGHT was pressed 3 frames earlier, so it expires 3 frames before DOWN.
+    let _ = app.step_one_frame()
+    let _ = app.step_one_frame()
+    let _ = app.step_one_frame()
+    assert (app.joypad_mask & gb_core.BTN_RIGHT) == 0u8
+    assert (app.joypad_mask & gb_core.BTN_DOWN) == gb_core.BTN_DOWN
+    let _ = app.step_one_frame()
+    let _ = app.step_one_frame()
+    let _ = app.step_one_frame()
+    assert app.joypad_mask == 0u8
+}
+
+test "gb_tui_app_release_capable_joypad_holds_until_release" {
+    let app = app_make()
+    // Any release event marks the terminal release-capable and clears pending TTLs.
+    let rel: terminal.Event = terminal.Event.Key { code: terminal.KEY_UP, mods: 0u8, kind: terminal.KEY_RELEASE }
+    let ract: tui.Action = app.handle_event(rel)
+    assert ract is tui.Action.None
+    assert app.saw_key_release
+    // Held key persists across many frames once releases are reported natively.
+    let press: terminal.Event = terminal.Event.Key { code: terminal.KEY_UP, mods: 0u8, kind: terminal.KEY_PRESS }
+    let pact: tui.Action = app.handle_event(press)
+    assert pact is tui.Action.Redraw
+    assert app.joypad_mask == gb_core.BTN_UP
+    assert app.gb.regs.bus.buttons == gb_core.BTN_UP
+    let i: u64 = 0u64
+    while i < 12u64 {
+        let _ = app.step_one_frame()
+        assert app.joypad_mask == gb_core.BTN_UP
+        assert app.gb.regs.bus.buttons == gb_core.BTN_UP
+        i = i + 1u64
+    }
+    // Release clears only that button.
+    let rel2: terminal.Event = terminal.Event.Key { code: terminal.KEY_UP, mods: 0u8, kind: terminal.KEY_RELEASE }
+    let ract2: tui.Action = app.handle_event(rel2)
+    assert ract2 is tui.Action.Redraw
+    assert (app.joypad_mask & gb_core.BTN_UP) == 0u8
+    assert app.joypad_mask == 0u8
+    // A release for a non-held button still reports None and does not corrupt the mask.
+    let rel3: terminal.Event = terminal.Event.Key { code: terminal.KEY_UP, mods: 0u8, kind: terminal.KEY_RELEASE }
+    let ract3: tui.Action = app.handle_event(rel3)
+    assert ract3 is tui.Action.None
+    assert app.joypad_mask == 0u8
+
+    // Taking over from a legacy hold: any release event immediately clears pending TTLs.
+    let app2 = app_make()
+    let p2: terminal.Event = terminal.Event.Key { code: terminal.KEY_UP, mods: 0u8, kind: terminal.KEY_PRESS }
+    let _ = app2.handle_event(p2)
+    assert (app2.joypad_mask & gb_core.BTN_UP) == gb_core.BTN_UP
+    let r2: terminal.Event = terminal.Event.Key { code: 0x51u32, mods: 0u8, kind: terminal.KEY_RELEASE }
+    let _ = app2.handle_event(r2)
+    assert app2.saw_key_release
+    let _ = app2.step_one_frame()
+    // Once releases are native, the pending legacy countdown no longer fires.
+    let _ = app2.step_one_frame()
+    let _ = app2.step_one_frame()
+    let _ = app2.step_one_frame()
+    let _ = app2.step_one_frame()
+    let _ = app2.step_one_frame()
+    assert (app2.joypad_mask & gb_core.BTN_UP) == gb_core.BTN_UP
+}
+
+/// Copies every framebuffer pixel into a reusable snapshot vector.
+priv fn app_fb_snapshot(fb: gb_core.FrameSink) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(gb_core.FB_LEN)
+    for i in 0u64..gb_core.FB_LEN {
+        out.push(fb.pixels[i])
+    }
+    out
+}
+
+/// True when `fb` equals `snap` pixel for pixel over the full 160x144 framebuffer.
+priv fn app_fb_matches(fb: gb_core.FrameSink, snap: [u32]) -> bool {
+    if snap.len() != gb_core.FB_LEN { return false }
+    for i in 0u64..gb_core.FB_LEN {
+        if fb.pixels[i] != snap[i] { return false }
+    }
+    true
+}
+
+/// Number of framebuffer pixels differing from the opaque-black clear fill.
+priv fn app_fb_nonblank(fb: gb_core.FrameSink) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..gb_core.FB_LEN {
+        if fb.pixels[i] != 0xFF000000u32 { n = n + 1u64 }
+    }
+    n
+}
+
+/// Number of framebuffer pixels where `fb` differs from `snap`.
+priv fn app_fb_diff(fb: gb_core.FrameSink, snap: [u32]) -> u64 {
+    if snap.len() != gb_core.FB_LEN { return gb_core.FB_LEN }
+    let n: u64 = 0u64
+    for i in 0u64..gb_core.FB_LEN {
+        if fb.pixels[i] != snap[i] { n = n + 1u64 }
+    }
+    n
+}
+
+/// Synthetic CGB ROM whose frames differ: programs CGB BG palette 0 color 1
+/// (BCPS=0x82, BCPS/BGPI=0x68 then BCPD/BGPD=0x69 auto-incrementing) to rgb555
+/// 0x001F, then loops `INC B; LD A,B; LD ($8000),A; JP $010C` so frame N+1 draws
+/// a different tile-0 pattern from frame N.
+/// 0100: LD A,$82 (3E 82); 0102: LDH ($68),A (E0 68); 0104: LD A,$1F (3E 1F)
+/// 0106: LDH ($69),A (E0 69); 0108: LD A,$00 (3E 00); 010A: LDH ($69),A (E0 69)
+/// 010C: INC B (04); 010D: LD A,B (78); 010E: LD ($8000),A (EA 00 80)
+/// 0111: JP $010C (C3 0C 01)
+priv fn app_make_animated_rom() -> Vec<u8> {
+    let rom: Vec<u8> = std.Vec.zeroed_u8(32768u64)
+    rom[0x0143] = 0x80u8
+    rom[0x0147] = 0x00u8
+    rom[0x0148] = 0x00u8
+    rom[0x0149] = 0x00u8
+    rom[0x0100] = 0x3Eu8
+    rom[0x0101] = 0x82u8
+    rom[0x0102] = 0xE0u8
+    rom[0x0103] = 0x68u8
+    rom[0x0104] = 0x3Eu8
+    rom[0x0105] = 0x1Fu8
+    rom[0x0106] = 0xE0u8
+    rom[0x0107] = 0x69u8
+    rom[0x0108] = 0x3Eu8
+    rom[0x0109] = 0x00u8
+    rom[0x010A] = 0xE0u8
+    rom[0x010B] = 0x69u8
+    rom[0x010C] = 0x04u8
+    rom[0x010D] = 0x78u8
+    rom[0x010E] = 0xEAu8
+    rom[0x010F] = 0x00u8
+    rom[0x0110] = 0x80u8
+    rom[0x0111] = 0xC3u8
+    rom[0x0112] = 0x0Cu8
+    rom[0x0113] = 0x01u8
+    rom
+}
+
+test "gb_tui_app_refresh_fb_preview_matches_rewound_frame" {
+    let rom: Vec<u8> = app_make_animated_rom()
+    let app: DebuggerApp = DebuggerApp.new(move rom, "test.gbc", 32u64)
+    assert app.rewind.available_frames() == 1u64
+    assert app.rewind.current_frame() == 0u64
+    // Cursor 0 (boot only) has no frame: refresh_fb_preview leaves fb blank.
+    assert app_fb_nonblank(app.fb) == 0u64
+
+    assert app.step_one_frame()
+    let fb_live1: Vec<u32> = app_fb_snapshot(app.fb)
+    assert app_fb_nonblank(app.fb) > 0u64
+    assert app.step_one_frame()
+    assert !app_fb_matches(app.fb, fb_live1.view_of())
+    assert app_fb_diff(app.fb, fb_live1.view_of()) > 0u64
+    let fb_live2: Vec<u32> = app_fb_snapshot(app.fb)
+    assert app.step_one_frame()
+    let fb_live3: Vec<u32> = app_fb_snapshot(app.fb)
+    assert !app_fb_matches(app.fb, fb_live2.view_of())
+    assert app.rewind.current_frame() == 3u64
+    assert app.rewind.available_frames() == 4u64
+
+    // Rewind to frame 2: preview must reproduce frame 2 exactly, not frame 3.
+    assert app.rewind_frame()
+    assert app.rewind.current_frame() == 2u64
+    assert app_fb_matches(app.fb, fb_live2.view_of())
+    assert !app_fb_matches(app.fb, fb_live3.view_of())
+    assert app_fb_diff(app.fb, fb_live3.view_of()) > 0u64
+
+    // Rewind to frame 1: exact frame 1, not frame 2.
+    assert app.rewind_frame()
+    assert app.rewind.current_frame() == 1u64
+    assert app_fb_matches(app.fb, fb_live1.view_of())
+    assert !app_fb_matches(app.fb, fb_live2.view_of())
+    assert app_fb_diff(app.fb, fb_live2.view_of()) > 0u64
+
+    // Forward to frame 2 reproduces frame 2 again.
+    assert app.forward_frame()
+    assert app.rewind.current_frame() == 2u64
+    assert app_fb_matches(app.fb, fb_live2.view_of())
+
+    // Raw rewind seek API + preview refresh matches the same exact pixels.
+    assert app.rewind.seek(3u64, mut app.gb)
+    app.refresh_fb_preview()
+    assert app_fb_matches(app.fb, fb_live3.view_of())
+    assert app.rewind.seek(1u64, mut app.gb)
+    app.refresh_fb_preview()
+    assert app_fb_matches(app.fb, fb_live1.view_of())
+
+    // Cursor 0: no frame ends at boot, so fb is cleared to 0xFF000000.
+    assert app.rewind.seek(0u64, mut app.gb)
+    app.refresh_fb_preview()
+    assert app.rewind.current_frame() == 0u64
+    assert app_fb_nonblank(app.fb) == 0u64
+    assert app.fb.pixels[0] == 0xFF000000u32
+    assert app.fb.pixels[gb_core.FB_LEN - 1u64] == 0xFF000000u32
+
+    // rewind_frame at cursor 0 returns false and leaves fb blank.
+    let r0: bool = app.rewind_frame()
+    assert !r0
+    assert app_fb_nonblank(app.fb) == 0u64
+}
+
 // ---------------------------------------------------------------------------
-// Real ROM integration tests over `../roms/kits-way-home.gbc` (helpers `rom_`)
+// Real ROM integration tests over repo `roms/` (helpers `rom_`)
 // ---------------------------------------------------------------------------
+
+/// Candidate paths for a ROM in the repo-root `roms/` directory, covering runs from
+/// the workspace dir (`emu/`), the repo root, and the package subdir (`emu/tui/`).
+priv fn rom_repo_candidates(rel: str) -> [str; 3] {
+    ["../roms/$rel", "roms/$rel", "../../roms/$rel"]
+}
+
+test "gb_tui_rom_repo_candidates_order" {
+    let c: [str; 3] = rom_repo_candidates("kits-way-home.gbc")
+    assert c[0] == "../roms/kits-way-home.gbc"
+    assert c[1] == "roms/kits-way-home.gbc"
+    assert c[2] == "../../roms/kits-way-home.gbc"
+}
+
+/// True when `rel` exists under any candidate `roms/` root; false on missing file or FS error.
+priv fn rom_exists_repo_file(rel: str) -> bool needs { std.sys.Fs } {
+    let paths: [str; 3] = rom_repo_candidates(rel)
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let ok: bool = try {
+            std.sys.Fs.exists(paths[i])?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if ok {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Reads the first candidate path that exists; returns an empty Vec when none exists
+/// or every read fails.
+priv fn rom_read_repo_file(rel: str) -> Vec<u8> needs { std.sys.Fs } {
+    let paths: [str; 3] = rom_repo_candidates(rel)
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let ok: bool = try {
+            std.sys.Fs.exists(paths[i])?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if ok {
+            let got: Vec<u8> = try {
+                std.sys.Fs.read(paths[i])?
+            } catch {
+                std.sys.IoError { .. } => Vec.new<u8>(),
+            }
+            return got
+        }
+        i = i + 1u64
+    }
+    Vec.new<u8>()
+}
 
 /// Asserts a captured grid snapshot carries the shared status/status tokens and the
 /// active inspector tab's signature content.
@@ -1236,11 +2665,8 @@ priv fn rom_assert_ansi_snapshot(ansi: str, tab_idx: u64) {
 
 test "gb_tui_rom_kits_way_home_frames_rewind_and_snapshots" {
     provide { std.sys.SystemFs } {
-        let rom: Vec<u8> = try {
-            std.sys.Fs.read("../roms/kits-way-home.gbc")?
-        } catch {
-            std.sys.IoError { .. } => Vec.new<u8>(),
-        }
+        assert rom_exists_repo_file("kits-way-home.gbc")
+        let rom: Vec<u8> = rom_read_repo_file("kits-way-home.gbc")
         assert rom.len() > 0x0143u64
         assert rom[0x143] == 0x80u8 || rom[0x143] == 0xC0u8
         let app: DebuggerApp = DebuggerApp.new(move rom, "kits-way-home.gbc", 64u64)
@@ -1334,13 +2760,59 @@ test "gb_tui_rom_kits_way_home_frames_rewind_and_snapshots" {
     }
 }
 
+test "gb_tui_rom_signal_lost_signed_bg_and_snapshots" {
+    provide { std.sys.SystemFs } {
+        assert rom_exists_repo_file("signal-lost.gb")
+        let rom: Vec<u8> = rom_read_repo_file("signal-lost.gb")
+        assert rom.len() > 0x0143u64
+        assert (rom[0x143u64] & 0x80u8) != 0u8
+        let app: DebuggerApp = DebuggerApp.new(move rom, "signal-lost.gb", 64u64)
+        assert app.gb.regs.bus.model == gb_core.HwModel(gb_core.MODEL_CGB)
+        app.step_n_frames(120u64)
+        assert app.rewind.available_frames() >= 64u64
+        // Signal Lost renders BG tiles from the 0x8800 signed region: LCD on, LCDC.4 = 0.
+        assert (app.gb.regs.ppu.lcdc & 0x80u8) != 0u8
+        assert (app.gb.regs.ppu.lcdc & 0x10u8) == 0u8
+
+        // Every inspector tab renders captured-grid and ANSI snapshots on the real ROM.
+        let tab_i: u64 = 0u64
+        while tab_i < 3u64 {
+            app.tab = InspectorTab.from_index(tab_i)
+            let text: str = render_headless_snapshot(app, 120u16, 40u16, false)
+            rom_assert_grid_snapshot(text, tab_i)
+            let ansi: str = render_headless_snapshot(app, 120u16, 40u16, true)
+            rom_assert_ansi_snapshot(ansi, tab_i)
+            assert ansi.ends_with("\u{1b}[0m\u{1b}[?25h")
+            tab_i = tab_i + 1u64
+        }
+
+        // Tab 2 at 80x24: VRAM hex row at 0x8000 has a full 8-char ASCII column, no ellipsis.
+        app.tab = InspectorTab.VramTilemapHex
+        app.mem_cursor = 0x8000u16
+        let ta: tui.TestApp<AppMsg> = tui.TestApp.new<AppMsg>(80u16, 24u16)
+        let n: u64 = ta.draw(|mut v| { app.draw_view(mut v) })
+        assert n > 0u64
+        assert ta.contains("VRAM Bank 0")
+        assert ta.contains("Tilemap 9800")
+        let found: bool = false
+        let r: u64 = 0u64
+        while r < 24u64 {
+            let groove: str = ta.row(r)
+            if groove.contains("8000: ") {
+                found = true
+                assert !groove.contains("\u{2026}")
+                assert groove.contains("8000: ")
+            }
+            r = r + 1u64
+        }
+        assert found
+    }
+}
+
 test "gb_tui_rom_kits_way_home_missing_file_graceful" {
     provide { std.sys.SystemFs } {
-        let missing: Vec<u8> = try {
-            std.sys.Fs.read("../roms/does-not-exist.gbc")?
-        } catch {
-            std.sys.IoError { .. } => Vec.new<u8>(),
-        }
+        assert !rom_exists_repo_file("does-not-exist.gbc")
+        let missing: Vec<u8> = rom_read_repo_file("does-not-exist.gbc")
         assert missing.len() == 0u64
     }
 }
