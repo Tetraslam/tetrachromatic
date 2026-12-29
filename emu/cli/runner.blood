@@ -1,0 +1,839 @@
+namespace gb_cli
+
+// ---------------------------------------------------------------------------
+// Public constants and data shapes
+// ---------------------------------------------------------------------------
+
+pub const STATUS_PASS: u8 = 0
+pub const STATUS_FAIL: u8 = 1
+pub const STATUS_TIMEOUT: u8 = 2
+
+pub const MODEL_SEL_AUTO: u8 = 0
+pub const MODEL_SEL_DMG: u8 = 1
+pub const MODEL_SEL_CGB: u8 = 2
+pub const MODEL_SEL_CGB_DMG: u8 = 3
+
+pub const SUITE_BLARGG: u8 = 0
+pub const SUITE_MOONEYE: u8 = 1
+
+pub struct CliError {
+    pub msg: str
+}
+
+pub struct TestOutcome {
+    pub status: u8
+    pub frames: u64
+    pub detail: str
+    pub regs_dump: str
+}
+
+@derive(Copy, Eq)
+pub struct ScriptSegment {
+    pub frames: u64
+    pub buttons: u8
+}
+
+pub struct RunOptions {
+    pub rom_path: str
+    pub frames: u64
+    pub model_sel: u8
+    pub color_mode: gb_core.ColorMode
+    pub png_path: Option<str>
+    pub wav_path: Option<str>
+    pub script_spec: Option<str>
+    pub sram_path: Option<str>
+    pub vram_png_path: Option<str>
+    pub tilemap_png_path: Option<str>
+}
+
+@derive(Copy)
+pub struct RunSummary {
+    pub frames: u64
+    pub audio_samples: u64
+    pub png_written: bool
+    pub wav_written: bool
+    pub vram_written: bool
+    pub tilemap_written: bool
+    pub sram_saved: bool
+}
+
+pub struct SuiteJob {
+    pub path: str
+    pub rom: Vec<u8>
+    pub kind: u8
+    pub model_sel: u8
+    pub max_frames: u64
+}
+
+pub struct SuiteItemResult {
+    pub path: str
+    pub status: u8
+    pub frames: u64
+    pub detail: str
+}
+
+pub struct SuiteReport {
+    pub total: u64
+    pub passed: u64
+    pub failed: u64
+    pub timed_out: u64
+    pub items: Vec<SuiteItemResult>
+}
+
+// ---------------------------------------------------------------------------
+// Option parsers
+// ---------------------------------------------------------------------------
+
+/// Parse a `--model` selector string.
+pub fn parse_model_sel(s: str) -> u8 fails { CliError } {
+    if s == "auto" { return MODEL_SEL_AUTO }
+    if s == "dmg" { return MODEL_SEL_DMG }
+    if s == "cgb" { return MODEL_SEL_CGB }
+    if s == "cgb-dmg" { return MODEL_SEL_CGB_DMG }
+    fail CliError { msg: "unknown model selector: $s (expected auto|dmg|cgb|cgb-dmg)" }
+}
+
+/// Parse a `--color` mode string.
+pub fn parse_color_mode(s: str) -> gb_core.ColorMode fails { CliError } {
+    if s == "raw" { return gb_core.ColorMode(gb_core.COLOR_RAW) }
+    if s == "uvc" { return gb_core.ColorMode(gb_core.COLOR_CHROMATIC_UVC) }
+    if s == "lcd" { return gb_core.ColorMode(gb_core.COLOR_CHROMATIC_LCD) }
+    if s == "dmg" { return gb_core.ColorMode(gb_core.COLOR_DMG_CLASSIC) }
+    fail CliError { msg: "unknown color mode: $s (expected raw|uvc|lcd|dmg)" }
+}
+
+/// Parse a `--kind` suite selector string.
+pub fn parse_suite_kind(s: str) -> u8 fails { CliError } {
+    if s == "blargg" { return SUITE_BLARGG }
+    if s == "mooneye" { return SUITE_MOONEYE }
+    fail CliError { msg: "unknown suite kind: $s (expected blargg|mooneye)" }
+}
+
+// ---------------------------------------------------------------------------
+// Script parsing and button lookup
+// ---------------------------------------------------------------------------
+
+priv fn parse_button_name(name: str) -> u8 fails { CliError } {
+    if name == "a" { return gb_core.BTN_A }
+    if name == "b" { return gb_core.BTN_B }
+    if name == "start" { return gb_core.BTN_START }
+    if name == "select" { return gb_core.BTN_SELECT }
+    if name == "up" { return gb_core.BTN_UP }
+    if name == "down" { return gb_core.BTN_DOWN }
+    if name == "left" { return gb_core.BTN_LEFT }
+    if name == "right" { return gb_core.BTN_RIGHT }
+    fail CliError { msg: "unknown button: $name" }
+}
+
+priv fn parse_button_spec(spec: str) -> u8 fails { CliError } {
+    let low: str = std.text.ascii_lower_str(spec)
+    if low == "0" || low == "none" { return 0u8 }
+    if low.len() == 0u64 { fail CliError { msg: "empty button specification" } }
+    let bits: u8 = 0u8
+    let parts = low.split("+")
+    for raw in parts {
+        let tok: str = raw.trim()
+        if tok.len() == 0u64 {
+            fail CliError { msg: "empty button name in specification: $spec" }
+        }
+        bits = bits | parse_button_name(tok)?
+    }
+    bits
+}
+
+/// Parse a script specification such as `"250:0,10:start,160:0,10:a+up"`.
+pub fn parse_script(spec: str) -> Vec<ScriptSegment> fails { CliError } {
+    let out = Vec.new<ScriptSegment>()
+    let items = spec.split(",")
+    for raw_item in items {
+        let item: str = raw_item.trim()
+        if item.len() > 0u64 {
+            let parts = item.split(":")
+            if parts.len() != 2u64 {
+                fail CliError { msg: "invalid script item (expected <frames>:<buttons>): $item" }
+            }
+            let frames_tok: str = parts[0].trim()
+            let buttons_tok: str = parts[1].trim()
+            if frames_tok.len() == 0u64 {
+                fail CliError { msg: "invalid script item (missing frame count): $item" }
+            }
+            if buttons_tok.len() == 0u64 {
+                fail CliError { msg: "invalid script item (missing buttons): $item" }
+            }
+            let frames: u64 = try {
+                std.num.parse_u64(frames_tok)?
+            } catch {
+                std.Malformed { .. } => { fail CliError { msg: "invalid script frame count: $frames_tok" } },
+                std.Overflow { .. } => { fail CliError { msg: "script frame count too large: $frames_tok" } },
+            }
+            let buttons: u8 = parse_button_spec(buttons_tok)?
+            out.push(ScriptSegment { frames: frames, buttons: buttons })
+        }
+    }
+    out
+}
+
+/// Return the button mask held at `frame` for a sequence of script segments.
+pub fn script_buttons_at(segments: [ScriptSegment], frame: u64) -> u8 {
+    let start: u64 = 0u64
+    for seg in segments {
+        if frame >= start && frame - start < seg.frames {
+            return seg.buttons
+        }
+        if seg.frames > std.u64.MAX - start {
+            return 0u8
+        }
+        start += seg.frames
+    }
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// Register formatting
+// ---------------------------------------------------------------------------
+
+priv fn hex_nibble(v: u8) -> u8 {
+    let n: u8 = v & 0x0Fu8
+    if n < 10u8 { 48u8 + n } else { 55u8 + n }
+}
+
+priv fn push_hex_u8(mut out: std.bytes.Bytes, v: u8) {
+    out.push_byte(hex_nibble(v >> 4u8))
+    out.push_byte(hex_nibble(v))
+}
+
+priv fn push_hex_u16(mut out: std.bytes.Bytes, v: u16) {
+    out.push_byte(hex_nibble((v >> 12u16).to_u8()))
+    out.push_byte(hex_nibble((v >> 8u16).to_u8()))
+    out.push_byte(hex_nibble((v >> 4u16).to_u8()))
+    out.push_byte(hex_nibble(v.to_u8()))
+}
+
+/// Uppercase two-digit hex for a byte.
+pub fn format_hex_u8(v: u8) -> str {
+    let out = std.bytes.Bytes.with_capacity(2u64)
+    push_hex_u8(mut out, v)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Uppercase four-digit hex for a 16-bit word.
+pub fn format_hex_u16(v: u16) -> str {
+    let out = std.bytes.Bytes.with_capacity(4u64)
+    push_hex_u16(mut out, v)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// One-line CPU register dump, e.g. `AF=01B0 BC=0013 DE=00D8 HL=014D SP=FFFE PC=0100 [Z-HC]`.
+pub fn format_cpu_regs(cpu: gb_core.CpuState) -> str {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    out.push_str("AF=")
+    out.push_str(format_hex_u8(cpu.a))
+    out.push_str(format_hex_u8(cpu.f))
+    out.push_str(" BC=")
+    out.push_str(format_hex_u8(cpu.b))
+    out.push_str(format_hex_u8(cpu.c))
+    out.push_str(" DE=")
+    out.push_str(format_hex_u8(cpu.d))
+    out.push_str(format_hex_u8(cpu.e))
+    out.push_str(" HL=")
+    out.push_str(format_hex_u8(cpu.h))
+    out.push_str(format_hex_u8(cpu.l))
+    out.push_str(" SP=")
+    out.push_str(format_hex_u16(cpu.sp))
+    out.push_str(" PC=")
+    out.push_str(format_hex_u16(cpu.pc))
+    out.push_str(" [")
+    if (cpu.f & 0x80u8) != 0u8 { out.push_byte(90u8) } else { out.push_byte(45u8) }
+    if (cpu.f & 0x40u8) != 0u8 { out.push_byte(78u8) } else { out.push_byte(45u8) }
+    if (cpu.f & 0x20u8) != 0u8 { out.push_byte(72u8) } else { out.push_byte(45u8) }
+    if (cpu.f & 0x10u8) != 0u8 { out.push_byte(67u8) } else { out.push_byte(45u8) }
+    out.push_str("]")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Step one video frame safely (identical to `emu_step_frame`, with a no-progress guard).
+priv fn step_frame(mut gb: gb_core.Gb, rom: [u8], mut fb: gb_core.FrameSink, mut audio: gb_core.AudioSink) {
+    audio.clear()
+    gb.regs.ppu.frame_ready = false
+    let start_m: u64 = gb.regs.cpu.total_m_cycles
+    let max_m: u64 = if gb.regs.cpu.double_speed { 36000u64 } else { 18000u64 }
+    while !gb.regs.ppu.frame_ready && (gb.regs.cpu.total_m_cycles - start_m) < max_m {
+        let before: u64 = gb.regs.cpu.total_m_cycles
+        let _ = gb_core.cpu_step(mut gb, rom, mut fb, mut audio)
+        if gb.regs.cpu.total_m_cycles == before && !gb.regs.ppu.frame_ready {
+            break
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Emulator construction
+// ---------------------------------------------------------------------------
+
+/// Build an emulator for `rom` using the CLI model selector.
+pub fn make_emulator(rom: [u8], model_sel: u8) -> gb_core.Gb {
+    if model_sel == MODEL_SEL_DMG {
+        return gb_core.emu_new_with_model(rom, gb_core.HwModel(gb_core.MODEL_DMG))
+    }
+    if model_sel == MODEL_SEL_CGB {
+        return gb_core.emu_new_with_model(rom, gb_core.HwModel(gb_core.MODEL_CGB))
+    }
+    if model_sel == MODEL_SEL_CGB_DMG {
+        return gb_core.emu_new_with_model(rom, gb_core.HwModel(gb_core.MODEL_CGB_DMG))
+    }
+    gb_core.emu_new_auto(rom)
+}
+
+// ---------------------------------------------------------------------------
+// Blargg / Mooneye detection
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+/// Decode up to `n` bytes of the serial buffer as clean text (NULs dropped, edges trimmed).
+priv fn serial_clean_text(buf: [u8], n: u64) -> str {
+    let limit: u64 = if n > buf.len() { buf.len() } else { n }
+    let lo: u64 = limit
+    let hi: u64 = 0u64
+    let i: u64 = 0u64
+    while i < limit {
+        let b: u8 = buf[i]
+        if b != 0u8 && !is_ascii_ws(b) {
+            if lo == limit { lo = i }
+            hi = i + 1u64
+        }
+        i += 1u64
+    }
+    let cap: u64 = if hi > lo { hi - lo } else { 0u64 }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    let j: u64 = lo
+    while j < hi {
+        let b: u8 = buf[j]
+        if b != 0u8 { out.push_byte(b) }
+        j += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Check whether the Blargg SRAM signature (`DE B0 61` at `$A001..$A003`) is present.
+priv fn has_blargg_sram_sig(sram: [u8]) -> bool {
+    sram.len() >= 4u64 && sram[1] == 0xDEu8 && sram[2] == 0xB0u8 && sram[3] == 0x61u8
+}
+
+/// Extract the Blargg SRAM result text starting at offset 4 (up to 4096 bytes, NUL terminated, trimmed).
+priv fn sram_clean_text(sram: [u8]) -> str {
+    if !has_blargg_sram_sig(sram) || sram.len() <= 4u64 { return "" }
+    let avail: u64 = sram.len() - 4u64
+    let limit: u64 = if avail > 4096u64 { 4096u64 } else { avail }
+    let end_cap: u64 = 4u64 + limit
+    let nul_pos: u64 = 4u64
+    while nul_pos < end_cap && sram[nul_pos] != 0u8 {
+        nul_pos += 1u64
+    }
+    let lo: u64 = nul_pos
+    let hi: u64 = 4u64
+    let i: u64 = 4u64
+    while i < nul_pos {
+        let b: u8 = sram[i]
+        if !is_ascii_ws(b) {
+            if lo == nul_pos { lo = i }
+            hi = i + 1u64
+        }
+        i += 1u64
+    }
+    let cap: u64 = if hi > lo { hi - lo } else { 0u64 }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    let j: u64 = lo
+    while j < hi {
+        out.push_byte(sram[j])
+        j += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn starts_with_at(buf: [u8], pos: u64, to: u64, needle: str) -> bool {
+    let ndl: u64 = needle.len()
+    if to < pos || to - pos < ndl { return false }
+    let j: u64 = 0u64
+    while j < ndl {
+        if buf[pos + j] != needle.byte(j) { return false }
+        j += 1u64
+    }
+    true
+}
+
+/// Classify a single serial line `[from, to)`: 0 none, 1 pass, 2 fail.
+priv fn classify_blargg_line(buf: [u8], from: u64, to: u64) -> u8 {
+    let s: u64 = from
+    while s < to && (buf[s] == 0u8 || is_ascii_ws(buf[s])) {
+        s += 1u64
+    }
+    if s >= to { return 0u8 }
+    if starts_with_at(buf, s, to, "Failed") {
+        let after: u64 = s + 6u64
+        if after == to || buf[after] == 0u8 || is_ascii_ws(buf[after]) || buf[after] == 35u8 || buf[after] == 58u8 {
+            return 2u8
+        }
+    }
+    if starts_with_at(buf, s, to, "Passed") {
+        let after: u64 = s + 6u64
+        if after == to || buf[after] == 0u8 || is_ascii_ws(buf[after]) {
+            return 1u8
+        }
+    }
+    0u8
+}
+
+/// Inspect serial lines (including final line without trailing newline) for Blargg `"Passed"` / `"Failed"`.
+/// Fail-dominant across all lines so a failure never gets masked by an earlier pass marker.
+pub fn check_blargg_serial(buf: [u8], len: u64) -> Option<TestOutcome> {
+    let limit: u64 = if len > buf.len() { buf.len() } else { len }
+    let line_start: u64 = 0u64
+    let i: u64 = 0u64
+    let saw_pass: bool = false
+    let saw_fail: bool = false
+    while i < limit {
+        let b: u8 = buf[i]
+        if b == 10u8 || b == 13u8 {
+            if line_start < i {
+                let c: u8 = classify_blargg_line(buf, line_start, i)
+                if c == 1u8 { saw_pass = true }
+                if c == 2u8 { saw_fail = true }
+            }
+            line_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if line_start < limit {
+        let c: u8 = classify_blargg_line(buf, line_start, limit)
+        if c == 1u8 { saw_pass = true }
+        if c == 2u8 { saw_fail = true }
+    }
+    if saw_fail {
+        return .Some(TestOutcome {
+            status: STATUS_FAIL,
+            frames: 0u64,
+            detail: serial_clean_text(buf, limit),
+            regs_dump: "",
+        })
+    }
+    if saw_pass {
+        return .Some(TestOutcome {
+            status: STATUS_PASS,
+            frames: 0u64,
+            detail: serial_clean_text(buf, limit),
+            regs_dump: "",
+        })
+    }
+    .None
+}
+
+/// Inspect the Blargg SRAM protocol at `$A000` (`DE B0 61` signature, status byte, text).
+pub fn check_blargg_sram(sram: [u8]) -> Option<TestOutcome> {
+    if !has_blargg_sram_sig(sram) { return .None }
+    if sram[0] == 0x80u8 { return .None }
+    let status: u8 = if sram[0] == 0x00u8 { STATUS_PASS } else { STATUS_FAIL }
+    let text: str = sram_clean_text(sram)
+    .Some(TestOutcome {
+        status: status,
+        frames: 0u64,
+        detail: text,
+        regs_dump: "",
+    })
+}
+
+/// Run a Blargg test ROM until it reports via serial or SRAM, or until timeout.
+pub fn run_blargg_bytes(rom: [u8], model_sel: u8, max_frames: u64) -> TestOutcome {
+    let gb = make_emulator(rom, model_sel)
+    let fb = gb_core.FrameSink.new()
+    let audio = gb_core.AudioSink.new()
+    gb.regs.ppu.render_enabled = false
+    gb.regs.apu.audio_enabled = false
+    gb.regs.bus.blargg_sram_snoop = true
+    let saw_sram_running: bool = false
+    let prev_sram_status: u8 = 0x80u8
+    let f: u64 = 0u64
+    while f < max_frames {
+        step_frame(mut gb, rom, mut fb, mut audio)
+        let slen: u64 = gb_core.bus_serial_len(gb)
+        let ser_opt: Option<TestOutcome> = check_blargg_serial(gb.mem.serial_buf, slen)
+        let sram_opt: Option<TestOutcome> = if has_blargg_sram_sig(gb.mem.sram) {
+            let st: u8 = gb.mem.sram[0]
+            if st == 0x80u8 {
+                saw_sram_running = true
+                prev_sram_status = 0x80u8
+                .None
+            } else if saw_sram_running || st == prev_sram_status {
+                check_blargg_sram(gb.mem.sram)
+            } else {
+                prev_sram_status = st
+                .None
+            }
+        } else {
+            prev_sram_status = 0x80u8
+            .None
+        }
+        // Fail-dominant across both protocols if both fire on the same frame.
+        if ser_opt is .Some(so) {
+            if so.status == STATUS_FAIL {
+                return TestOutcome {
+                    status: so.status,
+                    frames: f + 1u64,
+                    detail: so.detail,
+                    regs_dump: so.regs_dump,
+                }
+            }
+            if sram_opt is .Some(ro) {
+                if ro.status == STATUS_FAIL {
+                    return TestOutcome {
+                        status: ro.status,
+                        frames: f + 1u64,
+                        detail: ro.detail,
+                        regs_dump: ro.regs_dump,
+                    }
+                }
+            }
+            return TestOutcome {
+                status: so.status,
+                frames: f + 1u64,
+                detail: so.detail,
+                regs_dump: so.regs_dump,
+            }
+        }
+        if sram_opt is .Some(ro) {
+            return TestOutcome {
+                status: ro.status,
+                frames: f + 1u64,
+                detail: ro.detail,
+                regs_dump: ro.regs_dump,
+            }
+        }
+        f += 1u64
+    }
+    let slen: u64 = gb_core.bus_serial_len(gb)
+    let serial_text: str = serial_clean_text(gb.mem.serial_buf, slen)
+    let sram_text: str = sram_clean_text(gb.mem.sram)
+    let detail = std.bytes.Bytes.with_capacity(64u64 + serial_text.len() + sram_text.len())
+    detail.push_str("serial=[")
+    detail.push_str(serial_text)
+    detail.push_str("] sram=[")
+    detail.push_str(sram_text)
+    detail.push_str("]")
+    let detail_str: str = std.bytes.Bytes.into_str_lossy(move detail)
+    TestOutcome {
+        status: STATUS_TIMEOUT,
+        frames: max_frames,
+        detail: detail_str,
+        regs_dump: format_cpu_regs(gb.regs.cpu),
+    }
+}
+
+/// Run a Mooneye test ROM until its pass/fail magic is hit, or until timeout.
+pub fn run_mooneye_bytes(rom: [u8], model_sel: u8, max_frames: u64) -> TestOutcome {
+    let gb = make_emulator(rom, model_sel)
+    let fb = gb_core.FrameSink.new()
+    let audio = gb_core.AudioSink.new()
+    gb.regs.ppu.render_enabled = false
+    gb.regs.apu.audio_enabled = false
+    let f: u64 = 0u64
+    while f < max_frames {
+        step_frame(mut gb, rom, mut fb, mut audio)
+        if gb.regs.cpu.mooneye_pass {
+            let slen: u64 = gb_core.bus_serial_len(gb)
+            let detail: str = serial_clean_text(gb.mem.serial_buf, slen)
+            return TestOutcome {
+                status: STATUS_PASS,
+                frames: f + 1u64,
+                detail: detail,
+                regs_dump: "",
+            }
+        }
+        if gb.regs.cpu.mooneye_fail {
+            let slen: u64 = gb_core.bus_serial_len(gb)
+            let detail: str = serial_clean_text(gb.mem.serial_buf, slen)
+            return TestOutcome {
+                status: STATUS_FAIL,
+                frames: f + 1u64,
+                detail: detail,
+                regs_dump: format_cpu_regs(gb.regs.cpu),
+            }
+        }
+        f += 1u64
+    }
+    let slen: u64 = gb_core.bus_serial_len(gb)
+    let detail: str = serial_clean_text(gb.mem.serial_buf, slen)
+    TestOutcome {
+        status: STATUS_TIMEOUT,
+        frames: max_frames,
+        detail: detail,
+        regs_dump: format_cpu_regs(gb.regs.cpu),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// acid2 frame capture
+// ---------------------------------------------------------------------------
+
+/// Run an acid2 ROM in raw RGB mode and encode the final 160x144 framebuffer as PNG.
+/// Runs until `mooneye_hit` or `max_frames`, then runs 1 extra settle frame for a complete frame.
+pub fn run_acid2_bytes(rom: [u8], model_sel: u8, max_frames: u64) -> (Vec<u8>, u64, bool) {
+    let gb = make_emulator(rom, model_sel)
+    let fb = gb_core.FrameSink.new()
+    let audio = gb_core.AudioSink.new()
+    gb.regs.ppu.color_mode = gb_core.ColorMode(gb_core.COLOR_RAW)
+    gb.regs.ppu.render_enabled = true
+    gb.regs.apu.audio_enabled = false
+    let frames: u64 = 0u64
+    while frames < max_frames && !gb.regs.cpu.mooneye_hit {
+        step_frame(mut gb, rom, mut fb, mut audio)
+        frames += 1u64
+    }
+    step_frame(mut gb, rom, mut fb, mut audio)
+    frames += 1u64
+    let hit: bool = gb.regs.cpu.mooneye_hit
+    let png: Vec<u8> = encode_png_u32(160u32, 144u32, fb.pixels)
+    (png, frames, hit)
+}
+
+// ---------------------------------------------------------------------------
+// Scripted run with PNG / WAV / SRAM / VRAM dumps
+// ---------------------------------------------------------------------------
+
+/// Compute save-file byte length for the cartridge's MBC configuration.
+priv fn sram_save_len(mbc: gb_core.MbcState) -> u64 {
+    if mbc.mbc_type == gb_core.MBC_MBC2 {
+        return 512u64
+    }
+    let banks: u64 = mbc.ram_bank_count.to_u64()
+    if banks == 0u64 {
+        return 8192u64
+    }
+    let raw: u64 = banks * 8192u64
+    if raw > gb_core.SRAM_SIZE { gb_core.SRAM_SIZE } else { raw }
+}
+
+/// Run a ROM for a fixed number of frames with scripted input and media outputs.
+pub fn run_scripted_bytes(rom: [u8], opts: RunOptions) -> RunSummary needs { std.sys.Fs } fails { std.sys.IoError, CliError } {
+    let gb = make_emulator(rom, opts.model_sel)
+    let fb = gb_core.FrameSink.new()
+    let audio = gb_core.AudioSink.new()
+
+    if opts.sram_path is .Some(p) {
+        if std.sys.Fs.exists(p)? {
+            let loaded: Vec<u8> = std.sys.Fs.read(p)?
+            let max_len: u64 = sram_save_len(gb.regs.mbc)
+            let copy_len: u64 = if loaded.len() > max_len { max_len } else { loaded.len() }
+            let i: u64 = 0u64
+            while i < copy_len {
+                gb.mem.sram[i] = loaded[i]
+                i += 1u64
+            }
+        }
+    }
+
+    let want_png: bool = opts.png_path.is_some()
+    let want_wav: bool = opts.wav_path.is_some()
+    gb.regs.ppu.color_mode = opts.color_mode
+    gb.regs.ppu.render_enabled = want_png
+    gb.regs.apu.audio_enabled = want_wav
+
+    let segments: Vec<ScriptSegment> = if opts.script_spec is .Some(spec) {
+        parse_script(spec)?
+    } else {
+        Vec.new<ScriptSegment>()
+    }
+
+    let pcm = Vec.new<i16>()
+    let f: u64 = 0u64
+    while f < opts.frames {
+        let btns: u8 = script_buttons_at(segments, f)
+        gb_core.bus_set_buttons(mut gb.regs.bus, btns)
+        step_frame(mut gb, rom, mut fb, mut audio)
+        if want_wav {
+            let cap: u64 = if audio.len > gb_core.AUDIO_SINK_CAP {
+                gb_core.AUDIO_SINK_CAP
+            } else {
+                audio.len
+            }
+            let n: u64 = cap - (cap & 1u64)
+            let k: u64 = 0u64
+            while k < n {
+                pcm.push(audio.samples[k])
+                k += 1u64
+            }
+        }
+        f += 1u64
+    }
+    let audio_samples: u64 = pcm.len()
+
+    let png_written: bool = false
+    if opts.png_path is .Some(p) {
+        write_png_u32(p, 160u32, 144u32, fb.pixels)?
+        png_written = true
+    }
+
+    let wav_written: bool = false
+    if opts.wav_path is .Some(p) {
+        write_wav_stereo_44100(p, pcm)?
+        wav_written = true
+    }
+
+    let vram_written: bool = false
+    if opts.vram_png_path is .Some(p) {
+        let vram_buf = Vec.with_capacity<u32>(24576u64)
+        for _i in 0..24576u64 { vram_buf.push(0u32) }
+        gb_core.ppu_debug_render_vram_tiles(gb.regs.ppu, gb.mem, gb.regs.bus.model, gb_core.VramBank(0u8), mut vram_buf)
+        write_png_u32(p, 128u32, 192u32, vram_buf)?
+        vram_written = true
+    }
+
+    let tilemap_written: bool = false
+    if opts.tilemap_png_path is .Some(p) {
+        let tm_buf = Vec.with_capacity<u32>(65536u64)
+        for _i in 0..65536u64 { tm_buf.push(0u32) }
+        let map_sel: u8 = if (gb.regs.ppu.lcdc & 0x08u8) != 0u8 { 1u8 } else { 0u8 }
+        gb_core.ppu_debug_render_tilemap(gb.regs.ppu, gb.mem, gb.regs.bus.model, map_sel, mut tm_buf)
+        write_png_u32(p, 256u32, 256u32, tm_buf)?
+        tilemap_written = true
+    }
+
+    let sram_saved: bool = false
+    if opts.sram_path is .Some(p) {
+        let sram_len: u64 = sram_save_len(gb.regs.mbc)
+        let out = Vec.with_capacity<u8>(sram_len)
+        let i: u64 = 0u64
+        while i < sram_len {
+            out.push(gb.mem.sram[i])
+            i += 1u64
+        }
+        std.sys.Fs.write(p, out)?
+        sram_saved = true
+    }
+
+    RunSummary {
+        frames: opts.frames,
+        audio_samples: audio_samples,
+        png_written: png_written,
+        wav_written: wav_written,
+        vram_written: vram_written,
+        tilemap_written: tilemap_written,
+        sram_saved: sram_saved,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ROM discovery and parallel suite runner
+// ---------------------------------------------------------------------------
+
+priv fn lower_ascii_byte(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { b + 0x20u8 } else { b }
+}
+
+priv fn rom_name_ok(name: str) -> bool {
+    let n: u64 = name.len()
+    if n >= 3u64 {
+        let b0: u8 = lower_ascii_byte(name.byte(n - 3u64))
+        let b1: u8 = lower_ascii_byte(name.byte(n - 2u64))
+        let b2: u8 = lower_ascii_byte(name.byte(n - 1u64))
+        if b0 == 46u8 && b1 == 103u8 && b2 == 98u8 { return true }
+        if n >= 4u64 {
+            let c0: u8 = lower_ascii_byte(name.byte(n - 4u64))
+            if c0 == 46u8 && b0 == 103u8 && b1 == 98u8 && b2 == 99u8 { return true }
+        }
+    }
+    false
+}
+
+priv fn discover_walk(cur: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(cur)?
+    for entry in entries {
+        if entry.kind == std.sys.FileKind.Dir {
+            let child: str = std.path.join(cur, entry.name)
+            discover_walk(child, mut out)?
+        } else if entry.kind == std.sys.FileKind.File {
+            if rom_name_ok(entry.name) {
+                out.push(std.path.join(cur, entry.name))
+            }
+        }
+    }
+}
+
+/// Recursively discover `.gb` / `.gbc` files under `dir`, sorted lexicographically.
+pub fn discover_roms(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = Vec.new<str>()
+    discover_walk(dir, mut out)?
+    out.sort()
+    out
+}
+
+priv fn run_suite_one(job: SuiteJob) -> SuiteItemResult {
+    let outcome: TestOutcome = if job.kind == SUITE_BLARGG {
+        run_blargg_bytes(job.rom, job.model_sel, job.max_frames)
+    } else if job.kind == SUITE_MOONEYE {
+        run_mooneye_bytes(job.rom, job.model_sel, job.max_frames)
+    } else {
+        TestOutcome { status: STATUS_FAIL, frames: 0u64, detail: "unknown suite kind", regs_dump: "" }
+    }
+    let detail = std.bytes.Bytes.with_capacity(outcome.detail.len() + outcome.regs_dump.len() + 8u64)
+    if outcome.detail.len() > 0u64 {
+        detail.push_str(outcome.detail)
+    }
+    if outcome.regs_dump.len() > 0u64 {
+        if !detail.is_empty() { detail.push_str(" ") }
+        detail.push_str("regs=")
+        detail.push_str(outcome.regs_dump)
+    }
+    SuiteItemResult {
+        path: job.path.clone(),
+        status: outcome.status,
+        frames: outcome.frames,
+        detail: std.bytes.Bytes.into_str_lossy(move detail),
+    }
+}
+
+priv fn aggregate_suite(move items: Vec<SuiteItemResult>) -> SuiteReport {
+    let total: u64 = items.len()
+    let passed: u64 = 0u64
+    let failed: u64 = 0u64
+    let timed_out: u64 = 0u64
+    let i: u64 = 0u64
+    while i < items.len() {
+        let st: u8 = items[i].status
+        if st == STATUS_PASS { passed += 1u64 }
+        if st == STATUS_FAIL { failed += 1u64 }
+        if st == STATUS_TIMEOUT { timed_out += 1u64 }
+        i += 1u64
+    }
+    SuiteReport {
+        total: total,
+        passed: passed,
+        failed: failed,
+        timed_out: timed_out,
+        items: items,
+    }
+}
+
+/// Run all suite jobs in parallel across the active `Tasks` pool and aggregate the results.
+pub fn run_suite_jobs(jobs: [SuiteJob]) -> SuiteReport needs { std.tasks.Tasks } {
+    let items: Vec<SuiteItemResult> = std.tasks.par_map(jobs, run_suite_one)
+    aggregate_suite(move items)
+}
+
+/// Discover ROMs under `dir`, read them, and run the suite in parallel via `std.tasks.par_map`.
+pub fn run_suite_dir(dir: str, kind: u8, model_sel: u8, max_frames: u64) -> SuiteReport needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let paths: Vec<str> = discover_roms(dir)?
+    let jobs = Vec.with_capacity<SuiteJob>(paths.len())
+    for path in paths {
+        let rom: Vec<u8> = std.sys.Fs.read(path)?
+        jobs.push(SuiteJob {
+            path: path.clone(),
+            rom: rom,
+            kind: kind,
+            model_sel: model_sel,
+            max_frames: max_frames,
+        })
+    }
+    run_suite_jobs(jobs)
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "gb_cli"
+    version: "0.1.0"
+    entry: "gb_cli.main"
+    deps: [Dep { name: "gb_core", source: .Path { path: "../core" } }]
+}

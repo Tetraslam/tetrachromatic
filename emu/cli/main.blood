@@ -1,0 +1,642 @@
+namespace gb_cli
+
+/// Default frame budgets per subcommand.
+priv const DEFAULT_BLARGG_FRAMES: u64 = 7200
+priv const DEFAULT_MOONEYE_FRAMES: u64 = 3600
+priv const DEFAULT_ACID2_FRAMES: u64 = 300
+
+/// Write a pre-built byte buffer to stdout; a failed write is reported as false.
+priv fn write_bytes(out: std.bytes.Bytes) -> bool needs { std.sys.Stdio } {
+    let ok: bool = try {
+        std.sys.Stdio.write_out(out.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+/// Write one line to stderr.
+priv fn write_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+/// Build the CLI usage text.
+priv fn usage_bytes() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("usage: gb_cli <command> [options]\n")
+    out.push_str("\n")
+    out.push_str("commands:\n")
+    out.push_str("  blargg <rom.gb> [--model auto|dmg|cgb|cgb-dmg] [--max-frames N]\n")
+    out.push_str("      default: --model auto --max-frames 7200\n")
+    out.push_str("  mooneye <rom.gb> [--model auto|dmg|cgb|cgb-dmg] [--max-frames N]\n")
+    out.push_str("      default: --model auto --max-frames 3600\n")
+    out.push_str("  acid2 <rom.gb> <out.png> [--model auto|dmg|cgb|cgb-dmg] [--max-frames N]\n")
+    out.push_str("      default: --model auto --max-frames 300\n")
+    out.push_str("  run <rom> --frames N [--model auto|dmg|cgb|cgb-dmg] [--color raw|uvc|lcd|dmg]\n")
+    out.push_str("      [--png out.png] [--wav out.wav] [--script spec] [--sram save.sav]\n")
+    out.push_str("      [--vram-png out.png] [--tilemap-png out.png]\n")
+    out.push_str("      default: --model auto --color uvc; --frames is required and > 0\n")
+    out.push_str("  suite <dir> [--kind blargg|mooneye] [--model auto|dmg|cgb|cgb-dmg] [--max-frames N]\n")
+    out.push_str("      default: --kind blargg --model auto --max-frames 7200 (blargg) / 3600 (mooneye)\n")
+    out.push_str("  help | --help | -h\n")
+    out.push_str("\n")
+    out.push_str("exit codes: 0 PASS/OK, 1 FAIL or error, 2 TIMEOUT\n")
+    out
+}
+
+/// Print the CLI usage and exit-code contract to stdout.
+priv fn print_usage() needs { std.sys.Stdio } {
+    let _ = write_bytes(usage_bytes())
+}
+
+/// Print the CLI usage to stderr on command error.
+priv fn print_usage_err() needs { std.sys.Stdio } {
+    let out = usage_bytes()
+    let _: bool = try {
+        std.sys.Stdio.write_err_bytes(out.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Split `--flag=value` into `(flag, .Some(value))`, or `(arg, .None)`.
+priv fn split_opt(arg: str) -> (str, Option<str>) {
+    if !arg.starts_with("--") {
+        return (arg.clone(), .None)
+    }
+    let eq_opt: Option<u64> = try {
+        .Some(arg.find("=")?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    if eq_opt is .Some(eq) {
+        let name: str = arg[0..eq].clone()
+        let val: str = arg[(eq + 1u64)..arg.len()].clone()
+        return (name, .Some(val))
+    }
+    (arg.clone(), .None)
+}
+
+/// Take a flag value from an inline `=value` or the next argv slot.
+priv fn take_opt_val(args: [str], mut i: u64, inline_val: Option<str>, err_msg: str) -> str fails { CliError } {
+    if inline_val is .Some(v) {
+        if v.len() == 0u64 { fail CliError { msg: err_msg.clone() } }
+        return v.clone()
+    }
+    i += 1u64
+    if i >= args.len() { fail CliError { msg: err_msg.clone() } }
+    args[i].clone()
+}
+
+/// Parse a non-negative decimal flag value into a CliError on bad input.
+priv fn parse_u64_value(label: str, val: str) -> u64 fails { CliError } {
+    let n: u64 = try {
+        std.num.parse_u64(val)?
+    } catch {
+        std.Malformed { .. } => { fail CliError { msg: "$label: invalid number: $val" } },
+        std.Overflow { .. } => { fail CliError { msg: "$label: number too large: $val" } },
+    }
+    n
+}
+
+/// Read a ROM file, reporting an I/O failure on stderr.
+priv fn read_rom(cmd: str, path: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Stdio } {
+    let got: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => {
+            write_err("gb_cli: $cmd: cannot read ROM: $path")
+            .None
+        },
+    }
+    got
+}
+
+/// Map a test outcome status to the process exit code.
+priv fn status_exit(status: u8) -> u8 {
+    if status == STATUS_PASS { 0 } else if status == STATUS_TIMEOUT { 2 } else { 1 }
+}
+
+/// Format one blargg/mooneye outcome on stdout.
+priv fn print_test_outcome(cmd: str, outcome: TestOutcome) needs { std.sys.Stdio } {
+    let line = std.bytes.Bytes.new()
+    if outcome.status == STATUS_PASS {
+        line.push_str("PASS ")
+    } else if outcome.status == STATUS_TIMEOUT {
+        line.push_str("TIMEOUT ")
+    } else {
+        line.push_str("FAIL ")
+    }
+    line.push_str(cmd)
+    line.push_str(" frames=")
+    line.push_u64(outcome.frames)
+    if outcome.detail.len() > 0 {
+        line.push_str(" detail=")
+        line.push_str(outcome.detail)
+    }
+    if outcome.regs_dump.len() > 0 {
+        line.push_str(" regs=")
+        line.push_str(outcome.regs_dump)
+    }
+    line.push_str("\n")
+    let _ = write_bytes(line)
+}
+
+/// Print "true" or "false" into a buffer.
+priv fn push_bool(mut out: std.bytes.Bytes, v: bool) {
+    if v {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// blargg / mooneye
+// ---------------------------------------------------------------------------
+
+priv struct TestArgs {
+    rom_path: str
+    model_sel: u8
+    max_frames: u64
+    help: bool
+}
+
+priv fn parse_test_args(cmd: str, args: [str], default_frames: u64) -> TestArgs fails { CliError } {
+    let rom_path: str = ""
+    let have_rom: bool = false
+    let model_sel: u8 = MODEL_SEL_AUTO
+    let max_frames: u64 = default_frames
+    let i: u64 = 1
+    while i < args.len() {
+        let (a, inline_val) = split_opt(args[i])
+        if a == "--help" || a == "-h" {
+            return TestArgs { rom_path: "", model_sel: MODEL_SEL_AUTO, max_frames: default_frames, help: true }
+        } else if a == "--model" {
+            let val = take_opt_val(args, mut i, inline_val, "$cmd: --model requires a value (auto|dmg|cgb|cgb-dmg)")?
+            model_sel = parse_model_sel(val)?
+        } else if a == "--max-frames" {
+            let val = take_opt_val(args, mut i, inline_val, "$cmd: --max-frames requires a value")?
+            let n = parse_u64_value("$cmd: --max-frames", val)?
+            if n == 0 { fail CliError { msg: "$cmd: --max-frames must be > 0" } }
+            max_frames = n
+        } else if a.starts_with("--") {
+            fail CliError { msg: "$cmd: unknown option: ${args[i]}" }
+        } else if a.len() > 0 && a.byte(0) == '-' {
+            fail CliError { msg: "$cmd: unknown option: $a" }
+        } else if a.len() == 0 {
+            fail CliError { msg: "$cmd: empty argument" }
+        } else if !have_rom {
+            rom_path = a
+            have_rom = true
+        } else {
+            fail CliError { msg: "$cmd: unexpected argument: $a" }
+        }
+        i += 1
+    }
+    if !have_rom { fail CliError { msg: "$cmd: missing <rom.gb> argument" } }
+    TestArgs { rom_path: rom_path, model_sel: model_sel, max_frames: max_frames, help: false }
+}
+
+priv fn parse_test_command(cmd: str, args: [str], default_frames: u64) -> Option<TestArgs> needs { std.sys.Stdio } {
+    let parsed: Option<TestArgs> = try {
+        .Some(parse_test_args(cmd, args, default_frames)?)
+    } catch {
+        CliError { msg } => {
+            write_err("gb_cli: $msg")
+            .None
+        },
+    }
+    parsed
+}
+
+priv fn cmd_blargg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let parsed_opt = parse_test_command("blargg", args, DEFAULT_BLARGG_FRAMES)
+    let .Some(parsed) = parsed_opt else { return 1 }
+    if parsed.help {
+        print_usage()
+        return 0
+    }
+    let rom_opt = read_rom("blargg", parsed.rom_path)
+    let .Some(rom) = rom_opt else { return 1 }
+    let outcome = run_blargg_bytes(rom, parsed.model_sel, parsed.max_frames)
+    print_test_outcome("blargg", outcome)
+    status_exit(outcome.status)
+}
+
+priv fn cmd_mooneye(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let parsed_opt = parse_test_command("mooneye", args, DEFAULT_MOONEYE_FRAMES)
+    let .Some(parsed) = parsed_opt else { return 1 }
+    if parsed.help {
+        print_usage()
+        return 0
+    }
+    let rom_opt = read_rom("mooneye", parsed.rom_path)
+    let .Some(rom) = rom_opt else { return 1 }
+    let outcome = run_mooneye_bytes(rom, parsed.model_sel, parsed.max_frames)
+    print_test_outcome("mooneye", outcome)
+    status_exit(outcome.status)
+}
+
+// ---------------------------------------------------------------------------
+// acid2
+// ---------------------------------------------------------------------------
+
+priv struct Acid2Args {
+    rom_path: str
+    out_path: str
+    model_sel: u8
+    max_frames: u64
+    help: bool
+}
+
+priv fn parse_acid2_args(args: [str]) -> Acid2Args fails { CliError } {
+    let rom_path: str = ""
+    let out_path: str = ""
+    let pos: u64 = 0
+    let model_sel: u8 = MODEL_SEL_AUTO
+    let max_frames: u64 = DEFAULT_ACID2_FRAMES
+    let i: u64 = 1
+    while i < args.len() {
+        let (a, inline_val) = split_opt(args[i])
+        if a == "--help" || a == "-h" {
+            return Acid2Args { rom_path: "", out_path: "", model_sel: MODEL_SEL_AUTO, max_frames: DEFAULT_ACID2_FRAMES, help: true }
+        } else if a == "--model" {
+            let val = take_opt_val(args, mut i, inline_val, "acid2: --model requires a value (auto|dmg|cgb|cgb-dmg)")?
+            model_sel = parse_model_sel(val)?
+        } else if a == "--max-frames" {
+            let val = take_opt_val(args, mut i, inline_val, "acid2: --max-frames requires a value")?
+            let n = parse_u64_value("acid2: --max-frames", val)?
+            if n == 0 { fail CliError { msg: "acid2: --max-frames must be > 0" } }
+            max_frames = n
+        } else if a.starts_with("--") {
+            fail CliError { msg: "acid2: unknown option: ${args[i]}" }
+        } else if a.len() > 0 && a.byte(0) == '-' {
+            fail CliError { msg: "acid2: unknown option: $a" }
+        } else if a.len() == 0 {
+            fail CliError { msg: "acid2: empty argument" }
+        } else if pos == 0 {
+            rom_path = a
+            pos = 1
+        } else if pos == 1 {
+            out_path = a
+            pos = 2
+        } else {
+            fail CliError { msg: "acid2: unexpected argument: $a" }
+        }
+        i += 1
+    }
+    if pos == 0 { fail CliError { msg: "acid2: missing <rom.gb> argument" } }
+    if pos == 1 { fail CliError { msg: "acid2: missing <out.png> argument" } }
+    Acid2Args { rom_path: rom_path, out_path: out_path, model_sel: model_sel, max_frames: max_frames, help: false }
+}
+
+priv fn cmd_acid2(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let parsed_opt: Option<Acid2Args> = try {
+        .Some(parse_acid2_args(args)?)
+    } catch {
+        CliError { msg } => {
+            write_err("gb_cli: $msg")
+            .None
+        },
+    }
+    let .Some(parsed) = parsed_opt else { return 1 }
+    if parsed.help {
+        print_usage()
+        return 0
+    }
+    let rom_opt = read_rom("acid2", parsed.rom_path)
+    let .Some(rom) = rom_opt else { return 1 }
+    let (png, frames, hit) = run_acid2_bytes(rom, parsed.model_sel, parsed.max_frames)
+    let wrote: bool = try {
+        std.sys.Fs.write(parsed.out_path, png)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            write_err("gb_cli: acid2: cannot write PNG: ${parsed.out_path}")
+            false
+        },
+    }
+    if !wrote { return 1 }
+    let line = std.bytes.Bytes.new()
+    line.push_str("OK acid2 ")
+    line.push_str(parsed.out_path)
+    line.push_str(" frames=")
+    line.push_u64(frames)
+    line.push_str(" hit=")
+    push_bool(mut line, hit)
+    line.push_str("\n")
+    let _ = write_bytes(line)
+    0
+}
+
+// ---------------------------------------------------------------------------
+// run
+// ---------------------------------------------------------------------------
+
+priv struct RunArgs {
+    rom_path: str
+    frames: u64
+    have_frames: bool
+    model_sel: u8
+    color_mode: gb_core.ColorMode
+    png_path: Option<str>
+    wav_path: Option<str>
+    script_spec: Option<str>
+    sram_path: Option<str>
+    vram_png_path: Option<str>
+    tilemap_png_path: Option<str>
+    help: bool
+}
+
+priv fn parse_run_args(args: [str]) -> RunArgs fails { CliError } {
+    let rom_path: str = ""
+    let have_rom: bool = false
+    let frames: u64 = 0
+    let have_frames: bool = false
+    let model_sel: u8 = MODEL_SEL_AUTO
+    let color_mode: gb_core.ColorMode = gb_core.ColorMode(gb_core.COLOR_CHROMATIC_UVC)
+    let png_path: Option<str> = .None
+    let wav_path: Option<str> = .None
+    let script_spec: Option<str> = .None
+    let sram_path: Option<str> = .None
+    let vram_png_path: Option<str> = .None
+    let tilemap_png_path: Option<str> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        let (a, inline_val) = split_opt(args[i])
+        if a == "--help" || a == "-h" {
+            return RunArgs { rom_path: "", frames: 0, have_frames: false, model_sel: MODEL_SEL_AUTO, color_mode: gb_core.ColorMode(gb_core.COLOR_CHROMATIC_UVC), png_path: .None, wav_path: .None, script_spec: .None, sram_path: .None, vram_png_path: .None, tilemap_png_path: .None, help: true }
+        } else if a == "--frames" {
+            let val = take_opt_val(args, mut i, inline_val, "run: --frames requires a value")?
+            let n = parse_u64_value("run: --frames", val)?
+            if n == 0 { fail CliError { msg: "run: --frames must be > 0" } }
+            frames = n
+            have_frames = true
+        } else if a == "--model" {
+            let val = take_opt_val(args, mut i, inline_val, "run: --model requires a value (auto|dmg|cgb|cgb-dmg)")?
+            model_sel = parse_model_sel(val)?
+        } else if a == "--color" {
+            let val = take_opt_val(args, mut i, inline_val, "run: --color requires a value (raw|uvc|lcd|dmg)")?
+            color_mode = parse_color_mode(val)?
+        } else if a == "--png" {
+            let val = take_opt_val(args, mut i, inline_val, "run: --png requires a path")?
+            png_path = .Some(val)
+        } else if a == "--wav" {
+            let val = take_opt_val(args, mut i, inline_val, "run: --wav requires a path")?
+            wav_path = .Some(val)
+        } else if a == "--script" {
+            if inline_val is .Some(v) {
+                script_spec = .Some(v)
+            } else {
+                i += 1
+                if i >= args.len() { fail CliError { msg: "run: --script requires a value" } }
+                script_spec = .Some(args[i].clone())
+            }
+        } else if a == "--sram" {
+            let val = take_opt_val(args, mut i, inline_val, "run: --sram requires a path")?
+            sram_path = .Some(val)
+        } else if a == "--vram-png" {
+            let val = take_opt_val(args, mut i, inline_val, "run: --vram-png requires a path")?
+            vram_png_path = .Some(val)
+        } else if a == "--tilemap-png" {
+            let val = take_opt_val(args, mut i, inline_val, "run: --tilemap-png requires a path")?
+            tilemap_png_path = .Some(val)
+        } else if a.starts_with("--") {
+            fail CliError { msg: "run: unknown option: ${args[i]}" }
+        } else if a.len() > 0 && a.byte(0) == '-' {
+            fail CliError { msg: "run: unknown option: $a" }
+        } else if a.len() == 0 {
+            fail CliError { msg: "run: empty argument" }
+        } else if !have_rom {
+            rom_path = a
+            have_rom = true
+        } else {
+            fail CliError { msg: "run: unexpected argument: $a" }
+        }
+        i += 1
+    }
+    if !have_rom { fail CliError { msg: "run: missing <rom> argument" } }
+    if !have_frames { fail CliError { msg: "run: missing required --frames N" } }
+    RunArgs { rom_path: rom_path, frames: frames, have_frames: have_frames, model_sel: model_sel, color_mode: color_mode, png_path: png_path, wav_path: wav_path, script_spec: script_spec, sram_path: sram_path, vram_png_path: vram_png_path, tilemap_png_path: tilemap_png_path, help: false }
+}
+
+priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let parsed_opt: Option<RunArgs> = try {
+        .Some(parse_run_args(args)?)
+    } catch {
+        CliError { msg } => {
+            write_err("gb_cli: $msg")
+            .None
+        },
+    }
+    let .Some(parsed) = parsed_opt else { return 1 }
+    if parsed.help {
+        print_usage()
+        return 0
+    }
+    let rom_opt = read_rom("run", parsed.rom_path)
+    let .Some(rom) = rom_opt else { return 1 }
+    let opts = RunOptions {
+        rom_path: parsed.rom_path.clone(),
+        frames: parsed.frames,
+        model_sel: parsed.model_sel,
+        color_mode: parsed.color_mode,
+        png_path: parsed.png_path.clone(),
+        wav_path: parsed.wav_path.clone(),
+        script_spec: parsed.script_spec.clone(),
+        sram_path: parsed.sram_path.clone(),
+        vram_png_path: parsed.vram_png_path.clone(),
+        tilemap_png_path: parsed.tilemap_png_path.clone(),
+    }
+    let summary_opt: Option<RunSummary> = try {
+        .Some(run_scripted_bytes(rom, opts)?)
+    } catch {
+        CliError { msg } => {
+            write_err("gb_cli: $msg")
+            .None
+        },
+        std.sys.IoError { .. } => {
+            write_err("gb_cli: run: I/O error reading SRAM or writing outputs")
+            .None
+        },
+    }
+    let .Some(summary) = summary_opt else { return 1 }
+    let line = std.bytes.Bytes.new()
+    line.push_str("OK run frames=")
+    line.push_u64(summary.frames)
+    line.push_str(" audio_samples=")
+    line.push_u64(summary.audio_samples)
+    line.push_str(" png=")
+    push_bool(mut line, summary.png_written)
+    line.push_str(" wav=")
+    push_bool(mut line, summary.wav_written)
+    line.push_str(" vram=")
+    push_bool(mut line, summary.vram_written)
+    line.push_str(" tilemap=")
+    push_bool(mut line, summary.tilemap_written)
+    line.push_str(" sram=")
+    push_bool(mut line, summary.sram_saved)
+    line.push_str("\n")
+    let _ = write_bytes(line)
+    0
+}
+
+// ---------------------------------------------------------------------------
+// suite
+// ---------------------------------------------------------------------------
+
+priv struct SuiteArgs {
+    dir_path: str
+    kind: u8
+    model_sel: u8
+    max_frames: Option<u64>
+    help: bool
+}
+
+priv fn parse_suite_args(args: [str]) -> SuiteArgs fails { CliError } {
+    let dir_path: str = ""
+    let have_dir: bool = false
+    let kind: u8 = SUITE_BLARGG
+    let model_sel: u8 = MODEL_SEL_AUTO
+    let max_frames: Option<u64> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        let (a, inline_val) = split_opt(args[i])
+        if a == "--help" || a == "-h" {
+            return SuiteArgs { dir_path: "", kind: SUITE_BLARGG, model_sel: MODEL_SEL_AUTO, max_frames: .None, help: true }
+        } else if a == "--kind" {
+            let val = take_opt_val(args, mut i, inline_val, "suite: --kind requires a value (blargg|mooneye)")?
+            kind = parse_suite_kind(val)?
+        } else if a == "--model" {
+            let val = take_opt_val(args, mut i, inline_val, "suite: --model requires a value (auto|dmg|cgb|cgb-dmg)")?
+            model_sel = parse_model_sel(val)?
+        } else if a == "--max-frames" {
+            let val = take_opt_val(args, mut i, inline_val, "suite: --max-frames requires a value")?
+            let n = parse_u64_value("suite: --max-frames", val)?
+            if n == 0 { fail CliError { msg: "suite: --max-frames must be > 0" } }
+            max_frames = .Some(n)
+        } else if a.starts_with("--") {
+            fail CliError { msg: "suite: unknown option: ${args[i]}" }
+        } else if a.len() > 0 && a.byte(0) == '-' {
+            fail CliError { msg: "suite: unknown option: $a" }
+        } else if a.len() == 0 {
+            fail CliError { msg: "suite: empty argument" }
+        } else if !have_dir {
+            dir_path = a
+            have_dir = true
+        } else {
+            fail CliError { msg: "suite: unexpected argument: $a" }
+        }
+        i += 1
+    }
+    if !have_dir { fail CliError { msg: "suite: missing <dir> argument" } }
+    SuiteArgs { dir_path: dir_path, kind: kind, model_sel: model_sel, max_frames: max_frames, help: false }
+}
+
+priv fn cmd_suite(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let parsed_opt: Option<SuiteArgs> = try {
+        .Some(parse_suite_args(args)?)
+    } catch {
+        CliError { msg } => {
+            write_err("gb_cli: $msg")
+            .None
+        },
+    }
+    let .Some(parsed) = parsed_opt else { return 1 }
+    if parsed.help {
+        print_usage()
+        return 0
+    }
+    let kind: u8 = parsed.kind
+    let max_frames: u64 = if parsed.max_frames is .Some(n) {
+        n
+    } else if kind == SUITE_MOONEYE {
+        DEFAULT_MOONEYE_FRAMES
+    } else {
+        DEFAULT_BLARGG_FRAMES
+    }
+    let report_opt: Option<SuiteReport> = try {
+        .Some(run_suite_dir(parsed.dir_path, kind, parsed.model_sel, max_frames)?)
+    } catch {
+        std.sys.IoError { .. } => {
+            write_err("gb_cli: suite: I/O error scanning or reading ROMs under: ${parsed.dir_path}")
+            .None
+        },
+    }
+    let .Some(report) = report_opt else { return 1 }
+    for item in report.items {
+        let line = std.bytes.Bytes.new()
+        if item.status == STATUS_PASS {
+            line.push_str("[PASS] ")
+        } else if item.status == STATUS_TIMEOUT {
+            line.push_str("[TIME] ")
+        } else {
+            line.push_str("[FAIL] ")
+        }
+        line.push_str(item.path)
+        line.push_str(" (")
+        line.push_u64(item.frames)
+        line.push_str("f)")
+        if item.status != STATUS_PASS && item.detail.len() > 0 {
+            line.push_str(" ")
+            line.push_str(item.detail)
+        }
+        line.push_str("\n")
+        let _ = write_bytes(line)
+    }
+    let board = std.bytes.Bytes.new()
+    board.push_str("SCORE: ")
+    board.push_u64(report.passed)
+    board.push_str(" / ")
+    board.push_u64(report.total)
+    board.push_str(" PASS (")
+    board.push_u64(report.failed)
+    board.push_str(" FAIL, ")
+    board.push_u64(report.timed_out)
+    board.push_str(" TIMEOUT)\n")
+    let _ = write_bytes(board)
+    if report.total > 0 && report.passed == report.total {
+        0
+    } else if report.failed == 0 && report.timed_out > 0 {
+        2
+    } else {
+        1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// entry points
+// ---------------------------------------------------------------------------
+
+/// Parse argv (args[0] is the subcommand) and dispatch.
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if args.len() == 0 {
+        write_err("gb_cli: missing subcommand (try --help)")
+        print_usage_err()
+        return 1
+    }
+    let sub = args[0].clone()
+    if sub == "--help" || sub == "-h" || sub == "help" {
+        print_usage()
+        return 0
+    }
+    if sub == "blargg" { return cmd_blargg(args) }
+    if sub == "mooneye" { return cmd_mooneye(args) }
+    if sub == "acid2" { return cmd_acid2(args) }
+    if sub == "run" { return cmd_run(args) }
+    if sub == "suite" { return cmd_suite(args) }
+    write_err("gb_cli: unknown subcommand: $sub (try --help)")
+    print_usage_err()
+    1
+}
+
+/// Process entry: wire the host and multi-core task pool, then dispatch argv.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        run_cli(args)
+    }
+}

@@ -1,0 +1,1129 @@
+/// Unit and integration tests for the `gb_cli` package:
+/// PNG/WAV media encoders, Blargg/Mooneye/acid2 runners, script parsing, ROM discovery,
+/// parallel suite aggregation, and the CLI entry point.
+namespace gb_cli
+
+// ---------------------------------------------------------------------------
+// Shared test helpers
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn mt_u16_le(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+
+@overflow(wrap)
+priv fn mt_u16_be(b: [u8], off: u64) -> u16 {
+    (b[off].to_u16() << 8u16) | b[off + 1u64].to_u16()
+}
+
+@overflow(wrap)
+priv fn mt_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32() | (b[off + 1u64].to_u32() << 8u32) | (b[off + 2u64].to_u32() << 16u32) | (b[off + 3u64].to_u32() << 24u32)
+}
+
+@overflow(wrap)
+priv fn mt_u32_be(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32() << 24u32) | (b[off + 1u64].to_u32() << 16u32) | (b[off + 2u64].to_u32() << 8u32) | b[off + 3u64].to_u32()
+}
+
+/// Independent bitwise IEEE CRC-32 over `b[from..to]`.
+@overflow(wrap)
+priv fn mt_crc32_range(b: [u8], from: u64, to: u64) -> u32 {
+    let crc: u32 = 0xFFFFFFFFu32
+    let i: u64 = from
+    while i < to {
+        crc = crc ^ b[i].to_u32()
+        for _k in 0..8u64 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xEDB88320u32
+            } else {
+                crc = crc >> 1u32
+            }
+        }
+        i = i + 1u64
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+priv fn mt_crc32(b: [u8]) -> u32 {
+    mt_crc32_range(b, 0u64, b.len())
+}
+
+/// Copy a byte range out of a slice.
+priv fn mt_copy_range(b: [u8], from: u64, to: u64) -> Vec<u8> {
+    if to <= from { return [] }
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    let i: u64 = from
+    while i < to {
+        out.push_byte(b[i])
+        i = i + 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn mt_png_sig(b: [u8]) -> bool {
+    if b.len() < 8u64 { return false }
+    b[0] == 0x89u8 && b[1] == 0x50u8 && b[2] == 0x4Eu8 && b[3] == 0x47u8 &&
+        b[4] == 0x0Du8 && b[5] == 0x0Au8 && b[6] == 0x1Au8 && b[7] == 0x0Au8
+}
+
+/// Inflate a zlib stream; `.None` on any deflate error.
+priv fn mt_inflate(data: [u8]) -> Option<Vec<u8>> {
+    try {
+        let bytes: Vec<u8> = std.compress.deflate.inflate_zlib(data, std.compress.deflate.Options.default())?
+        .Some(bytes)
+    } catch {
+        std.compress.deflate.Error.Malformed => .None,
+        std.compress.deflate.Error.Truncated => .None,
+        std.compress.deflate.Error.OutputTooLarge => .None,
+        std.compress.deflate.Error.ChecksumMismatch => .None,
+        std.compress.deflate.Error.BlockLimit => .None,
+        std.compress.deflate.Error.UnsupportedDictionary => .None,
+    }
+}
+
+/// Extract chunk length at `chunk_off` and verify tag "IDAT", CRC, and IGEND adjacency.
+priv fn mt_idat_ok(png: [u8]) -> bool {
+    if png.len() < 57u64 { return false }
+    if mt_u32_be(png, 33u64) == 0u32 { return false }
+    if !(png[37] == 0x49u8 && png[38] == 0x44u8 && png[39] == 0x41u8 && png[40] == 0x54u8) { return false }
+    let idat_len: u64 = mt_u32_be(png, 33u64).to_u64()
+    let crc_at: u64 = 41u64 + idat_len
+    if crc_at + 4u64 >= png.len() { return false }
+    if mt_u32_be(png, crc_at) != mt_crc32_range(png, 37u64, crc_at) { return false }
+    crc_at + 4u64 == png.len() - 12u64
+}
+
+/// IHDR width/height and fixed RGBA fields match.
+priv fn mt_ihdr_ok(png: [u8], w: u32, h: u32) -> bool {
+    if !mt_png_sig(png) { return false }
+    if png.len() < 33u64 { return false }
+    if mt_u32_be(png, 8u64) != 13u32 { return false }
+    if !(png[12] == 0x49u8 && png[13] == 0x48u8 && png[14] == 0x44u8 && png[15] == 0x52u8) { return false }
+    if mt_u32_be(png, 16u64) != w { return false }
+    if mt_u32_be(png, 20u64) != h { return false }
+    if !(png[24] == 8u8 && png[25] == 6u8 && png[26] == 0u8 && png[27] == 0u8 && png[28] == 0u8) { return false }
+    mt_u32_be(png, 29u64) == mt_crc32_range(png, 12u64, 29u64)
+}
+
+/// IEND is exactly `00 00 00 00 49 45 4E 44 AE 42 60 82`.
+priv fn mt_iend_ok(png: [u8]) -> bool {
+    let n: u64 = png.len()
+    if n < 12u64 { return false }
+    let off: u64 = n - 12u64
+    png[off] == 0u8 && png[off + 1u64] == 0u8 && png[off + 2u64] == 0u8 && png[off + 3u64] == 0u8 &&
+        png[off + 4u64] == 0x49u8 && png[off + 5u64] == 0x45u8 && png[off + 6u64] == 0x4Eu8 && png[off + 7u64] == 0x44u8 &&
+        png[off + 8u64] == 0xAEu8 && png[off + 9u64] == 0x42u8 && png[off + 10u64] == 0x60u8 && png[off + 11u64] == 0x82u8
+}
+
+/// Extract IDAT payload bytes from a PNG produced by this package.
+priv fn mt_idat_bytes(png: [u8]) -> Vec<u8> {
+    if png.len() < 57u64 { return [] }
+    let idat_len: u64 = mt_u32_be(png, 33u64).to_u64()
+    let end: u64 = 41u64 + idat_len
+    if end > png.len() { return [] }
+    mt_copy_range(png, 41u64, end)
+}
+
+@overflow(wrap)
+priv fn mt_px_r(px: u32) -> u8 { (px & 0xFFu32).to_u8() }
+
+@overflow(wrap)
+priv fn mt_px_g(px: u32) -> u8 { ((px >> 8u32) & 0xFFu32).to_u8() }
+
+@overflow(wrap)
+priv fn mt_px_b(px: u32) -> u8 { ((px >> 16u32) & 0xFFu32).to_u8() }
+
+@overflow(wrap)
+priv fn mt_px_a(px: u32) -> u8 { ((px >> 24u32) & 0xFFu32).to_u8() }
+
+@overflow(wrap)
+priv fn mt_gradient_pixels(w: u32, h: u32) -> Vec<u32> {
+    let total: u64 = w.to_u64() * h.to_u64()
+    let out = Vec.with_capacity<u32>(total)
+    let i: u64 = 0
+    while i < total {
+        out.push(0xFF000000u32 | (i & 0x00FFFFFFu64).to_u32())
+        i = i + 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// PNG encoder tests
+// ---------------------------------------------------------------------------
+
+test "png: 8-byte signature, IHDR fields and CRC32 for encode_png_u32" {
+    let pixels: Vec<u32> = [0xFF112233u32, 0xFF445566u32]
+    let png = encode_png_u32(2u32, 1u32, pixels.view_of())
+    let b = png.view_of()
+    assert mt_png_sig(b)
+    assert b[0] == 0x89u8 && b[1] == 0x50u8 && b[2] == 0x4Eu8 && b[3] == 0x47u8
+    assert b[4] == 0x0Du8 && b[5] == 0x0Au8 && b[6] == 0x1Au8 && b[7] == 0x0Au8
+    // IHDR chunk: length 13, type, 13 data bytes, CRC32 over type+data.
+    assert mt_u32_be(b, 8u64) == 13u32
+    assert b[12] == 0x49u8 && b[13] == 0x48u8 && b[14] == 0x44u8 && b[15] == 0x52u8
+    assert mt_u32_be(b, 16u64) == 2u32
+    assert mt_u32_be(b, 20u64) == 1u32
+    assert b[24] == 8u8
+    assert b[25] == 6u8
+    assert b[26] == 0u8
+    assert b[27] == 0u8
+    assert b[28] == 0u8
+    let ihdr_crc: u32 = mt_u32_be(b, 29u64)
+    assert ihdr_crc == mt_crc32_range(b, 12u64, 29u64)
+    // Cross-check the bitwise CRC helper against the standard CRC-32 check value.
+    let check_bytes = std.bytes.of_str("123456789")
+    assert mt_crc32(check_bytes.view_of()) == 0xCBF43926u32
+    assert std.hash.crc32(check_bytes.view_of()) == 0xCBF43926u32
+    // Layout: 8 sig + 25 IHDR + IDAT + 12 IEND.
+    assert mt_idat_ok(b)
+}
+
+test "png: encode_png_u32 unpacks 0xAABBGGRR into RGBA with filter-0 scanlines" {
+    // 0xFF112233: A=FF, B=11, G=22, R=33 -> RGBA [33, 22, 11, FF].
+    // 0xFF445566: A=FF, B=44, G=55, R=66 -> RGBA [66, 55, 44, FF].
+    let pixels: Vec<u32> = [0xFF112233u32, 0xFF445566u32]
+    let png = encode_png_u32(2u32, 1u32, pixels.view_of())
+    let b = png.view_of()
+    assert mt_idat_ok(b)
+    let idat = mt_idat_bytes(b)
+    let .Some(raw) = mt_inflate(idat.view_of()) else { assert false; return }
+    let expected: Vec<u8> = [0u8, 0x33u8, 0x22u8, 0x11u8, 0xFFu8, 0x66u8, 0x55u8, 0x44u8, 0xFFu8]
+    assert raw.len() == 9u64
+    assert raw[0] == 0u8
+    assert raw == expected
+}
+
+test "png: encode_png_rgba preserves straight RGBA bytes and per-pixel alpha" {
+    let rgba: Vec<u8> = [
+        10u8, 20u8, 30u8, 255u8, 40u8, 50u8, 60u8, 128u8,
+        70u8, 80u8, 90u8, 0u8, 100u8, 110u8, 120u8, 255u8,
+    ]
+    let png = encode_png_rgba(2u32, 2u32, rgba.view_of())
+    assert mt_ihdr_ok(png.view_of(), 2u32, 2u32)
+    assert mt_idat_ok(png.view_of())
+    let idat = mt_idat_bytes(png.view_of())
+    let .Some(raw) = mt_inflate(idat.view_of()) else { assert false; return }
+    let expected: Vec<u8> = [
+        0u8, 10u8, 20u8, 30u8, 255u8, 40u8, 50u8, 60u8, 128u8,
+        0u8, 70u8, 80u8, 90u8, 0u8, 100u8, 110u8, 120u8, 255u8,
+    ]
+    assert raw.len() == 18u64
+    assert raw[0] == 0u8 && raw[9] == 0u8
+    assert raw == expected
+}
+
+test "png: IEND chunk bytes and CRC are exact (0xAE426082)" {
+    let pixels: Vec<u32> = [0xFFFFFFFFu32]
+    let png = encode_png_u32(1u32, 1u32, pixels.view_of())
+    assert mt_iend_ok(png.view_of())
+    let b = png.view_of()
+    let n: u64 = b.len()
+    let iend: Vec<u8> = [0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x49u8, 0x45u8, 0x4Eu8, 0x44u8, 0xAEu8, 0x42u8, 0x60u8, 0x82u8]
+    let tail = mt_copy_range(b, n - 12u64, n)
+    assert tail == iend
+    assert mt_u32_be(b, n - 4u64) == 0xAE426082u32
+    assert mt_u32_be(b, n - 12u64) == 0u32
+}
+
+test "png: dimensions 160x144, 128x192 and 256x256 round-trip scanlines" {
+    // 160x144 (frame buffer)
+    let p160 = mt_gradient_pixels(160u32, 144u32)
+    let png160 = encode_png_u32(160u32, 144u32, p160.view_of())
+    assert mt_ihdr_ok(png160.view_of(), 160u32, 144u32)
+    assert mt_iend_ok(png160.view_of())
+    assert mt_idat_ok(png160.view_of())
+    let id160 = mt_idat_bytes(png160.view_of())
+    let .Some(raw160) = mt_inflate(id160.view_of()) else { assert false; return }
+    assert raw160.len() == 144u64 * 641u64
+    for y in 0..144u64 {
+        assert raw160[y * 641u64] == 0u8
+    }
+    assert raw160[1] == mt_px_r(0xFF000000u32) && raw160[2] == mt_px_g(0xFF000000u32)
+    assert raw160[3] == mt_px_b(0xFF000000u32) && raw160[4] == mt_px_a(0xFF000000u32)
+    // Last pixel of the gradient: index 160*144-1 = 23039 = 0x0059FF.
+    let last160: u32 = 0xFF000000u32 | 0x0059FFu32
+    let last_off160: u64 = 1u64 + (144u64 - 1u64) * 641u64 + (160u64 - 1u64) * 4u64
+    assert raw160[last_off160] == mt_px_r(last160) && raw160[last_off160 + 1u64] == mt_px_g(last160)
+    assert raw160[last_off160 + 2u64] == mt_px_b(last160) && raw160[last_off160 + 3u64] == mt_px_a(last160)
+
+    // 128x192 (VRAM tiles)
+    let p128 = mt_gradient_pixels(128u32, 192u32)
+    let png128 = encode_png_u32(128u32, 192u32, p128.view_of())
+    assert mt_ihdr_ok(png128.view_of(), 128u32, 192u32)
+    assert mt_iend_ok(png128.view_of())
+    let id128 = mt_idat_bytes(png128.view_of())
+    let .Some(raw128) = mt_inflate(id128.view_of()) else { assert false; return }
+    assert raw128.len() == 192u64 * 513u64
+    for y in 0..192u64 {
+        assert raw128[y * 513u64] == 0u8
+    }
+
+    // 256x256 (tilemap)
+    let p256 = mt_gradient_pixels(256u32, 256u32)
+    let png256 = encode_png_u32(256u32, 256u32, p256.view_of())
+    assert mt_ihdr_ok(png256.view_of(), 256u32, 256u32)
+    assert mt_iend_ok(png256.view_of())
+    let id256 = mt_idat_bytes(png256.view_of())
+    let .Some(raw256) = mt_inflate(id256.view_of()) else { assert false; return }
+    assert raw256.len() == 256u64 * 1025u64
+    for y in 0..256u64 {
+        assert raw256[y * 1025u64] == 0u8
+    }
+}
+
+test "png: short rgba buffer pads missing bytes and alpha without trapping" {
+    // Only first pixel present: remaining pixels are opaque black (0,0,0,255).
+    let short_rgba: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    let png = encode_png_rgba(2u32, 2u32, short_rgba.view_of())
+    assert mt_ihdr_ok(png.view_of(), 2u32, 2u32)
+    let idat = mt_idat_bytes(png.view_of())
+    let .Some(raw) = mt_inflate(idat.view_of()) else { assert false; return }
+    let expected: Vec<u8> = [
+        0u8, 1u8, 2u8, 3u8, 4u8, 0u8, 0u8, 0u8, 255u8,
+        0u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8,
+    ]
+    assert raw == expected
+
+    // Partial pixel: missing g/b are 0, missing alpha defaults to 0xFF.
+    let partial: Vec<u8> = [9u8, 8u8]
+    let png2 = encode_png_rgba(1u32, 1u32, partial.view_of())
+    let idat2 = mt_idat_bytes(png2.view_of())
+    let .Some(raw2) = mt_inflate(idat2.view_of()) else { assert false; return }
+    let expected2: Vec<u8> = [0u8, 9u8, 8u8, 0u8, 255u8]
+    assert raw2 == expected2
+
+    // Completely empty rgba buffer -> all pixels opaque black.
+    let empty_rgba: Vec<u8> = []
+    let png3 = encode_png_rgba(1u32, 1u32, empty_rgba.view_of())
+    let idat3 = mt_idat_bytes(png3.view_of())
+    let .Some(raw3) = mt_inflate(idat3.view_of()) else { assert false; return }
+    let expected3: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 255u8]
+    assert raw3 == expected3
+}
+
+test "png: short u32 pixel buffer pads missing pixels with opaque black" {
+    let one: Vec<u32> = [0x11223344u32]
+    let png = encode_png_u32(2u32, 1u32, one.view_of())
+    assert mt_ihdr_ok(png.view_of(), 2u32, 1u32)
+    let idat = mt_idat_bytes(png.view_of())
+    let .Some(raw) = mt_inflate(idat.view_of()) else { assert false; return }
+    // 0x11223344 -> R=0x44, G=0x33, B=0x22, A=0x11; missing pixel = (0,0,0,255).
+    let expected: Vec<u8> = [0u8, 0x44u8, 0x33u8, 0x22u8, 0x11u8, 0u8, 0u8, 0u8, 255u8]
+    assert raw == expected
+
+    let empty: Vec<u32> = []
+    let png2 = encode_png_u32(1u32, 1u32, empty.view_of())
+    let idat2 = mt_idat_bytes(png2.view_of())
+    let .Some(raw2) = mt_inflate(idat2.view_of()) else { assert false; return }
+    let expected2: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 255u8]
+    assert raw2 == expected2
+}
+
+test "png: write_png_u32 writes encoded bytes through MemFs" {
+    provide { std.sys.MemFs } {
+        let pixels: Vec<u32> = [0xFF112233u32, 0xFF445566u32]
+        let expected = encode_png_u32(2u32, 1u32, pixels.view_of())
+        try { std.sys.Fs.make_dir_all("/pngtest")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        try { write_png_u32("/pngtest/out.png", 2u32, 1u32, pixels.view_of())? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let wrote: bool = try { std.sys.Fs.exists("/pngtest/out.png")? } catch { std.sys.IoError { .. } => false }
+        assert wrote
+        let got: Vec<u8> = try { std.sys.Fs.read("/pngtest/out.png")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        assert got == expected
+        assert mt_png_sig(got.view_of())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WAV encoder tests
+// ---------------------------------------------------------------------------
+
+test "wav: 44-byte header layout for stereo 44100 PCM16" {
+    let samples: Vec<i16> = [0i16, 1i16, -1i16, 32767i16, -32768i16]
+    let wav = encode_wav_stereo_44100(samples.view_of())
+    let b = wav.view_of()
+    assert WAV_DEFAULT_SAMPLE_RATE == 44100u32
+    assert WAV_STEREO_CHANNELS == 2u16
+    assert wav.len() == 44u64 + 10u64
+    assert b[0] == 0x52u8 && b[1] == 0x49u8 && b[2] == 0x46u8 && b[3] == 0x46u8
+    assert mt_u32_le(b, 4u64) == 46u32
+    assert b[8] == 0x57u8 && b[9] == 0x41u8 && b[10] == 0x56u8 && b[11] == 0x45u8
+    assert b[12] == 0x66u8 && b[13] == 0x6Du8 && b[14] == 0x74u8 && b[15] == 0x20u8
+    assert mt_u32_le(b, 16u64) == 16u32
+    assert mt_u16_le(b, 20u64) == 1u16
+    assert mt_u16_le(b, 22u64) == 2u16
+    assert mt_u32_le(b, 24u64) == 44100u32
+    assert mt_u32_le(b, 28u64) == 176400u32
+    assert mt_u16_le(b, 32u64) == 4u16
+    assert mt_u16_le(b, 34u64) == 16u16
+    assert b[36] == 0x64u8 && b[37] == 0x61u8 && b[38] == 0x74u8 && b[39] == 0x61u8
+    assert mt_u32_le(b, 40u64) == 10u32
+}
+
+test "wav: i16 samples are little-endian with two's complement extremes" {
+    let samples: Vec<i16> = [0i16, 1i16, -1i16, 32767i16, -32768i16]
+    let wav = encode_wav_stereo_44100(samples.view_of())
+    let b = wav.view_of()
+    // 0 -> 00 00, 1 -> 01 00, -1 -> FF FF, 32767 -> FF 7F, -32768 -> 00 80
+    let expected: Vec<u8> = [0x00u8, 0x00u8, 0x01u8, 0x00u8, 0xFFu8, 0xFFu8, 0xFFu8, 0x7Fu8, 0x00u8, 0x80u8]
+    let data = mt_copy_range(b, 44u64, wav.len())
+    assert data == expected
+    assert mt_u16_le(b, 44u64) == 0u16
+    assert mt_u16_le(b, 46u64) == 1u16
+    assert mt_u16_le(b, 48u64) == 65535u16
+    assert mt_u16_le(b, 50u64) == 32767u16
+    assert mt_u16_le(b, 52u64) == 32768u16
+
+    // Interleaved stereo ordering: L=+100 (64 00), R=-200 (38 FF).
+    let stereo: Vec<i16> = [100i16, -200i16]
+    let wav2 = encode_wav_stereo_44100(stereo.view_of())
+    let b2 = wav2.view_of()
+    assert b2.len() == 48u64
+    let expected2: Vec<u8> = [0x64u8, 0x00u8, 0x38u8, 0xFFu8]
+    assert mt_copy_range(b2, 44u64, 48u64) == expected2
+    assert mt_u32_le(b2, 40u64) == 4u32
+    assert mt_u32_le(b2, 4u64) == 40u32
+}
+
+test "wav: empty sample list produces only the 44-byte header" {
+    let empty: Vec<i16> = []
+    let wav = encode_wav_stereo_44100(empty.view_of())
+    let b = wav.view_of()
+    assert wav.len() == 44u64
+    assert b[0] == 0x52u8 && b[1] == 0x49u8 && b[2] == 0x46u8 && b[3] == 0x46u8
+    assert mt_u32_le(b, 4u64) == 36u32
+    assert b[8] == 0x57u8 && b[9] == 0x41u8 && b[10] == 0x56u8 && b[11] == 0x45u8
+    assert mt_u32_le(b, 16u64) == 16u32
+    assert mt_u16_le(b, 20u64) == 1u16
+    assert mt_u16_le(b, 22u64) == 2u16
+    assert mt_u32_le(b, 24u64) == 44100u32
+    assert mt_u32_le(b, 28u64) == 176400u32
+    assert mt_u16_le(b, 32u64) == 4u16
+    assert mt_u16_le(b, 34u64) == 16u16
+    assert mt_u32_le(b, 40u64) == 0u32
+}
+
+test "wav: encode_wav_pcm16 honors custom sample rate and channels" {
+    let samples: Vec<i16> = [1i16, -1i16]
+    let mono = encode_wav_pcm16(samples.view_of(), 22050u32, 1u16)
+    let b = mono.view_of()
+    assert mono.len() == 48u64
+    // byte_rate = 22050 * 1 * 2 = 44100, block_align = 2.
+    assert mt_u32_le(b, 24u64) == 22050u32
+    assert mt_u32_le(b, 28u64) == 44100u32
+    assert mt_u16_le(b, 22u64) == 1u16
+    assert mt_u16_le(b, 32u64) == 2u16
+    assert mt_u32_le(b, 40u64) == 4u32
+    let data: Vec<u8> = [0x01u8, 0x00u8, 0xFFu8, 0xFFu8]
+    assert mt_copy_range(b, 44u64, 48u64) == data
+
+    // Stereo 44100 wrapper must match the generic encoder byte for byte.
+    let stereo = encode_wav_pcm16(samples.view_of(), 44100u32, 2u16)
+    let wrapped = encode_wav_stereo_44100(samples.view_of())
+    assert stereo == wrapped
+}
+
+test "wav: write_wav_stereo_44100 writes exact bytes through MemFs" {
+    provide { std.sys.MemFs } {
+        let samples: Vec<i16> = [0i16, 1i16, -1i16, 32767i16, -32768i16]
+        let expected = encode_wav_stereo_44100(samples.view_of())
+        try { std.sys.Fs.make_dir_all("/wavtest")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        try { write_wav_stereo_44100("/wavtest/out.wav", samples.view_of())? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let wrote: bool = try { std.sys.Fs.exists("/wavtest/out.wav")? } catch { std.sys.IoError { .. } => false }
+        assert wrote
+        let got: Vec<u8> = try { std.sys.Fs.read("/wavtest/out.wav")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        assert got == expected
+        assert got.len() == 54u64
+        // Empty write also yields a valid 44-byte header only.
+        let empty: Vec<i16> = []
+        try { write_wav_stereo_44100("/wavtest/empty.wav", empty.view_of())? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let got_empty: Vec<u8> = try { std.sys.Fs.read("/wavtest/empty.wav")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        assert got_empty.len() == 44u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Protocol / runner tests
+// ---------------------------------------------------------------------------
+
+priv fn pt_serial(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+/// Builds a Blargg SRAM protocol buffer: flag, DE B0 61 signature, text, NUL.
+priv fn pt_sram(flag: u8, text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(5u64 + text.len())
+    out.push_byte(flag)
+    out.push_byte(0xDEu8)
+    out.push_byte(0xB0u8)
+    out.push_byte(0x61u8)
+    out.push_str(text)
+    out.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Minimal 32KB ROM-only DMG cartridge image (NOP; JP 0x0150).
+priv fn cli_test_rom() -> Vec<u8> {
+    let zeros = std.bytes.Bytes.zeroed(32768u64)
+    let rom: Vec<u8> = std.bytes.Bytes.into_vec(move zeros)
+    rom[0x100] = 0x00u8
+    rom[0x101] = 0xC3u8
+    rom[0x102] = 0x50u8
+    rom[0x103] = 0x01u8
+    rom[0x147] = 0x00u8
+    rom[0x148] = 0x00u8
+    rom[0x149] = 0x00u8
+    rom[0x150] = 0x18u8
+    rom[0x151] = 0xFEu8
+    rom
+}
+
+test "runner: check_blargg_serial matches complete and trailing Passed/Failed lines (fail-dominant)" {
+    // Partial word must not match.
+    let partial = pt_serial("Pass")
+    assert check_blargg_serial(partial.view_of(), partial.len()) is .None
+    let partial_fail = pt_serial("Fail")
+    assert check_blargg_serial(partial_fail.view_of(), partial_fail.len()) is .None
+
+    // Real Blargg serial ROMs emit "\nPassed" with NO trailing newline!
+    let trailing_pass = pt_serial("01-special\n\nPassed")
+    let r_trail = check_blargg_serial(trailing_pass.view_of(), trailing_pass.len())
+    let .Some(trail_outcome) = r_trail else { assert false; return }
+    assert trail_outcome.status == STATUS_PASS
+    assert trail_outcome.detail == "01-special\n\nPassed"
+
+    let complete = pt_serial("01-special\n\nPassed\n")
+    let r_complete = check_blargg_serial(complete.view_of(), complete.len())
+    let .Some(pass_outcome) = r_complete else { assert false; return }
+    assert pass_outcome.status == STATUS_PASS
+    assert pass_outcome.detail == "01-special\n\nPassed"
+    assert pass_outcome.frames == 0u64
+    assert pass_outcome.regs_dump == ""
+
+    let all = pt_serial("Passed all tests\n")
+    let r_all = check_blargg_serial(all.view_of(), all.len())
+    let .Some(all_outcome) = r_all else { assert false; return }
+    assert all_outcome.status == STATUS_PASS
+    assert all_outcome.detail == "Passed all tests"
+
+    let failed = pt_serial("Failed #2\n")
+    let r_failed = check_blargg_serial(failed.view_of(), failed.len())
+    let .Some(fail_outcome) = r_failed else { assert false; return }
+    assert fail_outcome.status == STATUS_FAIL
+    assert fail_outcome.detail == "Failed #2"
+
+    // Fail-dominant across multiple lines and mixed text.
+    let pass_then_fail = pt_serial("Passed\nFailed #2\n")
+    let .Some(pf_out) = check_blargg_serial(pass_then_fail.view_of(), pass_then_fail.len()) else { assert false; return }
+    assert pf_out.status == STATUS_FAIL
+
+    let mixed_line = pt_serial("Failed: expected Passed\n")
+    let .Some(ml_out) = check_blargg_serial(mixed_line.view_of(), mixed_line.len()) else { assert false; return }
+    assert ml_out.status == STATUS_FAIL
+
+    let empty = pt_serial("")
+    assert check_blargg_serial(empty.view_of(), 0u64) is .None
+
+    let unrelated = pt_serial("01-special\n\nrunning...\n")
+    assert check_blargg_serial(unrelated.view_of(), unrelated.len()) is .None
+
+    // `len` clamps inspection: truncated before full "Passed" word must not match.
+    let full = pt_serial("Passed\n")
+    assert check_blargg_serial(full.view_of(), 5u64) is .None
+    assert (check_blargg_serial(full.view_of(), 6u64)) is .Some(_)
+    assert (check_blargg_serial(full.view_of(), 7u64)) is .Some(_)
+    // Oversized len is clamped to buf.len().
+    assert (check_blargg_serial(full.view_of(), 100u64)) is .Some(_)
+
+    // CR-terminated complete line is accepted.
+    let cr = pt_serial("Passed\r")
+    let r_cr = check_blargg_serial(cr.view_of(), cr.len())
+    let .Some(cr_outcome) = r_cr else { assert false; return }
+    assert cr_outcome.status == STATUS_PASS && cr_outcome.detail == "Passed"
+    // NUL bytes are dropped from the cleaned detail text.
+    let with_nul = pt_serial("Passed\0\n")
+    let r_nul = check_blargg_serial(with_nul.view_of(), with_nul.len())
+    let .Some(nul_outcome) = r_nul else { assert false; return }
+    assert nul_outcome.status == STATUS_PASS && nul_outcome.detail == "Passed"
+}
+
+test "runner: check_blargg_sram decodes signature, running, pass and fail flags" {
+    // Missing signature.
+    let no_sig = pt_serial("01-read_timing\n\nPassed\n")
+    assert check_blargg_sram(no_sig.view_of()) is .None
+    let wrong_sig: Vec<u8> = [0x00u8, 0xDEu8, 0xB0u8, 0x60u8, 0x50u8, 0x00u8]
+    assert check_blargg_sram(wrong_sig.view_of()) is .None
+    let too_short: Vec<u8> = [0x00u8, 0xDEu8, 0xB0u8]
+    assert check_blargg_sram(too_short.view_of()) is .None
+
+    // 0x80 status = still running (even if text mentions Passed).
+    let running = pt_sram(0x80u8, "Passed\n")
+    assert check_blargg_sram(running.view_of()) is .None
+
+    // 0x00 = passed, with trimmed NUL-terminated text.
+    let passed = pt_sram(0x00u8, "01-read_timing\n\nPassed\n")
+    let r_pass = check_blargg_sram(passed.view_of())
+    let .Some(pass_outcome) = r_pass else { assert false; return }
+    assert pass_outcome.status == STATUS_PASS
+    assert pass_outcome.detail == "01-read_timing\n\nPassed"
+    assert pass_outcome.frames == 0u64
+    assert pass_outcome.regs_dump == ""
+
+    // Signature with 0x00 status and no text is still a pass with empty detail.
+    let pass_empty: Vec<u8> = [0x00u8, 0xDEu8, 0xB0u8, 0x61u8]
+    let r_pass_empty = check_blargg_sram(pass_empty.view_of())
+    let .Some(empty_outcome) = r_pass_empty else { assert false; return }
+    assert empty_outcome.status == STATUS_PASS && empty_outcome.detail == ""
+
+    // 0x01 = failed, with extracted text.
+    let failed = pt_sram(0x01u8, "Failed #4\n")
+    let r_fail = check_blargg_sram(failed.view_of())
+    let .Some(fail_outcome) = r_fail else { assert false; return }
+    assert fail_outcome.status == STATUS_FAIL
+    assert fail_outcome.detail == "Failed #4"
+
+    // Any nonzero flag other than 0x80 maps to fail.
+    let other = pt_sram(0xFFu8, "boom")
+    let r_other = check_blargg_sram(other.view_of())
+    let .Some(other_outcome) = r_other else { assert false; return }
+    assert other_outcome.status == STATUS_FAIL
+
+    // Empty SRAM is not a result.
+    let empty: Vec<u8> = []
+    assert check_blargg_sram(empty.view_of()) is .None
+}
+
+test "runner: parse_script and script_buttons_at respect frame boundaries" {
+    let segs = try {
+        parse_script("250:0,10:start,160:0,10:a+up,5:B+SELECT+RIGHT")?
+    } catch {
+        CliError { .. } => { assert false; return },
+    }
+    assert segs.len() == 5u64
+    assert segs[0].frames == 250u64 && segs[0].buttons == 0u8
+    assert segs[1].frames == 10u64 && segs[1].buttons == gb_core.BTN_START
+    assert segs[2].frames == 160u64 && segs[2].buttons == 0u8
+    assert segs[3].frames == 10u64 && segs[3].buttons == (gb_core.BTN_A | gb_core.BTN_UP)
+    assert segs[4].frames == 5u64 && segs[4].buttons == (gb_core.BTN_B | gb_core.BTN_SELECT | gb_core.BTN_RIGHT)
+
+    assert script_buttons_at(segs.view_of(), 0u64) == 0u8
+    assert script_buttons_at(segs.view_of(), 249u64) == 0u8
+    assert script_buttons_at(segs.view_of(), 250u64) == gb_core.BTN_START
+    assert script_buttons_at(segs.view_of(), 259u64) == gb_core.BTN_START
+    assert script_buttons_at(segs.view_of(), 260u64) == 0u8
+    assert script_buttons_at(segs.view_of(), 419u64) == 0u8
+    assert script_buttons_at(segs.view_of(), 420u64) == (gb_core.BTN_A | gb_core.BTN_UP)
+    assert script_buttons_at(segs.view_of(), 429u64) == (gb_core.BTN_A | gb_core.BTN_UP)
+    assert script_buttons_at(segs.view_of(), 430u64) == (gb_core.BTN_B | gb_core.BTN_SELECT | gb_core.BTN_RIGHT)
+    assert script_buttons_at(segs.view_of(), 434u64) == (gb_core.BTN_B | gb_core.BTN_SELECT | gb_core.BTN_RIGHT)
+    assert script_buttons_at(segs.view_of(), 435u64) == 0u8
+    assert script_buttons_at(segs.view_of(), 10000u64) == 0u8
+}
+
+test "runner: parse_script handles empty input, mixed case names and invalid syntax" {
+    let empty = try {
+        parse_script("")?
+    } catch {
+        CliError { .. } => { assert false; return },
+    }
+    assert empty.len() == 0u64
+    assert script_buttons_at(empty.view_of(), 0u64) == 0u8
+    assert script_buttons_at(empty.view_of(), 42u64) == 0u8
+
+    let mixed = try {
+        parse_script("1:A+UP,2:None,3:b+Left+DOWN+RIGHT,4:select+start")?
+    } catch {
+        CliError { .. } => { assert false; return },
+    }
+    assert mixed.len() == 4u64
+    assert mixed[0].buttons == (gb_core.BTN_A | gb_core.BTN_UP)
+    assert mixed[1].buttons == 0u8
+    assert mixed[2].buttons == (gb_core.BTN_B | gb_core.BTN_LEFT | gb_core.BTN_DOWN | gb_core.BTN_RIGHT)
+    assert mixed[3].buttons == (gb_core.BTN_SELECT | gb_core.BTN_START)
+    assert script_buttons_at(mixed.view_of(), 0u64) == (gb_core.BTN_A | gb_core.BTN_UP)
+    assert script_buttons_at(mixed.view_of(), 1u64) == 0u8
+    assert script_buttons_at(mixed.view_of(), 3u64) == (gb_core.BTN_B | gb_core.BTN_LEFT | gb_core.BTN_DOWN | gb_core.BTN_RIGHT)
+
+    // Invalid syntax must fail with CliError.
+    assert (try parse_script("bad")) is .Err(_)
+    assert (try parse_script("10:")) is .Err(_)
+    assert (try parse_script(":start")) is .Err(_)
+    assert (try parse_script("x:start")) is .Err(_)
+    assert (try parse_script("10:start+foo")) is .Err(_)
+    assert (try parse_script("10:start:5")) is .Err(_)
+    assert (try parse_script("10:left+")) is .Err(_)
+}
+
+test "runner: parse_model_sel maps selectors and rejects unknown names" {
+    let auto = try { parse_model_sel("auto")? } catch { CliError { .. } => { assert false; return } }
+    assert auto == MODEL_SEL_AUTO
+    let dmg = try { parse_model_sel("dmg")? } catch { CliError { .. } => { assert false; return } }
+    assert dmg == MODEL_SEL_DMG
+    let cgb = try { parse_model_sel("cgb")? } catch { CliError { .. } => { assert false; return } }
+    assert cgb == MODEL_SEL_CGB
+    let cgb_dmg = try { parse_model_sel("cgb-dmg")? } catch { CliError { .. } => { assert false; return } }
+    assert cgb_dmg == MODEL_SEL_CGB_DMG
+    assert (try parse_model_sel("gba")) is .Err(_)
+    assert (try parse_model_sel("")) is .Err(_)
+    assert (try parse_model_sel("cgb_dmg")) is .Err(_)
+}
+
+test "runner: parse_color_mode maps all four modes and rejects unknown names" {
+    let raw = try { parse_color_mode("raw")? } catch { CliError { .. } => { assert false; return } }
+    assert raw == gb_core.COLOR_RAW
+    let uvc = try { parse_color_mode("uvc")? } catch { CliError { .. } => { assert false; return } }
+    assert uvc == gb_core.COLOR_CHROMATIC_UVC
+    let lcd = try { parse_color_mode("lcd")? } catch { CliError { .. } => { assert false; return } }
+    assert lcd == gb_core.COLOR_CHROMATIC_LCD
+    let dmg = try { parse_color_mode("dmg")? } catch { CliError { .. } => { assert false; return } }
+    assert dmg == gb_core.COLOR_DMG_CLASSIC
+    assert (try parse_color_mode("rgb")) is .Err(_)
+    assert (try parse_color_mode("")) is .Err(_)
+}
+
+test "runner: parse_suite_kind maps blargg and mooneye and rejects others" {
+    let blargg = try { parse_suite_kind("blargg")? } catch { CliError { .. } => { assert false; return } }
+    assert blargg == SUITE_BLARGG
+    let mooneye = try { parse_suite_kind("mooneye")? } catch { CliError { .. } => { assert false; return } }
+    assert mooneye == SUITE_MOONEYE
+    assert (try parse_suite_kind("acid2")) is .Err(_)
+    assert (try parse_suite_kind("")) is .Err(_)
+}
+
+test "runner: make_emulator selects requested hardware model" {
+    let rom = cli_test_rom()
+    let gb_auto = make_emulator(rom.view_of(), MODEL_SEL_AUTO)
+    assert gb_auto.regs.bus.model == gb_core.HwModel(gb_core.MODEL_DMG)
+    assert gb_auto.regs.cpu.a == 0x01u8
+    assert gb_auto.regs.cpu.sp == 0xFFFEu16
+    let gb_cgb = make_emulator(rom.view_of(), MODEL_SEL_CGB)
+    assert gb_cgb.regs.bus.model == gb_core.HwModel(gb_core.MODEL_CGB)
+    assert gb_cgb.regs.cpu.a == 0x11u8
+    assert gb_cgb.regs.cpu.pc == 0x0100u16
+    let gb_cgb_dmg = make_emulator(rom.view_of(), MODEL_SEL_CGB_DMG)
+    assert gb_cgb_dmg.regs.bus.model == gb_core.HwModel(gb_core.MODEL_CGB_DMG)
+    let gb_dmg = make_emulator(rom.view_of(), MODEL_SEL_DMG)
+    assert gb_dmg.regs.bus.model == gb_core.HwModel(gb_core.MODEL_DMG)
+}
+
+test "runner: format_hex_u8 and format_hex_u16 emit uppercase fixed-width hex" {
+    assert format_hex_u8(0u8) == "00"
+    assert format_hex_u8(0x0Au8) == "0A"
+    assert format_hex_u8(0x10u8) == "10"
+    assert format_hex_u8(0x9Fu8) == "9F"
+    assert format_hex_u8(0xFFu8) == "FF"
+    assert format_hex_u16(0u16) == "0000"
+    assert format_hex_u16(0x0001u16) == "0001"
+    assert format_hex_u16(0x1234u16) == "1234"
+    assert format_hex_u16(0xABCDu16) == "ABCD"
+    assert format_hex_u16(0xFFFFu16) == "FFFF"
+    assert format_hex_u8(0u8).len() == 2u64
+    assert format_hex_u16(0u16).len() == 4u64
+}
+
+test "runner: format_cpu_regs renders post-boot registers and flag characters" {
+    let rom = cli_test_rom()
+    let gb = make_emulator(rom.view_of(), MODEL_SEL_AUTO)
+    let post = format_cpu_regs(gb.regs.cpu)
+    assert post == "AF=01B0 BC=0013 DE=00D8 HL=014D SP=FFFE PC=0100 [Z-HC]"
+    gb.regs.cpu.a = 0x12u8
+    gb.regs.cpu.f = 0x50u8
+    gb.regs.cpu.sp = 0x1234u16
+    gb.regs.cpu.pc = 0xC0DEu16
+    assert format_cpu_regs(gb.regs.cpu) == "AF=1250 BC=0013 DE=00D8 HL=014D SP=1234 PC=C0DE [-N-C]"
+    gb.regs.cpu.f = 0x80u8
+    assert format_cpu_regs(gb.regs.cpu) == "AF=1280 BC=0013 DE=00D8 HL=014D SP=1234 PC=C0DE [Z---]"
+    gb.regs.cpu.f = 0x20u8
+    assert format_cpu_regs(gb.regs.cpu) == "AF=1220 BC=0013 DE=00D8 HL=014D SP=1234 PC=C0DE [--H-]"
+    gb.regs.cpu.f = 0x10u8
+    assert format_cpu_regs(gb.regs.cpu) == "AF=1210 BC=0013 DE=00D8 HL=014D SP=1234 PC=C0DE [---C]"
+    gb.regs.cpu.f = 0x00u8
+    assert format_cpu_regs(gb.regs.cpu) == "AF=1200 BC=0013 DE=00D8 HL=014D SP=1234 PC=C0DE [----]"
+}
+
+test "runner: run_blargg_bytes hits max_frames and returns TIMEOUT with serial/SRAM detail" {
+    let rom = cli_test_rom()
+    let outcome = run_blargg_bytes(rom.view_of(), MODEL_SEL_AUTO, 2u64)
+    assert outcome.status == STATUS_TIMEOUT
+    assert outcome.frames == 2u64
+    assert outcome.detail == "serial=[] sram=[]"
+    assert outcome.regs_dump.starts_with("AF=")
+    assert outcome.regs_dump.contains(" SP=FFFE PC=")
+}
+
+test "runner: run_mooneye_bytes hits max_frames and returns TIMEOUT with register dump" {
+    let rom = cli_test_rom()
+    let outcome = run_mooneye_bytes(rom.view_of(), MODEL_SEL_AUTO, 2u64)
+    assert outcome.status == STATUS_TIMEOUT
+    assert outcome.frames == 2u64
+    assert outcome.detail == ""
+    assert outcome.regs_dump.starts_with("AF=")
+    assert outcome.regs_dump.contains(" SP=FFFE PC=")
+}
+
+test "runner: run_acid2_bytes produces a valid 160x144 PNG after max_frames plus settle frame" {
+    let rom = cli_test_rom()
+    let (png, frames, hit) = run_acid2_bytes(rom.view_of(), MODEL_SEL_AUTO, 2u64)
+    assert !hit
+    assert frames == 3u64
+    assert mt_ihdr_ok(png.view_of(), 160u32, 144u32)
+    assert mt_iend_ok(png.view_of())
+    assert mt_idat_ok(png.view_of())
+    let idat = mt_idat_bytes(png.view_of())
+    let .Some(raw) = mt_inflate(idat.view_of()) else { assert false; return }
+    assert raw.len() == 144u64 * 641u64
+}
+
+// ---------------------------------------------------------------------------
+// Suite and CLI tests
+// ---------------------------------------------------------------------------
+
+test "suite: discover_roms finds nested .gb/.gbc files only, sorted" {
+    provide { std.sys.MemFs } {
+        try { std.sys.Fs.make_dir_all("/discover/roms/sub/deeper")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        try { std.sys.Fs.make_dir_all("/discover/empty")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let data = std.bytes.of_str("x")
+        try {
+            std.sys.Fs.write("/discover/roms/a.gb", data)?
+            std.sys.Fs.write("/discover/roms/b.txt", data)?
+            std.sys.Fs.write("/discover/roms/c.gbc", data)?
+            std.sys.Fs.write("/discover/roms/sub/d.gb", data)?
+            std.sys.Fs.write("/discover/roms/sub/e.bin", data)?
+            std.sys.Fs.write("/discover/roms/sub/deeper/f.gb", data)?
+            std.sys.Fs.write("/discover/roms/sub/deeper/g.GB", data)?
+            std.sys.Fs.write("/discover/roms/sub/deeper/h.GBC", data)?
+        } catch { std.sys.IoError { .. } => { assert false; return } }
+        let roms = try { discover_roms("/discover/roms")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        assert roms.len() == 6u64
+        assert roms[0] == "/discover/roms/a.gb"
+        assert roms[1] == "/discover/roms/c.gbc"
+        assert roms[2] == "/discover/roms/sub/d.gb"
+        assert roms[3] == "/discover/roms/sub/deeper/f.gb"
+        assert roms[4] == "/discover/roms/sub/deeper/g.GB"
+        assert roms[5] == "/discover/roms/sub/deeper/h.GBC"
+        // Empty directory yields no ROMs.
+        let none = try { discover_roms("/discover/empty")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        assert none.len() == 0u64
+        // Missing directory fails.
+        assert (try discover_roms("/discover/missing")) is .Err(_)
+    }
+}
+
+test "suite: run_suite_jobs aggregates sequential deterministic job results" {
+    provide { std.tasks.PoolTasks } {
+        let rom = cli_test_rom()
+        let jobs: Vec<SuiteJob> = []
+        jobs.push(SuiteJob { path: "/roms/a.gb", rom: rom.clone(), kind: SUITE_BLARGG, model_sel: MODEL_SEL_AUTO, max_frames: 2u64 })
+        jobs.push(SuiteJob { path: "/roms/b.gb", rom: rom.clone(), kind: SUITE_MOONEYE, model_sel: MODEL_SEL_AUTO, max_frames: 2u64 })
+        jobs.push(SuiteJob { path: "/roms/c.gb", rom: rom.clone(), kind: SUITE_BLARGG, model_sel: MODEL_SEL_DMG, max_frames: 1u64 })
+        let report = run_suite_jobs(jobs.view_of())
+        assert report.total == 3u64
+        assert report.passed == 0u64
+        assert report.failed == 0u64
+        assert report.timed_out == 3u64
+        assert report.passed + report.failed + report.timed_out == report.total
+        assert report.items.len() == 3u64
+        assert report.items[0].path == "/roms/a.gb" && report.items[0].status == STATUS_TIMEOUT && report.items[0].frames == 2u64
+        assert report.items[1].path == "/roms/b.gb" && report.items[1].status == STATUS_TIMEOUT && report.items[1].frames == 2u64
+        assert report.items[2].path == "/roms/c.gb" && report.items[2].status == STATUS_TIMEOUT && report.items[2].frames == 1u64
+        for item in report.items {
+            assert item.status == STATUS_TIMEOUT
+            assert item.path.len() > 0u64
+        }
+    }
+}
+
+test "suite: run_suite_jobs on empty jobs returns zeroed report" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let jobs: Vec<SuiteJob> = []
+        let report = run_suite_jobs(jobs.view_of())
+        assert report.total == 0u64
+        assert report.passed == 0u64
+        assert report.failed == 0u64
+        assert report.timed_out == 0u64
+        assert report.items.len() == 0u64
+    }
+}
+
+test "suite: run_scripted_bytes executes frames with no outputs unset" {
+    provide { std.sys.MemFs } {
+        let rom = cli_test_rom()
+        let opts = RunOptions {
+            rom_path: "/rom.gb",
+            frames: 2u64,
+            model_sel: MODEL_SEL_AUTO,
+            color_mode: gb_core.ColorMode(gb_core.COLOR_RAW),
+            png_path: Option.None,
+            wav_path: Option.None,
+            script_spec: Option.None,
+            sram_path: Option.None,
+            vram_png_path: Option.None,
+            tilemap_png_path: Option.None,
+        }
+        let summary: RunSummary = try { run_scripted_bytes(rom.view_of(), opts)? } catch { _ => { assert false; return } }
+        assert summary.frames == 2u64
+        assert summary.audio_samples == 0u64
+        assert !summary.png_written && !summary.wav_written && !summary.vram_written
+        assert !summary.tilemap_written && !summary.sram_saved
+    }
+}
+
+test "suite: run_scripted_bytes writes png, wav, vram, tilemap and sram outputs" {
+    provide { std.sys.MemFs } {
+        try { std.sys.Fs.make_dir_all("/optsout")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let rom = cli_test_rom()
+        let opts = RunOptions {
+            rom_path: "/rom.gb",
+            frames: 2u64,
+            model_sel: MODEL_SEL_DMG,
+            color_mode: gb_core.ColorMode(gb_core.COLOR_DMG_CLASSIC),
+            png_path: Option.Some("/optsout/f.png"),
+            wav_path: Option.Some("/optsout/a.wav"),
+            script_spec: Option.Some("1:a,1:start"),
+            sram_path: Option.Some("/optsout/s.sav"),
+            vram_png_path: Option.Some("/optsout/v.png"),
+            tilemap_png_path: Option.Some("/optsout/t.png"),
+        }
+        let summary: RunSummary = try { run_scripted_bytes(rom.view_of(), opts)? } catch { _ => { assert false; return } }
+        assert summary.frames == 2u64
+        assert summary.png_written && summary.wav_written && summary.vram_written
+        assert summary.tilemap_written && summary.sram_saved
+        let f_png: Vec<u8> = try { std.sys.Fs.read("/optsout/f.png")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        assert mt_ihdr_ok(f_png.view_of(), 160u32, 144u32)
+        assert mt_iend_ok(f_png.view_of())
+        let v_png: Vec<u8> = try { std.sys.Fs.read("/optsout/v.png")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        assert mt_ihdr_ok(v_png.view_of(), 128u32, 192u32)
+        let t_png: Vec<u8> = try { std.sys.Fs.read("/optsout/t.png")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        assert mt_ihdr_ok(t_png.view_of(), 256u32, 256u32)
+        let wav: Vec<u8> = try { std.sys.Fs.read("/optsout/a.wav")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        assert wav.len() >= 44u64
+        assert wav[0] == 0x52u8 && wav[1] == 0x49u8 && wav[8] == 0x57u8 && wav[9] == 0x41u8
+        let sav: Vec<u8> = try { std.sys.Fs.read("/optsout/s.sav")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        assert sav.len() >= 8192u64
+    }
+}
+
+test "suite: run_scripted_bytes rejects an invalid script spec with CliError" {
+    provide { std.sys.MemFs } {
+        let rom = cli_test_rom()
+        let opts = RunOptions {
+            rom_path: "/rom.gb",
+            frames: 1u64,
+            model_sel: MODEL_SEL_AUTO,
+            color_mode: gb_core.ColorMode(gb_core.COLOR_RAW),
+            png_path: Option.None,
+            wav_path: Option.None,
+            script_spec: Option.Some("not-a-script"),
+            sram_path: Option.None,
+            vram_png_path: Option.None,
+            tilemap_png_path: Option.None,
+        }
+        let got: Option<RunSummary> = try run_scripted_bytes(rom.view_of(), opts)
+        assert got is .None
+    }
+}
+
+test "cli: help, empty and unknown invocations return documented exit codes" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        assert run_cli(["--help"]) == 0u8
+        let help_text: str = try { std.sys.Stdio.Capture.stdout_text()? } catch { _ => { assert false; return } }
+        assert help_text.contains("usage: gb_cli")
+        assert help_text.contains("blargg") && help_text.contains("mooneye")
+        assert help_text.contains("acid2") && help_text.contains("run") && help_text.contains("suite")
+        assert run_cli(["-h"]) == 0u8
+        assert run_cli(["help"]) == 0u8
+        assert run_cli([]) == 1u8
+        assert run_cli(["unknown"]) == 1u8
+        assert run_cli(["blargg", "--help"]) == 0u8
+        assert run_cli(["mooneye", "--help"]) == 0u8
+        assert run_cli(["acid2", "--help"]) == 0u8
+        assert run_cli(["run", "--help"]) == 0u8
+        assert run_cli(["suite", "--help"]) == 0u8
+    }
+}
+
+test "cli: acid2 writes a 160x144 PNG and returns 0" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        try { std.sys.Fs.make_dir_all("/acidout")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let rom = cli_test_rom()
+        try { std.sys.Fs.write("/acidout/rom.gb", rom)? } catch { std.sys.IoError { .. } => { assert false; return } }
+        assert run_cli(["acid2", "/acidout/rom.gb", "/acidout/out.png", "--max-frames", "1"]) == 0u8
+        let out: str = try { std.sys.Stdio.Capture.stdout_text()? } catch { _ => { assert false; return } }
+        assert out.contains("OK acid2 /acidout/out.png frames=2 hit=false")
+        let exists: bool = try { std.sys.Fs.exists("/acidout/out.png")? } catch { std.sys.IoError { .. } => false }
+        assert exists
+        let png: Vec<u8> = try { std.sys.Fs.read("/acidout/out.png")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        assert mt_png_sig(png.view_of())
+        assert mt_ihdr_ok(png.view_of(), 160u32, 144u32)
+        assert mt_iend_ok(png.view_of())
+    }
+}
+
+test "cli: run writes all requested outputs with valid headers" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        try { std.sys.Fs.make_dir_all("/runout")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let rom = cli_test_rom()
+        try { std.sys.Fs.write("/runout/rom.gb", rom)? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let rc = run_cli([
+            "run", "/runout/rom.gb", "--frames=2", "--color=raw", "--model=dmg",
+            "--png", "/runout/f.png", "--wav", "/runout/a.wav",
+            "--vram-png", "/runout/v.png", "--tilemap-png", "/runout/t.png",
+            "--sram", "/runout/s.sav", "--script", "1:a,1:start",
+        ])
+        assert rc == 0u8
+        let out: str = try { std.sys.Stdio.Capture.stdout_text()? } catch { _ => { assert false; return } }
+        assert out.contains("OK run frames=2")
+        assert out.contains("png=true") && out.contains("wav=true")
+        assert out.contains("vram=true") && out.contains("tilemap=true") && out.contains("sram=true")
+        let have_f: bool = try { std.sys.Fs.exists("/runout/f.png")? } catch { std.sys.IoError { .. } => false }
+        let have_a: bool = try { std.sys.Fs.exists("/runout/a.wav")? } catch { std.sys.IoError { .. } => false }
+        let have_v: bool = try { std.sys.Fs.exists("/runout/v.png")? } catch { std.sys.IoError { .. } => false }
+        let have_t: bool = try { std.sys.Fs.exists("/runout/t.png")? } catch { std.sys.IoError { .. } => false }
+        let have_s: bool = try { std.sys.Fs.exists("/runout/s.sav")? } catch { std.sys.IoError { .. } => false }
+        assert have_f && have_a && have_v && have_t && have_s
+        let f_png: Vec<u8> = try { std.sys.Fs.read("/runout/f.png")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        assert mt_ihdr_ok(f_png.view_of(), 160u32, 144u32)
+        let v_png: Vec<u8> = try { std.sys.Fs.read("/runout/v.png")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        assert mt_ihdr_ok(v_png.view_of(), 128u32, 192u32)
+        let t_png: Vec<u8> = try { std.sys.Fs.read("/runout/t.png")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        assert mt_ihdr_ok(t_png.view_of(), 256u32, 256u32)
+        let wav: Vec<u8> = try { std.sys.Fs.read("/runout/a.wav")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        assert wav.len() >= 44u64
+        assert wav[0] == 0x52u8 && wav[1] == 0x49u8 && wav[8] == 0x57u8 && wav[9] == 0x41u8
+        let sav: Vec<u8> = try { std.sys.Fs.read("/runout/s.sav")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        assert sav.len() >= 8192u64
+    }
+}
+
+test "cli: blargg and mooneye timeouts return 2; usage and IO errors return 1" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        try { std.sys.Fs.make_dir_all("/cliroms")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let rom = cli_test_rom()
+        try { std.sys.Fs.write("/cliroms/rom.gb", rom)? } catch { std.sys.IoError { .. } => { assert false; return } }
+        assert run_cli(["blargg", "/cliroms/rom.gb", "--max-frames=1", "--model=dmg"]) == 2u8
+        assert run_cli(["mooneye", "/cliroms/rom.gb", "--max-frames", "1"]) == 2u8
+        assert run_cli(["blargg", "/cliroms/missing.gb"]) == 1u8
+        assert run_cli(["mooneye", "/cliroms/missing.gb"]) == 1u8
+        assert run_cli(["blargg"]) == 1u8
+        assert run_cli(["run", "/cliroms/rom.gb"]) == 1u8
+        assert run_cli(["run", "/cliroms/rom.gb", "--frames", "0"]) == 1u8
+        assert run_cli(["blargg", "/cliroms/rom.gb", "--bogus"]) == 1u8
+        assert run_cli(["blargg", "/cliroms/rom.gb", "--model", "gba"]) == 1u8
+        assert run_cli(["acid2", "/cliroms/rom.gb"]) == 1u8
+        assert run_cli(["suite"]) == 1u8
+    }
+}
+
+test "cli: suite on an empty directory reports zero total and exits 1" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        try { std.sys.Fs.make_dir_all("/emptysuite")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        assert run_cli(["suite", "/emptysuite", "--kind", "blargg", "--max-frames", "1"]) == 1u8
+        let out: str = try { std.sys.Stdio.Capture.stdout_text()? } catch { _ => { assert false; return } }
+        assert out.contains("SCORE: 0 / 0 PASS")
+    }
+}
+
+test "cli: suite over a timing-out ROM prints scoreboard and exits 2" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        try { std.sys.Fs.make_dir_all("/suiteout/sub")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let rom = cli_test_rom()
+        try { std.sys.Fs.write("/suiteout/a.gb", rom)? } catch { std.sys.IoError { .. } => { assert false; return } }
+        try { std.sys.Fs.write("/suiteout/sub/b.gbc", rom)? } catch { std.sys.IoError { .. } => { assert false; return } }
+        assert run_cli(["suite", "/suiteout", "--kind=mooneye", "--max-frames=1"]) == 2u8
+        let out: str = try { std.sys.Stdio.Capture.stdout_text()? } catch { _ => { assert false; return } }
+        assert out.contains("[TIME] /suiteout/a.gb (1f)")
+        assert out.contains("regs=AF=")
+        assert out.contains("[TIME] /suiteout/sub/b.gbc (1f)")
+        assert out.contains("SCORE: 0 / 2 PASS (0 FAIL, 2 TIMEOUT)")
+    }
+}
+
+test "suite: PoolTasks runs multi-job par_map preserving order and mixed outcomes" {
+    provide { std.tasks.PoolTasks } {
+        let rom = cli_test_rom()
+        let jobs: Vec<SuiteJob> = []
+        jobs.push(SuiteJob { path: "/pool/0.gb", rom: rom.clone(), kind: SUITE_BLARGG, model_sel: MODEL_SEL_AUTO, max_frames: 2u64 })
+        jobs.push(SuiteJob { path: "/pool/1.gb", rom: rom.clone(), kind: SUITE_MOONEYE, model_sel: MODEL_SEL_DMG, max_frames: 1u64 })
+        jobs.push(SuiteJob { path: "/pool/2.gb", rom: rom.clone(), kind: 99u8, model_sel: MODEL_SEL_AUTO, max_frames: 1u64 })
+        jobs.push(SuiteJob { path: "/pool/3.gb", rom: rom.clone(), kind: SUITE_BLARGG, model_sel: MODEL_SEL_CGB, max_frames: 2u64 })
+        let report = run_suite_jobs(jobs.view_of())
+        assert report.total == 4u64
+        assert report.passed == 0u64
+        assert report.failed == 1u64
+        assert report.timed_out == 3u64
+        assert report.items[0].path == "/pool/0.gb" && report.items[0].status == STATUS_TIMEOUT
+        assert report.items[1].path == "/pool/1.gb" && report.items[1].status == STATUS_TIMEOUT && report.items[1].detail.contains("regs=AF=")
+        assert report.items[2].path == "/pool/2.gb" && report.items[2].status == STATUS_FAIL
+        assert report.items[3].path == "/pool/3.gb" && report.items[3].status == STATUS_TIMEOUT
+    }
+}
+
+test "suite: aggregate_suite tallies PASS, FAIL, and TIMEOUT items accurately" {
+    let items: Vec<SuiteItemResult> = []
+    items.push(SuiteItemResult { path: "a.gb", status: STATUS_PASS, frames: 10u64, detail: "Passed" })
+    items.push(SuiteItemResult { path: "b.gb", status: STATUS_FAIL, frames: 20u64, detail: "Failed #1" })
+    items.push(SuiteItemResult { path: "c.gb", status: STATUS_PASS, frames: 15u64, detail: "Passed" })
+    items.push(SuiteItemResult { path: "d.gb", status: STATUS_TIMEOUT, frames: 100u64, detail: "regs=AF=01B0" })
+    let report = aggregate_suite(move items)
+    assert report.total == 4u64
+    assert report.passed == 2u64
+    assert report.failed == 1u64
+    assert report.timed_out == 1u64
+}
+
+test "suite: run_suite_dir loads ROMs and runs suite directly" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        try { std.sys.Fs.make_dir_all("/directsuite/nested")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let rom = cli_test_rom()
+        try {
+            std.sys.Fs.write("/directsuite/one.gb", rom)?
+            std.sys.Fs.write("/directsuite/nested/two.gbc", rom)?
+            std.sys.Fs.write("/directsuite/ignore.txt", std.bytes.of_str("nope"))?
+        } catch { std.sys.IoError { .. } => { assert false; return } }
+        let report = try {
+            run_suite_dir("/directsuite", SUITE_BLARGG, MODEL_SEL_AUTO, 1u64)?
+        } catch {
+            std.sys.IoError { .. } => { assert false; return },
+        }
+        assert report.total == 2u64
+        assert report.timed_out == 2u64
+        assert report.items[0].path == "/directsuite/nested/two.gbc"
+        assert report.items[1].path == "/directsuite/one.gb"
+    }
+}
+
+test "wav: header clamps huge channel count and sample rate without overflow" {
+    let samples: Vec<i16> = [0i16, 1i16]
+    let wav = encode_wav_pcm16(samples.view_of(), 0xFFFFFFFFu32, 40000u16)
+    assert wav.len() == 48u64
+    assert mt_u32_le(wav.view_of(), 28u64) == 0xFFFFFFFFu32
+    assert mt_u16_le(wav.view_of(), 32u64) == 0xFFFFu16
+}
+
+test "suite: run_scripted_bytes preserves pre-existing SRAM bytes on load and save" {
+    provide { std.sys.MemFs } {
+        try { std.sys.Fs.make_dir_all("/sramrt")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let seed: Vec<u8> = [0x4Bu8, 0x49u8, 0x54u8, 0x21u8]
+        try { std.sys.Fs.write("/sramrt/save.sav", seed)? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let rom = cli_test_rom()
+        let opts = RunOptions {
+            rom_path: "/rom.gb",
+            frames: 1u64,
+            model_sel: MODEL_SEL_AUTO,
+            color_mode: gb_core.ColorMode(gb_core.COLOR_RAW),
+            png_path: Option.None,
+            wav_path: Option.None,
+            script_spec: Option.None,
+            sram_path: Option.Some("/sramrt/save.sav"),
+            vram_png_path: Option.None,
+            tilemap_png_path: Option.None,
+        }
+        let summary: RunSummary = try { run_scripted_bytes(rom.view_of(), opts)? } catch { _ => { assert false; return } }
+        assert summary.sram_saved
+        let saved: Vec<u8> = try { std.sys.Fs.read("/sramrt/save.sav")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        assert saved.len() == 8192u64
+        assert saved[0] == 0x4Bu8 && saved[1] == 0x49u8 && saved[2] == 0x54u8 && saved[3] == 0x21u8
+    }
+}
