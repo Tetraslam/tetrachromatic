@@ -1,0 +1,278 @@
+namespace gb_tui
+
+/// Canvas tag for the 24-bit truecolor LCD viewport surface.
+pub const CANVAS_TAG_LCD: u32 = 1
+/// Canvas tag for the VRAM tile debug surface.
+pub const CANVAS_TAG_VRAM: u32 = 2
+/// Unicode codepoint of the upper half block, packing two RGB pixels per terminal cell.
+pub const HALF_BLOCK_UPPER: u32 = 0x2580
+
+/// Upper bound on cell-grid dimensions so scaled index products never overflow `u64`.
+priv const VP_MAX_CELL_GRID: u64 = 1_000_000_000
+/// Dark bezel components behind the LCD.
+priv const VP_BEZEL_R: u8 = 12
+priv const VP_BEZEL_G: u8 = 14
+priv const VP_BEZEL_B: u8 = 18
+
+/// One opaque 8-bit-per-channel display color.
+@derive(Copy, Eq)
+pub struct Rgb8 {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+/// Aspect-preserving cell box of the LCD inside a target terminal area.
+@derive(Copy, Eq)
+pub struct ViewportFit {
+    pub x: u64,
+    pub y: u64,
+    pub cols: u64,
+    pub rows: u64,
+}
+
+/// Decode one packed `0xAABBGGRR` framebuffer word into RGB8.
+pub fn unpack_abgr(px: u32) -> Rgb8 {
+    Rgb8 {
+        r: (px & 0xFFu32).to_u8(),
+        g: ((px >> 8u32) & 0xFFu32).to_u8(),
+        b: ((px >> 16u32) & 0xFFu32).to_u8(),
+    }
+}
+
+/// Encode RGB8 into the core's packed `0xAABBGGRR` word (alpha fixed at 0xFF).
+pub fn pack_abgr(rgb: Rgb8) -> u32 {
+    0xFF000000u32
+        | (rgb.b.to_u32() << 16u32)
+        | (rgb.g.to_u32() << 8u32)
+        | rgb.r.to_u32()
+}
+
+/// Human-readable display name for a Chromatic color mode.
+pub fn color_mode_name(mode: gb_core.ColorMode) -> str {
+    if mode == gb_core.COLOR_CHROMATIC_UVC {
+        "Chromatic UVC"
+    } else if mode == gb_core.COLOR_CHROMATIC_LCD {
+        "Chromatic LCD"
+    } else if mode == gb_core.COLOR_RAW {
+        "Raw"
+    } else {
+        "DMG Classic"
+    }
+}
+
+/// Next color mode in the UI cycle: UVC -> LCD -> Raw -> DMG Classic -> UVC.
+pub fn next_color_mode(mode: gb_core.ColorMode) -> gb_core.ColorMode {
+    if mode == gb_core.COLOR_CHROMATIC_UVC {
+        gb_core.ColorMode(gb_core.COLOR_CHROMATIC_LCD)
+    } else if mode == gb_core.COLOR_CHROMATIC_LCD {
+        gb_core.ColorMode(gb_core.COLOR_RAW)
+    } else if mode == gb_core.COLOR_RAW {
+        gb_core.ColorMode(gb_core.COLOR_DMG_CLASSIC)
+    } else {
+        gb_core.ColorMode(gb_core.COLOR_CHROMATIC_UVC)
+    }
+}
+
+/// Re-quantize RGB8 to RGB555 and map it through the selected Chromatic mode.
+pub fn recolor_rgb_for_mode(rgb: Rgb8, mode: gb_core.ColorMode) -> Rgb8 {
+    let r5: u16 = rgb.r.to_u16() >> 3u16
+    let g5: u16 = rgb.g.to_u16() >> 3u16
+    let b5: u16 = rgb.b.to_u16() >> 3u16
+    let rgb555: u16 = r5 | (g5 << 5u16) | (b5 << 10u16)
+    unpack_abgr(gb_core.rgb555_to_rgba(rgb555, mode))
+}
+
+/// Fit the 160x144 LCD (a 20:9 half-block cell box) centered inside `area`.
+/// Empty areas yield a zero box at `(area.x, area.y)`; non-empty areas yield at least 1x1.
+pub fn compute_viewport_fit(area: ui.tokens.Area) -> ViewportFit {
+    let x0: u64 = area.x.to_u64()
+    let y0: u64 = area.y.to_u64()
+    let w: u64 = area.w.to_u64()
+    let h: u64 = area.h.to_u64()
+    if area.is_empty() {
+        return ViewportFit { x: x0, y: y0, cols: 0, rows: 0 }
+    }
+    let width_limited: bool = w * 9u64 <= h * 20u64
+    let cols: u64 = if width_limited { w } else { std.num.max<u64>((h * 20u64) / 9u64, 1u64) }
+    let rows: u64 = if width_limited { std.num.max<u64>((w * 9u64) / 20u64, 1u64) } else { h }
+    let cx: u64 = x0 + (w - cols) / 2u64
+    let cy: u64 = y0 + (h - rows) / 2u64
+    ViewportFit { x: cx, y: cy, cols, rows }
+}
+
+/// Nearest-neighbor framebuffer sample, clamping coordinates to 0..159 x 0..143.
+pub fn sample_fb_pixel(fb: gb_core.FrameSink, x: u64, y: u64) -> Rgb8 {
+    let cx: u64 = if x >= gb_core.SCREEN_W { gb_core.SCREEN_W - 1u64 } else { x }
+    let cy: u64 = if y >= gb_core.SCREEN_H { gb_core.SCREEN_H - 1u64 } else { y }
+    unpack_abgr(fb.pixels[cy * gb_core.SCREEN_W + cx])
+}
+
+/// Nearest sample of one half-row of a `cols x rows` cell grid (`parity` 0 = upper, 1 = lower).
+priv fn vp_sample_fb_scaled(fb: gb_core.FrameSink, cols: u64, rows: u64, cx: u64, cy: u64, parity: u64) -> Rgb8 {
+    if cols == 0 || rows == 0 { return Rgb8 { r: 0, g: 0, b: 0 } }
+    let c: u64 = if cols > VP_MAX_CELL_GRID { VP_MAX_CELL_GRID } else { cols }
+    let r: u64 = if rows > VP_MAX_CELL_GRID { VP_MAX_CELL_GRID } else { rows }
+    let gx: u64 = if cx >= c { c - 1u64 } else { cx }
+    let gy: u64 = if cy >= r { r - 1u64 } else { cy }
+    let sx: u64 = (gx * gb_core.SCREEN_W) / c
+    let sy: u64 = ((gy * 2u64 + parity) * gb_core.SCREEN_H) / (r * 2u64)
+    sample_fb_pixel(fb, sx, sy)
+}
+
+/// Box-average one half-row of a `cols x rows` cell grid from a row-major packed RGBA buffer.
+/// Source rectangles are widened to one pixel when the target is finer than the source.
+priv fn vp_sample_rgba_scaled(pixels: [u32], src_w: u64, src_h: u64, cols: u64, rows: u64, cx: u64, cy: u64, parity: u64) -> Rgb8 {
+    if cols == 0 || rows == 0 || src_w == 0 || src_h == 0 || pixels.len() == 0 {
+        return Rgb8 { r: 0, g: 0, b: 0 }
+    }
+    let half: u64 = rows * 2u64
+    let hi: u64 = cy * 2u64 + parity
+    let x0: u64 = (cx * src_w) / cols
+    let x1r: u64 = ((cx + 1u64) * src_w) / cols
+    let y0: u64 = (hi * src_h) / half
+    let y1r: u64 = ((hi + 1u64) * src_h) / half
+    let xa: u64 = if x0 >= src_w { src_w - 1u64 } else { x0 }
+    let xb0: u64 = if x1r <= xa { xa + 1u64 } else { x1r }
+    let xb: u64 = if xb0 > src_w { src_w } else { xb0 }
+    let ya: u64 = if y0 >= src_h { src_h - 1u64 } else { y0 }
+    let yb0: u64 = if y1r <= ya { ya + 1u64 } else { y1r }
+    let yb: u64 = if yb0 > src_h { src_h } else { yb0 }
+    let sr: u64 = 0
+    let sg: u64 = 0
+    let sb: u64 = 0
+    let count: u64 = 0
+    let y: u64 = ya
+    while y < yb {
+        let x: u64 = xa
+        while x < xb {
+            let idx: u64 = y * src_w + x
+            if idx < pixels.len() {
+                let c: Rgb8 = unpack_abgr(pixels[idx])
+                sr = sr + c.r.to_u64()
+                sg = sg + c.g.to_u64()
+                sb = sb + c.b.to_u64()
+                count = count + 1u64
+            }
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    if count == 0 { return Rgb8 { r: 0, g: 0, b: 0 } }
+    Rgb8 { r: (sr / count).to_u8(), g: (sg / count).to_u8(), b: (sb / count).to_u8() }
+}
+
+/// Style drawing a plain space in the dark bezel color.
+priv fn vp_bezel_style() -> terminal.Style {
+    terminal.Style {
+        fg: terminal.Color.Rgb { r: VP_BEZEL_R, g: VP_BEZEL_G, b: VP_BEZEL_B },
+        bg: terminal.Color.Rgb { r: VP_BEZEL_R, g: VP_BEZEL_G, b: VP_BEZEL_B },
+        attr: terminal.ATTR_NONE,
+    }
+}
+
+/// Fill `area` with the bezel, then paint `pixels` (`src_w x src_h`, row-major `0xAABBGGRR`)
+/// into the centered fit box as U+2580 half blocks: fg upper pixel, bg lower pixel.
+/// Zero heap allocations; all writes clip through `g.clip`.
+@budget(max_heap_allocs: 0)
+pub fn paint_rgba_halfblock(pixels: [u32], src_w: u64, src_h: u64, area: ui.tokens.Area, mut g: terminal.Grid) {
+    if area.is_empty() { return }
+    terminal.fill_rect(mut g, area, std.text.Char(0x20), vp_bezel_style())
+    let plen: u64 = pixels.len
+    if src_w == 0 || src_h == 0 || src_w > plen || src_h > plen { return }
+    let fit: ViewportFit = compute_viewport_fit(area)
+    if fit.cols == 0 || fit.rows == 0 { return }
+    let half_char: std.text.Char = std.text.Char(HALF_BLOCK_UPPER)
+    let cy: u64 = 0
+    while cy < fit.rows {
+        let cx: u64 = 0
+        while cx < fit.cols {
+            let up: Rgb8 = vp_sample_rgba_scaled(pixels, src_w, src_h, fit.cols, fit.rows, cx, cy, 0u64)
+            let lo: Rgb8 = vp_sample_rgba_scaled(pixels, src_w, src_h, fit.cols, fit.rows, cx, cy, 1u64)
+            terminal.put_char(mut g, fit.x + cx, fit.y + cy, half_char, terminal.Style {
+                fg: terminal.Color.Rgb { r: up.r, g: up.g, b: up.b },
+                bg: terminal.Color.Rgb { r: lo.r, g: lo.g, b: lo.b },
+                attr: terminal.ATTR_NONE,
+            })
+            cx = cx + 1u64
+        }
+        cy = cy + 1u64
+    }
+}
+
+/// Paint the emulator framebuffer into `area` as a truecolor half-block LCD viewport.
+/// Zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn paint_lcd_viewport(fb: gb_core.FrameSink, area: ui.tokens.Area, mut g: terminal.Grid) {
+    let px: [u32] = fb.pixels[..]
+    paint_rgba_halfblock(px, gb_core.SCREEN_W, gb_core.SCREEN_H, area, mut g)
+}
+
+/// Declare the LCD panel: a mode/paused header badge above a fill canvas tagged `CANVAS_TAG_LCD`.
+pub fn declare_lcd_viewport<Msg>(mut v: tui.View<Msg>, mode: gb_core.ColorMode, paused: bool) {
+    tui.kit.panel(mut v, "lcd-panel", "LCD", width: .Fill, height: .Fill, border: .Rounded) { v =>
+        let th: tui.Theme = v.theme()
+        v.row_keyed("lcd-header", width: .Fill, height: .fixed(1), gap: 1) { v =>
+            v.text("160x144", foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+            v.spacer(.Fill, .fixed(1))
+            if paused {
+                v.badge(
+                    "PAUSED",
+                    foreground: th.warn.foreground,
+                    background: th.raised,
+                    attributes: th.warn.attributes,
+                    bold: true,
+                )
+            } else {
+                v.badge(
+                    color_mode_name(mode),
+                    foreground: th.accent.foreground,
+                    background: th.raised,
+                    attributes: th.accent.attributes,
+                    bold: true,
+                )
+            }
+        }
+        v.canvas(
+            "lcd",
+            background: tui.Color.rgb(VP_BEZEL_R, VP_BEZEL_G, VP_BEZEL_B),
+            tag: CANVAS_TAG_LCD,
+            width: tui.Sizing.Fill,
+            height: tui.Sizing.Fill,
+        )
+    }
+}
+
+/// One cell of a 24-bit ANSI truecolor half-block snapshot: `CSI 38;2;r;g;b m CSI 48;2;r;g;b m` + `▀`.
+priv fn vp_push_ansi_cell(mut out: std.bytes.Bytes, upper: Rgb8, lower: Rgb8) {
+    out.push_str("\u{1b}[38;2;")
+    out.push_u64(upper.r.to_u64())
+    out.push_byte(';')
+    out.push_u64(upper.g.to_u64())
+    out.push_byte(';')
+    out.push_u64(upper.b.to_u64())
+    out.push_str("m\u{1b}[48;2;")
+    out.push_u64(lower.r.to_u64())
+    out.push_byte(';')
+    out.push_u64(lower.g.to_u64())
+    out.push_byte(';')
+    out.push_u64(lower.b.to_u64())
+    out.push_str("m\u{2580}")
+}
+
+/// Render the 160x144 framebuffer as standalone 24-bit ANSI truecolor (`cols x rows` cells),
+/// each row terminated by `\u{1b}[0m\n`. Returns "" for zero or unscalably large grids.
+pub fn render_fb_ansi_snapshot(fb: gb_core.FrameSink, cols: u64, rows: u64) -> str {
+    if cols == 0 || rows == 0 { return "" }
+    if cols > std.u64.MAX / gb_core.SCREEN_W || rows > std.u64.MAX / (gb_core.SCREEN_H * 2u64) { return "" }
+    let out = std.bytes.Bytes.new()
+    for cy in 0..rows {
+        for cx in 0..cols {
+            let up: Rgb8 = vp_sample_fb_scaled(fb, cols, rows, cx, cy, 0u64)
+            let lo: Rgb8 = vp_sample_fb_scaled(fb, cols, rows, cx, cy, 1u64)
+            vp_push_ansi_cell(mut out, up, lo)
+        }
+        out.push_str("\u{1b}[0m\n")
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}

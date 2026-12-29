@@ -1,0 +1,10 @@
+Package {
+    name: "gb_tui"
+    version: "0.1.0"
+    entry: "gb_tui.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "gb_core" }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+    ]
+}

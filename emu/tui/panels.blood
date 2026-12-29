@@ -1,0 +1,1156 @@
+namespace gb_tui
+
+// ---------------------------------------------------------------------------
+// Inspector tabs and fast scalar formatters
+// ---------------------------------------------------------------------------
+
+/// Top-level inspector tab cycled with `Tab`.
+@derive(std.Eq, std.Show, Copy)
+pub enum InspectorTab { CpuDisasm, PpuPalettesOam, VramTilemapHex }
+
+priv const PANELS_HEX_DIGITS: str = "0123456789ABCDEF"
+priv const PANELS_DEC_DIGITS: str = "0123456789"
+
+/// Next inspector tab, wrapping `CpuDisasm -> PpuPalettesOam -> VramTilemapHex -> CpuDisasm`.
+pub fn InspectorTab.next(t: InspectorTab) -> InspectorTab {
+    match t {
+        InspectorTab.CpuDisasm => InspectorTab.PpuPalettesOam,
+        InspectorTab.PpuPalettesOam => InspectorTab.VramTilemapHex,
+        InspectorTab.VramTilemapHex => InspectorTab.CpuDisasm,
+    }
+}
+
+/// Tab for a zero-based index (reduced modulo 3).
+pub fn InspectorTab.from_index(idx: u64) -> InspectorTab {
+    let r: u64 = idx % 3u64
+    if r == 0u64 { return InspectorTab.CpuDisasm }
+    if r == 1u64 { return InspectorTab.PpuPalettesOam }
+    InspectorTab.VramTilemapHex
+}
+
+/// Zero-based tab index.
+pub fn InspectorTab.index(t: InspectorTab) -> u64 {
+    match t {
+        InspectorTab.CpuDisasm => 0u64,
+        InspectorTab.PpuPalettesOam => 1u64,
+        InspectorTab.VramTilemapHex => 2u64,
+    }
+}
+
+/// Short human-readable tab label for the tab strip.
+pub fn InspectorTab.label(t: InspectorTab) -> str {
+    match t {
+        InspectorTab.CpuDisasm => "CPU / Disasm",
+        InspectorTab.PpuPalettesOam => "PPU / Pal / OAM",
+        InspectorTab.VramTilemapHex => "VRAM / Map / Hex",
+    }
+}
+
+/// Two uppercase hex digits for one byte (e.g. `A5`).
+pub fn fmt_hex2(v: u8) -> str {
+    let hi: u64 = (v >> 4u8).to_u64()
+    let lo: u64 = (v & 0x0Fu8).to_u64()
+    let s: str = ""
+    s.push(PANELS_HEX_DIGITS[hi..hi + 1u64])
+    s.push(PANELS_HEX_DIGITS[lo..lo + 1u64])
+    s
+}
+
+/// Four uppercase hex digits for one 16-bit word (e.g. `FFFE`).
+pub fn fmt_hex4(v: u16) -> str {
+    let d3: u64 = (v >> 12u16).to_u64()
+    let d2: u64 = ((v >> 8u16) & 0x000Fu16).to_u64()
+    let d1: u64 = ((v >> 4u16) & 0x000Fu16).to_u64()
+    let d0: u64 = (v & 0x000Fu16).to_u64()
+    let s: str = ""
+    s.push(PANELS_HEX_DIGITS[d3..d3 + 1u64])
+    s.push(PANELS_HEX_DIGITS[d2..d2 + 1u64])
+    s.push(PANELS_HEX_DIGITS[d1..d1 + 1u64])
+    s.push(PANELS_HEX_DIGITS[d0..d0 + 1u64])
+    s
+}
+
+/// Pushes `v` in decimal zero-padded on the left to at least `width` digits.
+priv fn panels_push_dec_pad(mut s: str, v: u64, width: u64) {
+    let digits: [u8; 20] = [0u8; 20]
+    let n: u64 = 0
+    let x: u64 = v
+    while x > 0u64 {
+        digits[n] = (x % 10u64).to_u8()
+        n += 1u64
+        x = x / 10u64
+    }
+    if n == 0u64 {
+        digits[0] = 0u8
+        n = 1u64
+    }
+    let pad: u64 = if width > n { width - n } else { 0u64 }
+    let i: u64 = 0
+    while i < pad {
+        s.push("0")
+        i += 1u64
+    }
+    let j: u64 = n
+    while j > 0u64 {
+        j -= 1u64
+        let d: u64 = digits[j].to_u64()
+        s.push(PANELS_DEC_DIGITS[d..d + 1u64])
+    }
+}
+
+/// Decimal text zero-padded to `width` digits (e.g. `fmt_dec_pad(42, 4)` -> `0042`).
+pub fn fmt_dec_pad(v: u64, width: u64) -> str {
+    let s: str = ""
+    panels_push_dec_pad(mut s, v, width)
+    s
+}
+
+/// One-decimal frames-per-second text from `fps * 10` (e.g. `600` -> `60.0`).
+pub fn fmt_fps_x10(fps_x10: u64) -> str {
+    let whole: u64 = fps_x10 / 10u64
+    let frac: u64 = fps_x10 % 10u64
+    let s: str = ""
+    panels_push_dec_pad(mut s, whole, 1u64)
+    s.push(".")
+    s.push(PANELS_DEC_DIGITS[frac..frac + 1u64])
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Timeline scrubber, progress bar, and key-hint status bar
+// ---------------------------------------------------------------------------
+
+/// Snapshot of timeline, emulation speed, color mode, and debugger state for the status strip.
+@derive(Copy)
+pub struct TimelineStatus {
+    pub cursor_frame: u64
+    pub avail_frames: u64
+    pub cap_frames: u64
+    pub fps_x10: u64
+    pub is_cgb: bool
+    pub double_speed: bool
+    pub paused: bool
+    pub color_mode: gb_core.ColorMode
+    pub apu_mute_mask: u8
+    pub hit_bp: bool
+    pub hit_addr: u16
+}
+
+/// Frame scrubber bar of `width` inner cells wrapped in brackets, e.g. `[======|---]`.
+/// The cursor marker (`|`) sits at `cursor * (width - 1) / (span - 1)`, where `span` is
+/// `cap` (falling back to `avail` when `cap == 0`); cells before it are `=`, later cells `-`.
+@overflow(wrap)
+pub fn fmt_scrubber_bar(cursor: u64, avail: u64, cap: u64, width: u64) -> str {
+    if width == 0u64 {
+        return "[]"
+    }
+    let cap_lim: u64 = if cap > 1_000_000_000u64 { 1_000_000_000u64 } else { cap }
+    let avail_lim: u64 = if avail > 1_000_000_000u64 { 1_000_000_000u64 } else { avail }
+    let span: u64 = if cap_lim > 0u64 { cap_lim } else { avail_lim }
+    let c_lim: u64 = if cursor > 1_000_000_000u64 { 1_000_000_000u64 } else { cursor }
+    let c: u64 = if c_lim > span { span } else { c_lim }
+    let raw_pos: u64 = if span > 1u64 && width > 1u64 {
+        (c * (width - 1u64)) / (span - 1u64)
+    } else {
+        0u64
+    }
+    let last: u64 = width - 1u64
+    let at: u64 = if raw_pos > last { last } else { raw_pos }
+    let s: str = ""
+    s.push("[")
+    for i in 0..width {
+        if i < at {
+            s.push("=")
+        } else if i == at {
+            s.push("|")
+        } else {
+            s.push("-")
+        }
+    }
+    s.push("]")
+    s
+}
+
+/// Progress-bar permille for `cursor / span`, clamped to `0..=1000` (`span == 0` -> 0).
+priv fn panels_timeline_permille(cursor: u64, span: u64) -> u16 {
+    if span == 0u64 {
+        return 0u16
+    }
+    let c_lim: u64 = if cursor > 1_000_000_000u64 { 1_000_000_000u64 } else { cursor }
+    let span_lim: u64 = if span > 1_000_000_000u64 { 1_000_000_000u64 } else { span }
+    let raw: u64 = (c_lim * 1000u64) / span_lim
+    if raw > 1000u64 {
+        return 1000u16
+    }
+    raw.to_u16()
+}
+
+/// Renders the frame scrubber/status row, the timeline progress bar, and the key-hint footer.
+pub fn draw_timeline_and_status<Msg>(mut v: tui.View<Msg>, info: TimelineStatus) {
+    let th = v.theme()
+    let accent_fg: tui.Color = th.accent.foreground
+    let text_fg: tui.Color = th.text.foreground
+    let text_attrs: u16 = th.text.attributes
+    let quiet_fg: tui.Color = th.quiet.foreground
+    let quiet_attrs: u16 = th.quiet.attributes
+    let warn_fg: tui.Color = th.warn.foreground
+    let ok_fg: tui.Color = th.ok.foreground
+    let danger_fg: tui.Color = th.danger.foreground
+    let faint_fg: tui.Color = th.faint.foreground
+    let track_fg: tui.Color = th.border
+
+    let bar: str = fmt_scrubber_bar(info.cursor_frame, info.avail_frames, info.cap_frames, 12u64)
+    let scrub_fg: tui.Color = if info.paused { warn_fg } else { accent_fg }
+    let scrub_st: tui.Style = tui.Style { foreground: scrub_fg, bold: true }
+    let text_st: tui.Style = tui.Style { foreground: text_fg, attributes: text_attrs }
+    let quiet_st: tui.Style = tui.Style { foreground: quiet_fg, attributes: quiet_attrs }
+    let state_fg: tui.Color = if info.paused { warn_fg } else { ok_fg }
+    let state_st: tui.Style = tui.Style { foreground: state_fg, bold: true }
+    let bp_st: tui.Style = tui.Style { foreground: danger_fg, bold: true }
+    let ch_on_st: tui.Style = tui.Style { foreground: ok_fg, bold: true }
+    let ch_off_st: tui.Style = tui.Style { foreground: faint_fg, dim: true, strike: true }
+
+    let total_frames: u64 = if info.avail_frames > 0u64 { info.avail_frames } else { info.cap_frames }
+
+    let frame_s: str = ""
+    frame_s.push("frame ")
+    frame_s.push_u64(info.cursor_frame)
+    frame_s.push("/")
+    frame_s.push_u64(total_frames)
+
+    let fps_s: str = ""
+    fps_s.push(fmt_fps_x10(info.fps_x10))
+    fps_s.push(" FPS")
+
+    let mode_s: str = ""
+    if info.is_cgb {
+        mode_s.push("CGB")
+    } else {
+        mode_s.push("DMG")
+    }
+    if info.double_speed {
+        mode_s.push(" 2x")
+    }
+
+    let state_s: str = if info.paused { "PAUSED" } else { "RUNNING" }
+    let color_s: str = color_mode_name(info.color_mode)
+
+    let bp_s: str = ""
+    bp_s.push(" | BP HIT @ ")
+    bp_s.push(fmt_hex4(info.hit_addr))
+
+    let progress_span: u64 = if info.cap_frames > 0u64 { info.cap_frames } else { info.avail_frames }
+    let pm: u16 = panels_timeline_permille(info.cursor_frame, progress_span)
+    let prog_fg: tui.Color = if info.paused { warn_fg } else { accent_fg }
+    let mask: u8 = info.apu_mute_mask
+
+    v.col_keyed("timeline-status", width: .Fill, height: .Hug) { v =>
+        v.row_keyed("timeline-scrubber", width: .Fill, height: .fixed(1), gap: 1) { v =>
+            v.rich(width: .Fill, height: .fixed(1)) { v =>
+                v.span(bar, scrub_st)
+                v.span(" | ", quiet_st)
+                v.span(frame_s, text_st)
+                v.span(" | ", quiet_st)
+                v.span(fps_s, text_st)
+                v.span(" | ", quiet_st)
+                v.span(mode_s, text_st)
+                v.span(" | ", quiet_st)
+                v.span(state_s, state_st)
+                v.span(" | ", quiet_st)
+                v.span(color_s, text_st)
+                v.span(" | ", quiet_st)
+                v.span("CH:", quiet_st)
+                v.span("1", if (mask & 1u8) != 0u8 { ch_off_st } else { ch_on_st })
+                v.span("2", if (mask & 2u8) != 0u8 { ch_off_st } else { ch_on_st })
+                v.span("3", if (mask & 4u8) != 0u8 { ch_off_st } else { ch_on_st })
+                v.span("4", if (mask & 8u8) != 0u8 { ch_off_st } else { ch_on_st })
+                if info.hit_bp {
+                    v.span(bp_s, bp_st)
+                }
+            }
+        }
+        v.progress(permille: pm, width: .Fill, foreground: prog_fg, track_color: track_fg)
+        let hints: Vec<tui.kit.KeyHint> = [
+            tui.kit.KeyHint { key: "R/[", label: "Rewind" },
+            tui.kit.KeyHint { key: "]", label: "Fwd" },
+            tui.kit.KeyHint { key: "Space", label: "Pause" },
+            tui.kit.KeyHint { key: "N", label: "Step" },
+            tui.kit.KeyHint { key: "F", label: "Frame" },
+            tui.kit.KeyHint { key: "B", label: "BP" },
+            tui.kit.KeyHint { key: "C", label: "Color" },
+            tui.kit.KeyHint { key: "1-4", label: "APU" },
+            tui.kit.KeyHint { key: "Tab", label: "Panel" },
+            tui.kit.KeyHint { key: "Q", label: "Quit" },
+        ]
+        tui.kit.key_hints(mut v, "timeline-key-hints", hints)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CPU register and hardware state section
+// ---------------------------------------------------------------------------
+
+/// `1` when `(v & mask) != 0`, else `0`. Keeps helpers free of bare bool parameters.
+priv fn panels_bit_on(v: u8, mask: u8) -> u8 {
+    if (v & mask) != 0u8 { 1u8 } else { 0u8 }
+}
+
+/// Decimal text for banks and cycle counters.
+priv fn panels_cpu_dec(n: u64) -> str {
+    let s: str = ""
+    s.push_u64(n)
+    s
+}
+
+/// Short hardware model label.
+priv fn panels_cpu_model_name(model: gb_core.HwModel) -> str {
+    if model == gb_core.MODEL_DMG {
+        "DMG"
+    } else if model == gb_core.MODEL_CGB {
+        "CGB"
+    } else if model == gb_core.MODEL_CGB_DMG {
+        "CGB-DMG"
+    } else {
+        "?"
+    }
+}
+
+/// Flag letter: inverted accent when set (`active == 1`), faint dim when clear.
+priv fn panels_cpu_flag_style(th: tui.Theme, active: u8) -> tui.Style {
+    if active != 0u8 {
+        tui.Style { foreground: th.base, background: th.accent.foreground, bold: true }
+    } else {
+        tui.Style { foreground: th.faint.foreground, attributes: th.faint.attributes, dim: true }
+    }
+}
+
+/// Status badge: inverted pen when active, recessed faint badge when inactive.
+priv fn panels_cpu_badge_style(th: tui.Theme, pen: tui.InkPen, active: u8) -> tui.Style {
+    if active != 0u8 {
+        tui.Style { foreground: th.base, background: pen.foreground, attributes: pen.attributes, bold: true }
+    } else {
+        tui.Style {
+            foreground: th.faint.foreground,
+            background: th.sunken,
+            attributes: th.faint.attributes,
+            dim: true,
+        }
+    }
+}
+
+/// Interrupt name style: pending+enabled warn fill, pending warn, enabled accent, else faint.
+priv fn panels_cpu_irq_style(th: tui.Theme, if_reg: u8, ie_reg: u8, bit: u8) -> tui.Style {
+    let pending: bool = (if_reg & bit) != 0u8
+    let enabled: bool = (ie_reg & bit) != 0u8
+    if pending && enabled {
+        tui.Style {
+            foreground: th.base,
+            background: th.warn.foreground,
+            attributes: th.warn.attributes,
+            bold: true,
+        }
+    } else if pending {
+        tui.Style { foreground: th.warn.foreground, attributes: th.warn.attributes, bold: true }
+    } else if enabled {
+        tui.Style { foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true }
+    } else {
+        tui.Style { foreground: th.faint.foreground, attributes: th.faint.attributes, dim: true }
+    }
+}
+
+/// Emits `LABEL VALUE` spans inside an open `v.rich` scope.
+priv fn panels_cpu_emit_pair<Msg>(mut v: tui.View<Msg>, label: str, value: str, lbl_st: tui.Style, val_st: tui.Style) {
+    v.span(label, lbl_st)
+    v.span(" ", lbl_st)
+    v.span(value, val_st)
+}
+
+/// CPU register and hardware state block: GPRs, `[ZNHC]`, IME/HALT/STOP/Double-Speed,
+/// IF/IE interrupt names, timer registers, bank numbers, and cycle counters.
+priv fn panels_draw_cpu_regs<Msg>(mut v: tui.View<Msg>, gb: gb_core.Gb) {
+    let th = v.theme()
+    let lbl_st: tui.Style = .{ foreground: th.quiet.foreground, attributes: th.quiet.attributes }
+    let val_st: tui.Style = .{ foreground: th.text.foreground, attributes: th.text.attributes, bold: true }
+    let sep_st: tui.Style = .{ foreground: th.faint.foreground, attributes: th.faint.attributes }
+
+    let cpu = gb.regs.cpu
+    let timer = gb.regs.timer
+    let bus = gb.regs.bus
+    let mbc = gb.regs.mbc
+
+    let af_s = fmt_hex4((cpu.a.to_u16() << 8u16) | cpu.f.to_u16())
+    let bc_s = fmt_hex4((cpu.b.to_u16() << 8u16) | cpu.c.to_u16())
+    let de_s = fmt_hex4((cpu.d.to_u16() << 8u16) | cpu.e.to_u16())
+    let hl_s = fmt_hex4((cpu.h.to_u16() << 8u16) | cpu.l.to_u16())
+    let sp_s = fmt_hex4(cpu.sp)
+    let pc_s = fmt_hex4(cpu.pc)
+
+    let f = cpu.f
+    let z_st = panels_cpu_flag_style(th, panels_bit_on(f, gb_core.FLAG_Z))
+    let n_st = panels_cpu_flag_style(th, panels_bit_on(f, gb_core.FLAG_N))
+    let h_st = panels_cpu_flag_style(th, panels_bit_on(f, gb_core.FLAG_H))
+    let c_st = panels_cpu_flag_style(th, panels_bit_on(f, gb_core.FLAG_C))
+
+    let ime_st = panels_cpu_badge_style(th, th.ok, if cpu.ime { 1u8 } else { 0u8 })
+    let halt_st = panels_cpu_badge_style(th, th.warn, if cpu.halted { 1u8 } else { 0u8 })
+    let stop_st = panels_cpu_badge_style(th, th.warn, if cpu.stopped { 1u8 } else { 0u8 })
+    let speed_st = panels_cpu_badge_style(th, th.accent, if cpu.double_speed { 1u8 } else { 0u8 })
+
+    let if_s = fmt_hex2(bus.if_reg)
+    let ie_s = fmt_hex2(bus.ie_reg)
+    let vbl_st = panels_cpu_irq_style(th, bus.if_reg, bus.ie_reg, gb_core.IRQ_VBLANK)
+    let stat_st = panels_cpu_irq_style(th, bus.if_reg, bus.ie_reg, gb_core.IRQ_STAT)
+    let tmr_st = panels_cpu_irq_style(th, bus.if_reg, bus.ie_reg, gb_core.IRQ_TIMER)
+    let ser_st = panels_cpu_irq_style(th, bus.if_reg, bus.ie_reg, gb_core.IRQ_SERIAL)
+    let joy_st = panels_cpu_irq_style(th, bus.if_reg, bus.ie_reg, gb_core.IRQ_JOYPAD)
+
+    let div_s = fmt_hex2((timer.sys_counter >> 8u16).to_u8())
+    let tima_s = fmt_hex2(timer.tima)
+    let tma_s = fmt_hex2(timer.tma)
+    let tac_s = fmt_hex2(timer.tac)
+
+    let rom_s = panels_cpu_dec(mbc.rom_bank_effective.to_u64())
+    let wram_s = panels_cpu_dec(bus.wram_bank.to_u64())
+    let vram_s = panels_cpu_dec(bus.vram_bank.to_u64())
+    let model_s = panels_cpu_model_name(bus.model)
+
+    let m_s = panels_cpu_dec(cpu.total_m_cycles)
+    let t_s = panels_cpu_dec(cpu.total_t_cycles)
+
+    v.rich { v =>
+        panels_cpu_emit_pair(mut v, "AF", af_s, lbl_st, val_st)
+        v.span("  ", sep_st)
+        panels_cpu_emit_pair(mut v, "BC", bc_s, lbl_st, val_st)
+        v.span("  ", sep_st)
+        panels_cpu_emit_pair(mut v, "DE", de_s, lbl_st, val_st)
+        v.span("  ", sep_st)
+        panels_cpu_emit_pair(mut v, "HL", hl_s, lbl_st, val_st)
+        v.span("  ", sep_st)
+        panels_cpu_emit_pair(mut v, "SP", sp_s, lbl_st, val_st)
+        v.span("  ", sep_st)
+        panels_cpu_emit_pair(mut v, "PC", pc_s, lbl_st, val_st)
+    }
+
+    v.row_keyed("cpu-regs-status", width: .Fill, height: .fixed(1), gap: 1) { v =>
+        v.rich { v =>
+            v.span("FLAGS ", lbl_st)
+            v.span("[", sep_st)
+            v.span("Z", z_st)
+            v.span("N", n_st)
+            v.span("H", h_st)
+            v.span("C", c_st)
+            v.span("]", sep_st)
+        }
+        v.spacer(.Fill, .fixed(1))
+        v.badge("IME", ime_st)
+        v.badge("HALT", halt_st)
+        v.badge("STOP", stop_st)
+        v.badge("DOUBLE-SPEED", speed_st)
+    }
+
+    v.rich { v =>
+        panels_cpu_emit_pair(mut v, "IF", if_s, lbl_st, val_st)
+        v.span(" ", sep_st)
+        panels_cpu_emit_pair(mut v, "IE", ie_s, lbl_st, val_st)
+        v.span("  ", sep_st)
+        v.span("VBL", vbl_st)
+        v.span(" ", sep_st)
+        v.span("STAT", stat_st)
+        v.span(" ", sep_st)
+        v.span("TMR", tmr_st)
+        v.span(" ", sep_st)
+        v.span("SER", ser_st)
+        v.span(" ", sep_st)
+        v.span("JOY", joy_st)
+    }
+
+    v.rich { v =>
+        panels_cpu_emit_pair(mut v, "DIV", div_s, lbl_st, val_st)
+        v.span("  ", sep_st)
+        panels_cpu_emit_pair(mut v, "TIMA", tima_s, lbl_st, val_st)
+        v.span("  ", sep_st)
+        panels_cpu_emit_pair(mut v, "TMA", tma_s, lbl_st, val_st)
+        v.span("  ", sep_st)
+        panels_cpu_emit_pair(mut v, "TAC", tac_s, lbl_st, val_st)
+    }
+
+    v.rich { v =>
+        panels_cpu_emit_pair(mut v, "ROM", rom_s, lbl_st, val_st)
+        v.span("  ", sep_st)
+        panels_cpu_emit_pair(mut v, "WRAM", wram_s, lbl_st, val_st)
+        v.span("  ", sep_st)
+        panels_cpu_emit_pair(mut v, "VRAM", vram_s, lbl_st, val_st)
+        v.span("  ", sep_st)
+        panels_cpu_emit_pair(mut v, "MODEL", model_s, lbl_st, val_st)
+    }
+
+    v.rich { v =>
+        panels_cpu_emit_pair(mut v, "M-CYCLES", m_s, lbl_st, val_st)
+        v.span("  ", sep_st)
+        panels_cpu_emit_pair(mut v, "T-CYCLES", t_s, lbl_st, val_st)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live disassembly window with breakpoint markers and hit banner
+// ---------------------------------------------------------------------------
+
+/// Clamp requested disassembly row count to a safe 1..=64 window.
+priv fn panels_disasm_clamped_rows(rows: u64) -> u64 {
+    if rows < 1u64 {
+        1u64
+    } else if rows > 64u64 {
+        64u64
+    } else {
+        rows
+    }
+}
+
+/// Two-cell marker field: `>` for current PC, `*` for a breakpoint, `>*` for both, else blank.
+priv fn panels_disasm_marker(dbg: gb_core.DebugState, addr: u16, pc: u16) -> str {
+    if addr == pc && dbg.has_breakpoint(addr) {
+        ">*"
+    } else if addr == pc {
+        "> "
+    } else if dbg.has_breakpoint(addr) {
+        "* "
+    } else {
+        "  "
+    }
+}
+
+/// Fixed-width raw byte column (`"AA BB CC "`, padded to 9 cells).
+priv fn panels_disasm_hex_bytes(line: gb_core.DisasmLine) -> str {
+    let s: str = ""
+    let n = line.len.to_u64()
+    if n > 0u64 {
+        s.push(fmt_hex2(line.bytes[0]))
+        s.push(" ")
+    }
+    if n > 1u64 {
+        s.push(fmt_hex2(line.bytes[1]))
+        s.push(" ")
+    }
+    if n > 2u64 {
+        s.push(fmt_hex2(line.bytes[2]))
+        s.push(" ")
+    }
+    while s.len() < 9u64 {
+        s.push(" ")
+    }
+    s
+}
+
+/// Alert banner text for a breakpoint/watchpoint hit, or empty when no hit is active.
+priv fn panels_disasm_hit_text(dbg: gb_core.DebugState) -> str {
+    let s: str = ""
+    if dbg.hit_bp || dbg.hit_wp {
+        s.push("HIT @ ")
+        s.push(fmt_hex4(dbg.hit_addr))
+        if dbg.hit_bp && dbg.hit_wp {
+            s.push(" BP+WP")
+        } else if dbg.hit_bp {
+            s.push(" BP")
+        } else {
+            s.push(" WP")
+        }
+    }
+    s
+}
+
+/// Live disassembly window: hit banner, BP/WP summary, and styled instruction rows.
+priv fn panels_draw_disasm<Msg>(mut v: tui.View<Msg>, gb: gb_core.Gb, rom: [u8], dbg: gb_core.DebugState, disasm_rows: u64) {
+    let pc = gb.regs.cpu.pc
+    let n = panels_disasm_clamped_rows(disasm_rows)
+    let lines = gb_core.disasm_window(gb, rom, pc, n)
+    let bp_n = dbg.bp_count.to_u64()
+    let wp_n = dbg.wp_count.to_u64()
+    let hit = panels_disasm_hit_text(dbg)
+    let shown_bps = if bp_n > 4u64 { 4u64 } else { bp_n }
+
+    v.col_keyed("disasm", width: .Fill, gap: 1) { v =>
+        if hit.len() > 0u64 {
+            v.row_keyed("disasm-hit", width: .Fill, height: .fixed(1)) { v =>
+                v.rich(height: .fixed(1)) { v =>
+                    v.span(hit, foreground: tui.Color.ansi(15u8), background: tui.Color.ansi(1u8), bold: true)
+                }
+            }
+        }
+
+        v.row_keyed("disasm-summary", width: .Fill, height: .fixed(1), gap: 1) { v =>
+            v.rich(height: .fixed(1)) { v =>
+                v.span("BP: ", foreground: tui.Color.ansi(8u8))
+                v.span(fmt_dec_pad(bp_n, 1u64), foreground: tui.Color.ansi(15u8), bold: true)
+                v.span("/", foreground: tui.Color.ansi(8u8))
+                v.span(fmt_dec_pad(gb_core.MAX_BREAKPOINTS, 1u64), foreground: tui.Color.ansi(8u8))
+                v.span("  WP: ", foreground: tui.Color.ansi(8u8))
+                v.span(fmt_dec_pad(wp_n, 1u64), foreground: tui.Color.ansi(15u8), bold: true)
+                v.span("/", foreground: tui.Color.ansi(8u8))
+                v.span(fmt_dec_pad(gb_core.MAX_WATCHPOINTS, 1u64), foreground: tui.Color.ansi(8u8))
+                for j in 0..shown_bps {
+                    v.span("  ", foreground: tui.Color.ansi(8u8))
+                    v.span(fmt_hex4(dbg.breakpoints[j]), foreground: tui.Color.ansi(11u8), bold: true)
+                }
+            }
+        }
+
+        for i in 0..lines.len() {
+            let line = lines[i]
+            let is_pc = line.addr == pc
+            let is_bp = dbg.has_breakpoint(line.addr)
+            let marker = panels_disasm_marker(dbg, line.addr, pc)
+            let addr_field: str = fmt_hex4(line.addr)
+            addr_field.push(" ")
+            let bytes_field = panels_disasm_hex_bytes(line)
+
+            v.indexed(i) { v =>
+                v.row_keyed("disasm-row", width: .Fill, height: .fixed(1), gap: 1) { v =>
+                    v.rich(height: .fixed(1)) { v =>
+                        if is_pc {
+                            v.span(marker, foreground: tui.Color.ansi(15u8), bold: true, reverse: true)
+                            v.span(addr_field, foreground: tui.Color.ansi(15u8), bold: true, reverse: true)
+                            v.span(bytes_field, foreground: tui.Color.ansi(15u8), bold: true, reverse: true)
+                            v.span(line.text, foreground: tui.Color.ansi(15u8), bold: true, reverse: true)
+                        } else if is_bp {
+                            v.span(marker, foreground: tui.Color.ansi(9u8), bold: true)
+                            v.span(addr_field, foreground: tui.Color.ansi(9u8), bold: true)
+                            v.span(bytes_field, foreground: tui.Color.ansi(9u8), bold: true)
+                            v.span(line.text, foreground: tui.Color.ansi(9u8), bold: true)
+                        } else {
+                            v.span(marker, foreground: tui.Color.ansi(8u8))
+                            v.span(addr_field, foreground: tui.Color.ansi(7u8))
+                            v.span(bytes_field, foreground: tui.Color.ansi(8u8))
+                            v.span(line.text, foreground: tui.Color.ansi(15u8))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// CPU / disassembly inspector panel: CPU hardware state followed by the live disasm window.
+pub fn draw_cpu_disasm_panel<Msg>(mut v: tui.View<Msg>, gb: gb_core.Gb, rom: [u8], dbg: gb_core.DebugState, disasm_rows: u64) {
+    v.col_keyed("cpu-disasm-panel", width: .Fill, height: .Hug, gap: 1) { v =>
+        panels_draw_cpu_regs(mut v, gb)
+        v.divider()
+        panels_draw_disasm(mut v, gb, rom, dbg, disasm_rows)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PPU register section
+// ---------------------------------------------------------------------------
+
+/// One LCDC/STAT bit span: highlighted when set, dimmed when clear.
+priv fn panels_ppu_bit_style(value: u8, mask: u8, on_fg: tui.Color, on_bg: tui.Color, off_fg: tui.Color) -> tui.Style {
+    if (value & mask) != 0u8 {
+        tui.Style { foreground: on_fg, background: on_bg, bold: true }
+    } else {
+        tui.Style { foreground: off_fg, dim: true }
+    }
+}
+
+/// PPU registers section: timing, LCDC/STAT bit breakdown, scroll/window, palettes.
+priv fn panels_draw_ppu_regs<Msg>(mut v: tui.View<Msg>, gb: gb_core.Gb) {
+    let ppu = gb.regs.ppu
+    let th = v.theme()
+
+    let label_st = tui.Style { foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true }
+    let value_st = tui.Style { foreground: th.text.foreground, attributes: th.text.attributes, bold: true }
+    let quiet_st = tui.Style { foreground: th.quiet.foreground, attributes: th.quiet.attributes }
+    let gap_st = tui.Style { foreground: th.faint.foreground }
+    let ok_st = tui.Style { foreground: th.ok.foreground, attributes: th.ok.attributes, bold: true }
+    let miss_st = tui.Style { foreground: th.faint.foreground, dim: true }
+
+    let on_fg = tui.Color.ansi(0u8)
+    let lcdc_bg = tui.Color.ansi(10u8)
+    let stat_bg = tui.Color.ansi(11u8)
+    let off_fg = th.faint.foreground
+
+    let lcdc: u8 = ppu.lcdc
+    let stat: u8 = ppu.stat
+    let opri: u8 = ppu.opri & 1u8
+    let mode_name: str = if ppu.mode == 0u8 {
+        "HBlank"
+    } else if ppu.mode == 1u8 {
+        "VBlank"
+    } else if ppu.mode == 2u8 {
+        "OAM"
+    } else if ppu.mode == 3u8 {
+        "Draw"
+    } else {
+        "Unknown"
+    }
+
+    v.col_keyed("ppu-regs", width: .Fill, height: .Hug, gap: 0) { v =>
+        v.row_keyed("ppu-regs-head", width: .Fill, height: .fixed(1)) { v =>
+            v.text("PPU", foreground: th.accent.foreground, bold: true)
+            v.rich { v =>
+                v.span("  color ", quiet_st)
+                v.span(color_mode_name(ppu.color_mode), value_st)
+            }
+        }
+        v.divider()
+
+        v.row_keyed("ppu-regs-scan", width: .Fill, height: .fixed(1)) { v =>
+            v.rich { v =>
+                v.span("LY ", label_st)
+                v.span("${ppu.ly.to_u64()}", value_st)
+                v.span("  LYC ", label_st)
+                v.span("${ppu.lyc.to_u64()}", value_st)
+                if ppu.lyc_eq {
+                    v.span(" match", ok_st)
+                } else {
+                    v.span(" miss", miss_st)
+                }
+                v.span("  Mode ", label_st)
+                v.span(mode_name, value_st)
+            }
+        }
+
+        v.row_keyed("ppu-regs-timing", width: .Fill, height: .fixed(1)) { v =>
+            v.rich { v =>
+                v.span("dot ", label_st)
+                v.span("${ppu.dot.to_u64()}", value_st)
+                v.span("  frame ", label_st)
+                v.span("${ppu.frame_count}", value_st)
+                v.span("  OPRI ", label_st)
+                v.span("${opri.to_u64()}", value_st)
+            }
+        }
+
+        v.row_keyed("ppu-regs-lcdc", width: .Fill, height: .fixed(1), gap: 1) { v =>
+            v.text("LCDC", foreground: th.title.foreground, bold: true)
+            v.rich { v =>
+                v.span("LCD", panels_ppu_bit_style(lcdc, 0x80u8, on_fg, lcdc_bg, off_fg))
+                v.span(" ", gap_st)
+                v.span("WMap", panels_ppu_bit_style(lcdc, 0x40u8, on_fg, lcdc_bg, off_fg))
+                v.span(" ", gap_st)
+                v.span("WIN", panels_ppu_bit_style(lcdc, 0x20u8, on_fg, lcdc_bg, off_fg))
+                v.span(" ", gap_st)
+                v.span("Tile", panels_ppu_bit_style(lcdc, 0x10u8, on_fg, lcdc_bg, off_fg))
+                v.span(" ", gap_st)
+                v.span("BMap", panels_ppu_bit_style(lcdc, 0x08u8, on_fg, lcdc_bg, off_fg))
+                v.span(" ", gap_st)
+                v.span("8x16", panels_ppu_bit_style(lcdc, 0x04u8, on_fg, lcdc_bg, off_fg))
+                v.span(" ", gap_st)
+                v.span("OBJ", panels_ppu_bit_style(lcdc, 0x02u8, on_fg, lcdc_bg, off_fg))
+                v.span(" ", gap_st)
+                v.span("BG", panels_ppu_bit_style(lcdc, 0x01u8, on_fg, lcdc_bg, off_fg))
+            }
+        }
+
+        v.row_keyed("ppu-regs-stat", width: .Fill, height: .fixed(1), gap: 1) { v =>
+            v.text("STAT", foreground: th.title.foreground, bold: true)
+            v.rich { v =>
+                v.span("LYC=", panels_ppu_bit_style(stat, 0x40u8, on_fg, stat_bg, off_fg))
+                v.span(" ", gap_st)
+                v.span("M2", panels_ppu_bit_style(stat, 0x20u8, on_fg, stat_bg, off_fg))
+                v.span(" ", gap_st)
+                v.span("M1", panels_ppu_bit_style(stat, 0x10u8, on_fg, stat_bg, off_fg))
+                v.span(" ", gap_st)
+                v.span("M0", panels_ppu_bit_style(stat, 0x08u8, on_fg, stat_bg, off_fg))
+            }
+        }
+
+        v.row_keyed("ppu-regs-scroll", width: .Fill, height: .fixed(1)) { v =>
+            v.rich { v =>
+                v.span("SCX ", label_st)
+                v.span(fmt_hex2(ppu.scx), value_st)
+                v.span("  SCY ", label_st)
+                v.span(fmt_hex2(ppu.scy), value_st)
+                v.span("  WX ", label_st)
+                v.span(fmt_hex2(ppu.wx), value_st)
+                v.span("  WY ", label_st)
+                v.span(fmt_hex2(ppu.wy), value_st)
+            }
+        }
+
+        v.row_keyed("ppu-regs-palette", width: .Fill, height: .fixed(1)) { v =>
+            v.rich { v =>
+                v.span("BGP ", label_st)
+                v.span(fmt_hex2(ppu.bgp), value_st)
+                v.span("  OBP0 ", label_st)
+                v.span(fmt_hex2(ppu.obp0), value_st)
+                v.span("  OBP1 ", label_st)
+                v.span(fmt_hex2(ppu.obp1), value_st)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CGB / DMG palettes and active OAM sprite table
+// ---------------------------------------------------------------------------
+
+priv fn panels_pal_dmg_rgb(shade: u8) -> Rgb8 {
+    if shade == 0u8 {
+        Rgb8 { r: 224u8, g: 248u8, b: 208u8 }
+    } else if shade == 1u8 {
+        Rgb8 { r: 136u8, g: 192u8, b: 112u8 }
+    } else if shade == 2u8 {
+        Rgb8 { r: 52u8, g: 104u8, b: 86u8 }
+    } else {
+        Rgb8 { r: 8u8, g: 24u8, b: 32u8 }
+    }
+}
+
+priv fn panels_pal_swatch_style(rgb: Rgb8) -> tui.Style {
+    tui.Style { background: tui.Color.rgb(rgb.r, rgb.g, rgb.b) }
+}
+
+/// CGB 8-palette block: 8 rows x 4 truecolor swatch spans for BG (`obj_flag == 0`) or OBJ.
+priv fn panels_draw_cgb_palette_block<Msg>(mut v: tui.View<Msg>, gb: gb_core.Gb, obj_flag: u8) {
+    let th = v.theme()
+    let lbl_st = tui.Style { foreground: th.text.foreground, attributes: th.text.attributes }
+    let is_obj: bool = obj_flag != 0u8
+    let block_key: str = if is_obj { "pal_obj" } else { "pal_bg" }
+    v.col_keyed(block_key, width: .Hug, gap: 0) { v =>
+        for i in 0..8u64 {
+            v.indexed(i) { v =>
+                v.row_keyed("pal", height: .fixed(1), gap: 1) { v =>
+                    let lbl: str = if is_obj { "OBJ" } else { "BG" }
+                    lbl.push_u64(i)
+                    v.text(lbl, width: .fixed(4), height: .fixed(1), foreground: lbl_st.foreground, attributes: lbl_st.attributes)
+                    v.rich { v =>
+                        for j in 0..4u64 {
+                            let off: u64 = i * 8u64 + j * 2u64
+                            let lo: u16 = if is_obj { gb.mem.obj_pal[off].to_u16() } else { gb.mem.bg_pal[off].to_u16() }
+                            let hi: u16 = if is_obj { gb.mem.obj_pal[off + 1u64].to_u16() } else { gb.mem.bg_pal[off + 1u64].to_u16() }
+                            let word: u16 = lo | (hi << 8u16)
+                            let px: u32 = gb_core.rgb555_to_rgba(word & 0x7FFFu16, gb.regs.ppu.color_mode)
+                            let rgb: Rgb8 = unpack_abgr(px)
+                            v.span("  ", panels_pal_swatch_style(rgb))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Palettes section: side-by-side CGB BG/OBJ 8x4 swatch strips, or DMG BGP/OBP0/OBP1 shades.
+priv fn panels_draw_palettes<Msg>(mut v: tui.View<Msg>, gb: gb_core.Gb) {
+    if gb.regs.bus.model == gb_core.MODEL_CGB {
+        v.row_keyed("palettes", width: .Fill, gap: 2) { v =>
+            panels_draw_cgb_palette_block(mut v, gb, 0u8)
+            panels_draw_cgb_palette_block(mut v, gb, 1u8)
+        }
+    } else {
+        let th = v.theme()
+        let lbl_st = tui.Style { foreground: th.text.foreground, attributes: th.text.attributes }
+        v.col_keyed("palettes_dmg", width: .Fill, gap: 0) { v =>
+            for i in 0..3u64 {
+                v.indexed(i) { v =>
+                    v.row_keyed("dmg_pal", height: .fixed(1), gap: 1) { v =>
+                        let lbl: str = if i == 0u64 { "BGP " } else if i == 1u64 { "OBP0" } else { "OBP1" }
+                        let pal: u8 = if i == 0u64 {
+                            gb.regs.ppu.bgp
+                        } else if i == 1u64 {
+                            gb.regs.ppu.obp0
+                        } else {
+                            gb.regs.ppu.obp1
+                        }
+                        v.text(lbl, width: .fixed(4), height: .fixed(1), foreground: lbl_st.foreground, attributes: lbl_st.attributes)
+                        v.rich { v =>
+                            for j in 0..4u64 {
+                                let shift: u8 = (j * 2u64).to_u8()
+                                let shade: u8 = (pal >> shift) & 3u8
+                                let rgb: Rgb8 = panels_pal_dmg_rgb(shade)
+                                v.span("  ", panels_pal_swatch_style(rgb))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn panels_oam_pal_label(attr: u8) -> str {
+    let s: str = "PAL"
+    s.push_u64((attr & 7u8).to_u64())
+    s
+}
+
+/// Active OAM sprite table (up to 10 on-screen entries): idx, screen X/Y, tile, attr,
+/// and decoded `PRI Y X PAL VBK` flags.
+priv fn panels_draw_oam<Msg>(mut v: tui.View<Msg>, gb: gb_core.Gb) {
+    let th = v.theme()
+    let cgb: bool = gb.regs.bus.model == gb_core.MODEL_CGB
+    let title_st = tui.Style { foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true }
+    let text_st = tui.Style { foreground: th.text.foreground, attributes: th.text.attributes }
+    let quiet_st = tui.Style { foreground: th.quiet.foreground, attributes: th.quiet.attributes }
+    let faint_st = tui.Style { foreground: th.faint.foreground, attributes: th.faint.attributes }
+    let accent_st = tui.Style { foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true }
+    let warn_st = tui.Style { foreground: th.warn.foreground, attributes: th.warn.attributes, bold: true }
+    let line_s: str = "line sprites: "
+    line_s.push_u64(gb.regs.ppu.line_sprite_count.to_u64())
+    v.col_keyed("oam", width: .Fill, gap: 0) { v =>
+        v.row_keyed("oam_head", width: .Fill, height: .fixed(1), gap: 1) { v =>
+            v.text("OAM SPRITES", height: .fixed(1), foreground: title_st.foreground, attributes: title_st.attributes, bold: true)
+            v.text("X/Y = OAM-8/-16", height: .fixed(1), foreground: faint_st.foreground, attributes: faint_st.attributes)
+            v.spacer(.Fill, .fixed(1))
+            v.text(line_s, height: .fixed(1), foreground: quiet_st.foreground, attributes: quiet_st.attributes)
+        }
+        v.row_keyed("oam_cols", width: .Fill, height: .fixed(1), gap: 1) { v =>
+            v.text("IDX", width: .fixed(3), height: .fixed(1), foreground: quiet_st.foreground, attributes: quiet_st.attributes, align: .End)
+            v.text("X", width: .fixed(3), height: .fixed(1), foreground: quiet_st.foreground, attributes: quiet_st.attributes, align: .End)
+            v.text("Y", width: .fixed(3), height: .fixed(1), foreground: quiet_st.foreground, attributes: quiet_st.attributes, align: .End)
+            v.text("TILE", width: .fixed(4), height: .fixed(1), foreground: quiet_st.foreground, attributes: quiet_st.attributes, align: .End)
+            v.text("ATTR", width: .fixed(4), height: .fixed(1), foreground: quiet_st.foreground, attributes: quiet_st.attributes, align: .End)
+            v.text("FLAGS", height: .fixed(1), foreground: quiet_st.foreground, attributes: quiet_st.attributes)
+        }
+        let shown: u64 = 0
+        for i in 0..40u64 {
+            if shown < 10u64 {
+                let base: u64 = i * 4u64
+                let y: u8 = gb.mem.oam[base]
+                let x: u8 = gb.mem.oam[base + 1u64]
+                let tile: u8 = gb.mem.oam[base + 2u64]
+                let attr: u8 = gb.mem.oam[base + 3u64]
+                if x >= 8u8 && x < 168u8 && y >= 16u8 && y < 160u8 {
+                    shown = shown + 1u64
+                    v.indexed(i) { v =>
+                        v.row_keyed("oam_row", width: .Fill, height: .fixed(1), gap: 1) { v =>
+                            let idx_s: str = ""
+                            idx_s.push_u64(i)
+                            v.text(idx_s, width: .fixed(3), height: .fixed(1), foreground: quiet_st.foreground, attributes: quiet_st.attributes, align: .End)
+                            let sx_s: str = ""
+                            sx_s.push_u64(x.to_u64() - 8u64)
+                            v.text(sx_s, width: .fixed(3), height: .fixed(1), foreground: text_st.foreground, attributes: text_st.attributes, align: .End)
+                            let sy_s: str = ""
+                            sy_s.push_u64(y.to_u64() - 16u64)
+                            v.text(sy_s, width: .fixed(3), height: .fixed(1), foreground: text_st.foreground, attributes: text_st.attributes, align: .End)
+                            v.text(fmt_hex2(tile), width: .fixed(4), height: .fixed(1), foreground: text_st.foreground, attributes: text_st.attributes, align: .End)
+                            v.text(fmt_hex2(attr), width: .fixed(4), height: .fixed(1), foreground: text_st.foreground, attributes: text_st.attributes, align: .End)
+                            let pal_s: str = if cgb {
+                                panels_oam_pal_label(attr)
+                            } else if (attr & 16u8) != 0u8 {
+                                "PAL1"
+                            } else {
+                                "PAL0"
+                            }
+                            let pal_on: bool = if cgb { (attr & 7u8) != 0u8 } else { (attr & 16u8) != 0u8 }
+                            let at: u8 = attr
+                            v.rich { v =>
+                                v.span("PRI", if (at & 128u8) != 0u8 { warn_st } else { faint_st })
+                                v.span(" ", quiet_st)
+                                v.span("Y", if (at & 64u8) != 0u8 { text_st } else { faint_st })
+                                v.span(" ", quiet_st)
+                                v.span("X", if (at & 32u8) != 0u8 { text_st } else { faint_st })
+                                v.span(" ", quiet_st)
+                                v.span(pal_s, if pal_on { accent_st } else { quiet_st })
+                                if cgb {
+                                    v.span(" ", quiet_st)
+                                    v.span(if (at & 8u8) != 0u8 { "VBK1" } else { "VBK0" }, if (at & 8u8) != 0u8 { accent_st } else { quiet_st })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if shown == 0u64 {
+            v.text("no active sprites", width: .Fill, height: .fixed(1), foreground: quiet_st.foreground, attributes: quiet_st.attributes)
+        }
+    }
+}
+
+/// PPU inspector panel: PPU registers, CGB/DMG palettes, and the active OAM sprite table.
+pub fn draw_ppu_panel<Msg>(mut v: tui.View<Msg>, gb: gb_core.Gb) {
+    v.col_keyed("ppu-panel", width: .Fill, height: .Hug, gap: 0) { v =>
+        panels_draw_ppu_regs(mut v, gb)
+        v.divider()
+        panels_draw_palettes(mut v, gb)
+        v.divider()
+        panels_draw_oam(mut v, gb)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// VRAM / tilemap canvas and hex viewer
+// ---------------------------------------------------------------------------
+
+/// VRAM inspector: bank/tilemap header, painted canvas, stats line, and an 8-row
+/// hex+ASCII memory viewer starting at `mem_cursor & 0xFFF0`.
+pub fn draw_vram_panel<Msg>(mut v: tui.View<Msg>, gb: gb_core.Gb, rom: [u8], vram_bank: gb_core.VramBank, tilemap_sel: u8, mem_cursor: u16) {
+    let th = v.theme()
+    let bank_label: str = if vram_bank.to_u64() == 1u64 { "VRAM Bank 1" } else { "VRAM Bank 0" }
+    let map_label: str = if tilemap_sel == 0u8 { "Tilemap 9800" } else { "Tilemap 9C00" }
+    let map_suffix: str = if tilemap_sel == 0u8 { "9800" } else { "9C00" }
+    let base_addr: u16 = mem_cursor & 0xFFF0u16
+    let base_hex: str = fmt_hex4(base_addr)
+    let label_st: tui.Style = .{ foreground: th.quiet.foreground, attributes: th.quiet.attributes }
+    let value_st: tui.Style = .{ foreground: th.text.foreground, attributes: th.text.attributes }
+    let accent_st: tui.Style = .{ foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true }
+
+    v.col_keyed("vram-panel", width: .Fill, height: .Hug, gap: 0) { v =>
+        v.row_keyed("vram-hdr", width: .Fill, height: .fixed(1u16), gap: 1) { v =>
+            v.text(bank_label, foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
+            v.spacer(.Fill, .fixed(1u16))
+            v.text(map_label, foreground: th.accent.foreground, attributes: th.accent.attributes)
+        }
+
+        v.canvas("vram_canvas", width: .Fill, height: .fixed(10u16), tag: CANVAS_TAG_VRAM)
+
+        v.rich { v =>
+            v.span("Tile data ", label_st)
+            v.span("8000-97FF", value_st)
+            v.span("  2bpp 16B/tile  Map ", label_st)
+            v.span(map_suffix, accent_st)
+            v.span("  Mem ", label_st)
+            v.span(base_hex, accent_st)
+        }
+
+        for row in 0u64..8u64 {
+            let row_off: u16 = (row * 16u64).to_u16()
+            let line: str = panels_vram_mem_row(gb, rom, base_addr, row_off)
+            v.text(line, width: .Fill, height: .fixed(1u16), foreground: th.text.foreground, attributes: th.text.attributes)
+        }
+    }
+}
+
+/// Paints the VRAM canvas using truecolor half-block cells (`▀`, upper pixel = fg,
+/// lower pixel = bg). Left half: tile preview from the selected VRAM bank (16 tiles
+/// across = 128 px). Right half: BG tilemap preview (0x9800 / 0x9C00). Zero heap or
+/// stack allocations; all addresses are bounded to VRAM.
+pub fn paint_vram_canvas(gb: gb_core.Gb, vram_bank: gb_core.VramBank, tilemap_sel: u8, area: ui.tokens.Area, mut g: terminal.Grid) {
+    let cols: u64 = area.w.to_u64()
+    let raw_rows: u64 = area.h.to_u64()
+    if cols == 0u64 || raw_rows == 0u64 { return }
+
+    let rows: u64 = std.num.min<u64>(raw_rows, 128u64)
+    let bank_off: u64 = vram_bank.to_u64() * 8192u64
+    let map_base: u64 = if tilemap_sel == 0u8 { 0x1800u64 } else { 0x1C00u64 }
+    let base_col: u64 = area.x.to_u64()
+    let base_row: u64 = area.y.to_u64()
+
+    let left_cols: u64 = cols / 2u64
+    let right_x0: u64 = left_cols + 1u64
+    let right_cols: u64 = if cols > right_x0 { cols - right_x0 } else { 0u64 }
+    let left_draw: u64 = std.num.min<u64>(left_cols, 128u64)
+    let right_draw: u64 = std.num.min<u64>(right_cols, 128u64)
+
+    // Left half: 16 tiles wide (128 px), tile index = tile_row * 16 + tile_col.
+    for c in 0u64..left_draw {
+        let tx: u64 = c / 8u64
+        let bx: u8 = (c % 8u64).to_u8()
+        for r in 0u64..rows {
+            let py0: u64 = r * 2u64
+            let py1: u64 = py0 + 1u64
+            let tile0: u16 = ((py0 / 8u64) * 16u64 + tx).to_u16()
+            let tile1: u16 = ((py1 / 8u64) * 16u64 + tx).to_u16()
+            let ci0: u8 = panels_vram_tile_ci(gb, bank_off, tile0, bx, (py0 % 8u64).to_u8())
+            let ci1: u8 = panels_vram_tile_ci(gb, bank_off, tile1, bx, (py1 % 8u64).to_u8())
+            let up: u32 = panels_vram_color(gb, 0u8, ci0)
+            let lo: u32 = panels_vram_color(gb, 0u8, ci1)
+            panels_vram_put_cell(mut g, base_col + c, base_row + r, up, lo)
+        }
+    }
+
+    // Right half: 32x32-tile BG map; unsigned tile indices.
+    for c in 0u64..right_draw {
+        let tx: u64 = c / 8u64
+        let bx: u8 = (c % 8u64).to_u8()
+        for r in 0u64..rows {
+            let py0: u64 = r * 2u64
+            let py1: u64 = py0 + 1u64
+            let cell0: u64 = (py0 / 8u64) * 32u64 + tx
+            let cell1: u64 = (py1 / 8u64) * 32u64 + tx
+            let tile0: u8 = gb.mem.vram[bank_off + map_base + cell0]
+            let tile1: u8 = gb.mem.vram[bank_off + map_base + cell1]
+            let ci0: u8 = panels_vram_tile_ci(gb, bank_off, tile0.to_u16(), bx, (py0 % 8u64).to_u8())
+            let ci1: u8 = panels_vram_tile_ci(gb, bank_off, tile1.to_u16(), bx, (py1 % 8u64).to_u8())
+            let pal0: u8 = panels_vram_map_pal(gb, map_base, cell0)
+            let pal1: u8 = panels_vram_map_pal(gb, map_base, cell1)
+            let up: u32 = panels_vram_color(gb, pal0, ci0)
+            let lo: u32 = panels_vram_color(gb, pal1, ci1)
+            panels_vram_put_cell(mut g, base_col + right_x0 + c, base_row + r, up, lo)
+        }
+    }
+}
+
+/// One hex+ASCII memory row: `AAAA: XX ... XX  ascii` (16 bytes).
+@overflow(wrap)
+priv fn panels_vram_mem_row(gb: gb_core.Gb, rom: [u8], base: u16, row_off: u16) -> str {
+    let row_addr: u16 = base.wrapping_add(row_off)
+    let s: str = ""
+    s.push(fmt_hex4(row_addr))
+    s.push(": ")
+    for i in 0u64..16u64 {
+        let addr: u16 = row_addr.wrapping_add(i.to_u16())
+        let b: u8 = gb_core.bus_peek(gb, rom, addr)
+        s.push(fmt_hex2(b))
+        s.push(" ")
+    }
+    s.push(" ")
+    for i in 0u64..16u64 {
+        let addr: u16 = row_addr.wrapping_add(i.to_u16())
+        let b: u8 = gb_core.bus_peek(gb, rom, addr)
+        let ch: u8 = if b >= 0x20u8 && b <= 0x7Eu8 { b } else { 46u8 }
+        s.push_byte(ch)
+    }
+    s
+}
+
+/// 2bpp tile pixel color index (0..3) from VRAM at `bank_off` for `tile`.
+priv fn panels_vram_tile_ci(gb: gb_core.Gb, bank_off: u64, tile: u16, px: u8, py: u8) -> u8 {
+    let off: u64 = bank_off + tile.to_u64() * 16u64 + py.to_u64() * 2u64
+    let lo: u8 = gb.mem.vram[off]
+    let hi: u8 = gb.mem.vram[off + 1u64]
+    let bit: u8 = 7u8 - px
+    let lo_bit: u8 = (lo >> bit) & 1u8
+    let hi_bit: u8 = (hi >> bit) & 1u8
+    lo_bit | (hi_bit << 1u8)
+}
+
+/// CGB BG attribute palette index from VRAM bank 1; DMG has no attribute map.
+priv fn panels_vram_map_pal(gb: gb_core.Gb, map_base: u64, cell: u64) -> u8 {
+    if gb.regs.bus.model == gb_core.MODEL_CGB {
+        let attr: u8 = gb.mem.vram[8192u64 + map_base + cell]
+        attr & 7u8
+    } else {
+        0u8
+    }
+}
+
+/// ABGR packed pixel color: CGB palette `pal` via RGB555 conversion, DMG via BGP shades.
+priv fn panels_vram_color(gb: gb_core.Gb, pal: u8, ci: u8) -> u32 {
+    if gb.regs.bus.model == gb_core.MODEL_CGB {
+        let off: u64 = pal.to_u64() * 8u64 + ci.to_u64() * 2u64
+        let lo: u8 = gb.mem.bg_pal[off]
+        let hi: u8 = gb.mem.bg_pal[off + 1u64]
+        let word: u16 = lo.to_u16() | (hi.to_u16() << 8u16)
+        gb_core.rgb555_to_rgba(word & 0x7FFFu16, gb.regs.ppu.color_mode)
+    } else {
+        let shift: u8 = ci * 2u8
+        let shade: u8 = (gb.regs.ppu.bgp >> shift) & 3u8
+        if shade == 0u8 {
+            0xFFD0F8E0u32
+        } else if shade == 1u8 {
+            0xFF70C088u32
+        } else if shade == 2u8 {
+            0xFF566834u32
+        } else {
+            0xFF201808u32
+        }
+    }
+}
+
+/// Paints one half-block cell: `upper` as fg, `lower` as bg, glyph U+2580.
+priv fn panels_vram_put_cell(mut g: terminal.Grid, col: u64, row: u64, upper: u32, lower: u32) {
+    let fg: terminal.Color = terminal.Color.Rgb {
+        r: (upper & 0xFFu32).to_u8(),
+        g: ((upper >> 8u32) & 0xFFu32).to_u8(),
+        b: ((upper >> 16u32) & 0xFFu32).to_u8(),
+    }
+    let bg: terminal.Color = terminal.Color.Rgb {
+        r: (lower & 0xFFu32).to_u8(),
+        g: ((lower >> 8u32) & 0xFFu32).to_u8(),
+        b: ((lower >> 16u32) & 0xFFu32).to_u8(),
+    }
+    let st: terminal.Style = terminal.Style { fg: fg, bg: bg, attr: terminal.ATTR_NONE }
+    terminal.put_char(mut g, col, row, std.text.Char(0x2580u32), st)
+}

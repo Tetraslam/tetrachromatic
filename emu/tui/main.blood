@@ -1,0 +1,423 @@
+namespace gb_tui
+
+/// Default frame count for a headless render.
+priv const CLI_DEFAULT_FRAMES: u64 = 1u64
+/// Default grid width in cells for a headless render.
+priv const CLI_DEFAULT_COLS: u16 = 100u16
+/// Default grid height in cells for a headless render.
+priv const CLI_DEFAULT_ROWS: u16 = 36u16
+/// Largest grid width in cells (matches `terminal.MAX_TERM_COLS`).
+priv const CLI_MAX_COLS: u16 = terminal.MAX_TERM_COLS.to_u16()
+/// Largest grid height in cells (matches `terminal.MAX_TERM_ROWS`).
+priv const CLI_MAX_ROWS: u16 = terminal.MAX_TERM_ROWS.to_u16()
+/// Highest selectable inspector tab index.
+priv const CLI_MAX_TAB: u8 = 2u8
+/// Nanoseconds per emulated frame at 60 fps.
+priv const FRAME_NS: u64 = 16_666_667u64
+/// Delay before retrying an unsettled render pass.
+priv const SETTLE_RETRY_NS: u64 = 16_000_000u64
+/// Interactive window title.
+priv const APP_TITLE: str = "tetrachromatic"
+
+/// How the process should run, as selected by the command line.
+@derive(Copy, Eq, std.Show)
+pub enum CliMode {
+    Interactive,
+    Headless,
+    Help,
+    Invalid,
+}
+
+/// Parsed command-line configuration for `gb_tui`.
+@derive(Eq, std.Show)
+pub struct CliConfig {
+    pub mode: CliMode = .Interactive
+    pub rom_path: str = ""
+    pub frames: u64 = CLI_DEFAULT_FRAMES
+    pub cols: u16 = CLI_DEFAULT_COLS
+    pub rows: u16 = CLI_DEFAULT_ROWS
+    pub tab: u8 = 0u8
+    pub ansi: bool = false
+    pub lcd_only: bool = false
+    pub message: str = ""
+}
+
+/// Internal parse failure carrying a user-facing message.
+priv struct CliError {
+    msg: str,
+}
+
+/// Command-line usage text for `gb_tui`.
+pub fn usage_text() -> str {
+    """
+    usage: gb_tui <rom.gb>
+           gb_tui --headless-render <rom.gb> [options]
+           gb_tui --help | -h
+
+    modes:
+      <rom.gb>                     run interactively in the terminal
+      --headless-render <rom.gb>   render frames headlessly and exit
+
+    options (headless only):
+      --frames N      frames to render, >= 1 (default: 1)
+      --cols C        grid width in cells, 1..1024 (default: 100)
+      --rows R        grid height in cells, 1..512 (default: 36)
+      --tab 0|1|2     starting tab: 0 CPU, 1 PPU, 2 VRAM (default: 0)
+      --ansi          emit ANSI escape output instead of plain text
+      --lcd-only      emit standalone 24-bit ANSI half-block LCD frame only
+
+    keys:
+      Space           pause / resume emulation
+      [ or R          rewind one frame       ]  forward one frame
+      N               step one instruction   S or F  step one frame
+      B               toggle breakpoint at PC
+      C               cycle color mode       V  toggle VRAM bank   M  toggle tilemap
+      1..4            toggle APU channel 1..4
+      Tab             next inspector tab
+      PgUp / PgDn     scroll memory (- / = also)
+      Q or Ctrl-C     quit
+      Arrows          d-pad    Z A    X B    Enter Start    Backspace Select
+
+    """
+}
+
+/// Builds an `Invalid` config carrying an error message.
+priv fn cli_invalid(move msg: str) -> CliConfig {
+    CliConfig { mode: .Invalid, message: msg }
+}
+
+/// True when `--help` or `-h` appears anywhere in `args`.
+priv fn cli_has_help(args: [str]) -> bool {
+    for a in args {
+        if a == "--help" || a == "-h" {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the value following the flag at `i`, advancing `i` onto it.
+priv fn cli_next_value(args: [str], mut i: u64, flag: str) -> str fails { CliError } {
+    i += 1u64
+    if i >= args.len() {
+        fail CliError { msg: "$flag requires a value" }
+    }
+    args[i].clone()
+}
+
+/// Parses a decimal flag value, mapping number failures to `CliError`.
+priv fn cli_parse_u64(flag: str, raw: str) -> u64 fails { CliError } {
+    let n: u64 = try {
+        std.num.parse_u64(raw)?
+    } catch {
+        std.Malformed { .. } => { fail CliError { msg: "$flag: invalid number: $raw" } },
+        std.Overflow { .. } => { fail CliError { msg: "$flag: number too large: $raw" } },
+    }
+    n
+}
+
+/// Parses `args` (first element is the first user argument), reporting failures as `Invalid`.
+pub fn parse_cli_args(args: [str]) -> CliConfig {
+    let cfg: CliConfig = try {
+        parse_cli_args_inner(args)?
+    } catch {
+        CliError { msg } => cli_invalid(move msg),
+    }
+    cfg
+}
+
+/// Parses `args`, failing with `CliError` on malformed input.
+priv fn parse_cli_args_inner(args: [str]) -> CliConfig fails { CliError } {
+    if args.len() == 0u64 {
+        fail CliError { msg: "missing <rom.gb> (try --help)" }
+    }
+    if cli_has_help(args) {
+        return CliConfig { mode: .Help }
+    }
+    let cfg = CliConfig { mode: .Interactive }
+    let saw_opt = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--headless-render" {
+            if cfg.rom_path.len() > 0u64 {
+                fail CliError { msg: "ROM path specified more than once" }
+            }
+            let rom = cli_next_value(args, mut i, "--headless-render")?
+            if rom.len() == 0u64 {
+                fail CliError { msg: "--headless-render: empty ROM path" }
+            }
+            cfg.mode = .Headless
+            cfg.rom_path = rom
+        } else if a == "--frames" {
+            saw_opt = true
+            let raw = cli_next_value(args, mut i, "--frames")?
+            let n = cli_parse_u64("--frames", raw)?
+            if n == 0u64 {
+                fail CliError { msg: "--frames must be at least 1" }
+            }
+            cfg.frames = n
+        } else if a == "--cols" {
+            saw_opt = true
+            let raw = cli_next_value(args, mut i, "--cols")?
+            let n = cli_parse_u64("--cols", raw)?
+            if n == 0u64 || n > CLI_MAX_COLS.to_u64() {
+                fail CliError { msg: "--cols must be between 1 and 1024" }
+            }
+            cfg.cols = n.to_u16()
+        } else if a == "--rows" {
+            saw_opt = true
+            let raw = cli_next_value(args, mut i, "--rows")?
+            let n = cli_parse_u64("--rows", raw)?
+            if n == 0u64 || n > CLI_MAX_ROWS.to_u64() {
+                fail CliError { msg: "--rows must be between 1 and 512" }
+            }
+            cfg.rows = n.to_u16()
+        } else if a == "--tab" {
+            saw_opt = true
+            let raw = cli_next_value(args, mut i, "--tab")?
+            let n = cli_parse_u64("--tab", raw)?
+            if n > CLI_MAX_TAB.to_u64() {
+                fail CliError { msg: "--tab must be 0, 1, or 2" }
+            }
+            cfg.tab = n.to_u8()
+        } else if a == "--ansi" {
+            saw_opt = true
+            cfg.ansi = true
+        } else if a == "--lcd-only" {
+            saw_opt = true
+            cfg.lcd_only = true
+        } else if a.starts_with("--") {
+            fail CliError { msg: "unknown option: $a" }
+        } else if a.len() > 0u64 && a.byte(0) == '-' {
+            fail CliError { msg: "unknown option: $a" }
+        } else if a.len() == 0u64 {
+            fail CliError { msg: "empty argument" }
+        } else if cfg.mode == CliMode.Interactive && cfg.rom_path.len() == 0u64 {
+            cfg.rom_path = a
+        } else {
+            fail CliError { msg: "unexpected argument: $a" }
+        }
+        i += 1u64
+    }
+    if cfg.mode != CliMode.Headless && saw_opt {
+        fail CliError { msg: "headless options require --headless-render <rom.gb>" }
+    }
+    if cfg.rom_path.len() == 0u64 {
+        fail CliError { msg: "missing <rom.gb> (try --help)" }
+    }
+    cfg
+}
+
+/// Extracts the final path component as the displayed ROM name.
+priv fn rom_basename(path: str) -> str {
+    let n: u64 = path.len()
+    let i: u64 = n
+    while i > 0u64 {
+        i = i - 1u64
+        if path.byte(i) == 47u8 {
+            return path[(i + 1u64)..n].clone()
+        }
+    }
+    path.clone()
+}
+
+/// Writes `s` followed by a newline to stdout; false on write failure.
+priv fn write_stdout_line(s: str) -> bool needs { std.sys.Stdio } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(s)
+    out.push_byte(10u8)
+    let ok: bool = try {
+        std.sys.Stdio.write_out(out)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+/// Writes usage to stdout and returns the help exit status.
+priv fn run_help() -> u8 needs { std.sys.Stdio } {
+    if write_stdout_line(usage_text()) { 0u8 } else { 1u8 }
+}
+
+/// Reports an argument error to stderr and returns the usage exit status.
+priv fn run_invalid(cfg: CliConfig) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("gb_tui: ${cfg.message}")
+    std.sys.Stdio.eprintln(usage_text())
+    2u8
+}
+
+/// Reads a ROM from disk, printing an error and returning an empty vector on failure.
+priv fn read_rom(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let rom: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => Vec.new<u8>(),
+    }
+    rom
+}
+
+/// Runs one headless frame render for `cfg` and returns the exit status.
+priv fn run_headless(cfg: CliConfig) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let rom: Vec<u8> = read_rom(cfg.rom_path)
+    if rom.len() == 0u64 {
+        std.sys.Stdio.eprintln("gb_tui: cannot read ROM: ${cfg.rom_path}")
+        return 1u8
+    }
+    let name: str = rom_basename(cfg.rom_path)
+    let app: DebuggerApp = DebuggerApp.new(move rom, name, DEFAULT_REWIND_CAP)
+    app.step_n_frames(cfg.frames)
+    app.tab = InspectorTab.from_index(cfg.tab.to_u64())
+    let snap: str = if cfg.lcd_only {
+        render_fb_ansi_snapshot(app.fb, cfg.cols.to_u64(), cfg.rows.to_u64())
+    } else {
+        render_headless_snapshot(app, cfg.cols, cfg.rows, cfg.ansi)
+    }
+    if write_stdout_line(snap) { 0u8 } else { 1u8 }
+}
+
+/// Loads the ROM and runs the interactive TUI debugger.
+priv fn run_interactive_cmd(cfg: CliConfig) -> u8 needs { std.sys.Stdio, std.sys.Fs, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let rom: Vec<u8> = read_rom(cfg.rom_path)
+    if rom.len() == 0u64 {
+        std.sys.Stdio.eprintln("gb_tui: cannot read ROM: ${cfg.rom_path}")
+        return 1u8
+    }
+    let name: str = rom_basename(cfg.rom_path)
+    let app: DebuggerApp = DebuggerApp.new(move rom, name, DEFAULT_REWIND_CAP)
+    run_interactive(mut app)
+}
+
+/// Interactive terminal event loop for the debugger; returns the process exit status.
+pub fn run_interactive(mut app: DebuggerApp) -> u8 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let cfg: tui.RunConfig = tui.RunConfig {
+        alt_screen: true,
+        inline_rows: 0u16,
+        mouse: true,
+        kitty: true,
+        probes: true,
+        tick_ms: 0u64,
+        title: APP_TITLE,
+        init_cap: 256u64,
+    }
+    let h: terminal.Host = tui.open_host(cfg)
+    if !h.is_tty() {
+        let hc0: i32 = terminal.Host.close(move h)
+        if hc0 != 0 { return 1u8 }
+        return 1u8
+    }
+    let wch: terminal.WakeChannel = terminal.WakeChannel.open()
+    let caps: terminal.Caps = terminal.caps_for_env("xterm-256color", "truecolor", .None, .Some("ghostty"), false)
+    let ws: terminal.Winsize = h.size()
+    let cols: u16 = if ws.ws_col > 0u16 { ws.ws_col } else { CLI_DEFAULT_COLS }
+    let rows: u16 = if ws.ws_row > 0u16 { ws.ws_row } else { CLI_DEFAULT_ROWS }
+    let rt: tui.Runtime<AppMsg> = tui.Runtime.new<AppMsg>(cols, rows, ui.tokens.Theme.Dark, caps, cfg)
+    if ws.ws_col > 0u16 && ws.ws_row > 0u16 {
+        rt.resize(ws.ws_col, ws.ws_row)
+        rt.note_host_size(ws)
+    }
+    let scratch: [u8; 4096] = [0; 4096]
+    let events: Vec<terminal.Event> = Vec.with_capacity<terminal.Event>(64u64)
+    let quit = false
+    let status = 0i32
+    let next_frame: u64 = h.now()
+    if !wch.is_open() { status = 1i32 }
+    while !quit && status == 0i32 && h.is_tty() {
+        if app.should_quit { break }
+        let now0: u64 = h.now()
+        if !app.paused && now0 >= next_frame {
+            let _ = app.step_one_frame()
+            next_frame = now0 + FRAME_NS
+            rt.mark_dirty()
+            if app.should_quit { break }
+        }
+        if rt.modes.want != 0u8 {
+            if !h.apply(mut rt.modes) {
+                status = 1i32
+                break
+            }
+        }
+        if rt.is_dirty() {
+            let now1: u64 = h.now()
+            let _ = rt.render_with_canvas(now1, |mut v: tui.View<AppMsg>| -> () { app.draw_view(mut v) }, |d: tui.engine.Decl, l: tui.engine.Laid, mut g: terminal.Grid| -> () { app.paint_canvases(d, l, mut g) })
+            if !rt.flush(mut h) {
+                status = 1i32
+                break
+            }
+        }
+        let retry_dl: u64 = if rt.is_dirty() { h.now() + SETTLE_RETRY_NS } else { 0u64 }
+        let frame_dl: u64 = if app.paused { 0u64 } else { next_frame }
+        let wait_base: u64 = if frame_dl == 0u64 {
+            retry_dl
+        } else if retry_dl == 0u64 {
+            frame_dl
+        } else if frame_dl < retry_dl {
+            frame_dl
+        } else {
+            retry_dl
+        }
+        let deadline: u64 = rt.keys.wait_deadline(wait_base)
+        let ready: i32 = rt.poll_host(mut h, wch, deadline, mut scratch)
+        if ready < 0i32 {
+            status = 1i32
+            break
+        }
+        if (ready & terminal.WAIT_RESIZE) != 0 {
+            rt.mark_dirty()
+        }
+        let input_ready: bool = (ready & terminal.WAIT_INPUT) != 0 || rt.rx.len() > 0u64
+        let now2: u64 = h.now()
+        let dl_due: bool = if !input_ready && rt.keys.deadline != 0u64 {
+            if ready == 0i32 {
+                wait_base == 0u64 || wait_base >= rt.keys.deadline
+            } else {
+                now2 >= rt.keys.deadline
+            }
+        } else {
+            false
+        }
+        if input_ready || dl_due {
+            events.clear()
+            rt.step_bytes(b"", now2, mut events)
+            let en: u64 = events.len()
+            let i: u64 = 0u64
+            while i < en {
+                let ev: terminal.Event = events[i]
+                let _ = rt.route_event(ev)
+                match app.handle_event(ev) {
+                    tui.Action.Quit => { quit = true },
+                    tui.Action.Redraw => { rt.mark_dirty() },
+                    tui.Action.None => (),
+                }
+                if quit { break }
+                i = i + 1u64
+            }
+            rt.compact_rx()
+            h.sync_input_deadline(rt.keys.deadline)
+            if quit || app.should_quit { break }
+        }
+    }
+    terminal.WakeChannel.close(move wch)
+    let hc: i32 = terminal.Host.close(move h)
+    if status != 0i32 || hc != 0i32 { return 1u8 }
+    if quit || app.should_quit { 0u8 } else { 1u8 }
+}
+
+/// Entry point: parse arguments and run interactive, headless, or help mode.
+pub fn main() -> u8 {
+    provide { std.sys.Host, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+        let args: Vec<str> = std.os.args()
+        let cfg: CliConfig = parse_cli_args(args)
+        let rc: u8 = if cfg.mode == CliMode.Help {
+            run_help()
+        } else if cfg.mode == CliMode.Invalid {
+            run_invalid(cfg)
+        } else if cfg.mode == CliMode.Headless {
+            run_headless(cfg)
+        } else {
+            run_interactive_cmd(cfg)
+        }
+        rc
+    }
+}
