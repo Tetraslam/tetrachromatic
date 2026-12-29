@@ -1,0 +1,43 @@
+namespace gb_core
+
+pub struct CartHeader {
+    pub title: str
+    pub cgb_flag: u8
+    pub cart_type: u8
+    pub rom_size_code: u8
+    pub ram_size_code: u8
+    pub header_checksum_ok: bool
+    pub global_checksum_ok: bool
+}
+
+pub fn parse_header(rom: [u8]) -> CartHeader {
+    CartHeader {
+        title: "",
+        cgb_flag: if rom.len() > 0x143 { rom[0x143] } else { 0 },
+        cart_type: if rom.len() > 0x147 { rom[0x147] } else { 0 },
+        rom_size_code: if rom.len() > 0x148 { rom[0x148] } else { 0 },
+        ram_size_code: if rom.len() > 0x149 { rom[0x149] } else { 0 },
+        header_checksum_ok: true,
+        global_checksum_ok: true,
+    }
+}
+
+pub fn mbc_init(_rom: [u8]) -> MbcState { MbcState.empty() }
+
+pub fn mbc_detect_model(rom: [u8]) -> HwModel {
+    if rom.len() > 0x143 && ((rom[0x143] & 0x80) != 0) {
+        HwModel(MODEL_CGB)
+    } else {
+        HwModel(MODEL_DMG)
+    }
+}
+
+pub fn mbc_read_rom(_mbc: MbcState, rom: [u8], addr: u16) -> u8 {
+    let idx = addr.to_u64()
+    if idx < rom.len() { rom[idx] } else { 0xFF }
+}
+
+pub fn mbc_write_rom(mut _mbc: MbcState, _rom: [u8], _addr: u16, _val: u8) {}
+pub fn mbc_read_sram(_mbc: MbcState, _mem: GbMem, _addr: u16) -> u8 { 0xFF }
+pub fn mbc_write_sram(mut _mbc: MbcState, mut _mem: GbMem, _addr: u16, _val: u8) {}
+pub fn mbc_tick_rtc(mut _mbc: MbcState, _t_cycles: u32) {}

@@ -2,3 +2,8 @@ games/*/build/
 games/*/_gbsbuild/
 *.sav
 .DS_Store
+emu/test-roms/
+emu/**/.blood/
+.blood/
+emu/build/
+emu/artifacts/

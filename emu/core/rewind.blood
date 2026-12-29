@@ -1,0 +1,23 @@
+namespace gb_core
+
+pub struct RewindBuffer {
+    pub slots: Vec<Gb>
+    pub capacity: u64
+    pub head: u64
+    pub count: u64
+    pub cursor: u64
+}
+
+pub fn RewindBuffer.new(capacity: u64, template: Gb) -> RewindBuffer {
+    let cap = if capacity == 0 { 1 } else { capacity }
+    let slots = Vec.with_capacity<Gb>(cap)
+    for _i in 0..cap {
+        slots.push(template.clone())
+    }
+    RewindBuffer { slots, capacity: cap, head: 0, count: 0, cursor: 0 }
+}
+
+pub fn RewindBuffer.push(mut _r: RewindBuffer, _gb: Gb) {}
+pub fn RewindBuffer.rewind_one(mut _r: RewindBuffer, mut _gb: Gb) -> bool { false }
+pub fn RewindBuffer.forward_one(mut _r: RewindBuffer, mut _gb: Gb) -> bool { false }
+pub fn RewindBuffer.seek(mut _r: RewindBuffer, _idx: u64, mut _gb: Gb) -> bool { false }

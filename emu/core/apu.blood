@@ -1,0 +1,6 @@
+namespace gb_core
+
+pub fn apu_clock_frame_sequencer(mut _apu: ApuState) {}
+pub fn apu_tick(mut _apu: ApuState, _mem: GbMem, _t_cycles: u32, mut _audio: AudioSink) {}
+pub fn apu_read(_apu: ApuState, _mem: GbMem, _model: HwModel, _addr: u16) -> u8 { 0xFF }
+pub fn apu_write(mut _apu: ApuState, mut _mem: GbMem, _model: HwModel, _addr: u16, _val: u8) {}

@@ -1,0 +1,8 @@
+namespace gb_core
+
+pub fn bus_tick_m_cycle(mut _gb: Gb, _rom: [u8], mut _fb: FrameSink, mut _audio: AudioSink) {}
+pub fn bus_peek(_gb: Gb, _rom: [u8], _addr: u16) -> u8 { 0xFF }
+pub fn bus_read(mut _gb: Gb, _rom: [u8], _addr: u16, mut _fb: FrameSink, mut _audio: AudioSink) -> u8 { 0xFF }
+pub fn bus_write(mut _gb: Gb, _rom: [u8], _addr: u16, _val: u8, mut _fb: FrameSink, mut _audio: AudioSink) {}
+pub fn bus_set_buttons(mut _bus: BusState, _buttons: u8) {}
+pub fn bus_serial_len(gb: Gb) -> u64 { gb.regs.bus.serial_out_len.to_u64() }

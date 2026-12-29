@@ -1,0 +1,49 @@
+namespace gb_core
+
+/// Decoded SM83 instruction for the time-travel debugger & TUI/WASM disassembler.
+pub struct DisasmLine {
+    pub addr: u16
+    pub len: u8
+    pub bytes: [u8; 3]
+    pub text: str
+}
+
+/// Disassemble one instruction at `addr` using non-intrusive `bus_peek`.
+pub fn disasm_at(gb: Gb, rom: [u8], addr: u16) -> DisasmLine {
+    let b0 = bus_peek(gb, rom, addr)
+    DisasmLine { addr, len: 1, bytes: [b0, 0, 0], text: "NOP" }
+}
+
+/// Debugger breakpoint & memory watchpoint manager.
+pub const MAX_BREAKPOINTS: u64 = 32
+pub const MAX_WATCHPOINTS: u64 = 16
+
+@derive(Copy, Eq)
+pub struct Watchpoint {
+    pub addr: u16
+    pub enabled: bool
+    pub on_read: bool
+    pub on_write: bool
+}
+
+pub struct DebugState {
+    pub breakpoints: [u16; 32]
+    pub bp_count: u8
+    pub watchpoints: [Watchpoint; 16]
+    pub wp_count: u8
+    pub hit_bp: bool
+    pub hit_wp: bool
+    pub hit_addr: u16
+}
+
+pub fn DebugState.new() -> DebugState {
+    DebugState {
+        breakpoints: [0u16; 32],
+        bp_count: 0,
+        watchpoints: [Watchpoint { addr: 0, enabled: false, on_read: false, on_write: false }; 16],
+        wp_count: 0,
+        hit_bp: false,
+        hit_wp: false,
+        hit_addr: 0,
+    }
+}

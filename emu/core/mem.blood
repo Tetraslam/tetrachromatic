@@ -1,0 +1,507 @@
+namespace gb_core
+
+/// Sharp SM83 CPU state.
+@derive(Copy, Eq)
+pub struct CpuState {
+    pub a: u8
+    pub f: u8
+    pub b: u8
+    pub c: u8
+    pub d: u8
+    pub e: u8
+    pub h: u8
+    pub l: u8
+    pub sp: u16
+    pub pc: u16
+    pub ime: bool
+    pub ei_delay: u8
+    pub halted: bool
+    pub halt_bug: bool
+    pub stopped: bool
+    pub double_speed: bool
+    pub speed_switch_armed: bool
+    pub speed_switch_cycles: u16
+    pub mooneye_hit: bool
+    pub mooneye_pass: bool
+    pub mooneye_fail: bool
+    pub total_m_cycles: u64
+    pub total_t_cycles: u64
+}
+
+/// Cycle-accurate Timer/DIV state.
+@derive(Copy, Eq)
+pub struct TimerState {
+    pub sys_counter: u16
+    pub tima: u8
+    pub tma: u8
+    pub tac: u8
+    pub prev_and_bit: bool
+    pub overflow_pending: bool
+    pub reload_cycle: bool
+}
+
+/// Dot-accurate PPU state with refinement-typed mode, scanline, and sprite count.
+@derive(Copy, Eq)
+pub struct PpuState {
+    pub lcdc: u8
+    pub stat: u8
+    pub scy: u8
+    pub scx: u8
+    pub ly: Scanline
+    pub lyc: u8
+    pub bgp: u8
+    pub obp0: u8
+    pub obp1: u8
+    pub wy: u8
+    pub wx: u8
+    pub bcps: u8
+    pub ocps: u8
+    pub opri: u8
+    pub mode: PpuMode
+    pub dot: u16
+    pub phys_line: Scanline
+    pub stat_irq_line: bool
+    pub stat_write_glitch: bool
+    pub window_ly: u8
+    pub wy_triggered: bool
+    pub lcd_just_enabled: bool
+    pub frame_ready: bool
+    pub frame_count: u64
+    pub mode3_len: u16
+    pub line_sprites: [u8; 10]
+    pub line_sprite_count: SpriteCount
+    pub render_enabled: bool
+    pub color_mode: ColorMode
+    pub line_rendered: bool
+    pub lyc_eq: bool
+}
+
+/// 4-channel APU + stereo mixer + resampler state.
+pub struct ApuState {
+    pub enabled: bool
+    pub nr50: u8
+    pub nr51: u8
+    pub frame_seq_step: ApuStep
+    pub prev_div_apu_bit: bool
+    // Channel 1 (Pulse + Sweep)
+    pub ch1_enabled: bool
+    pub ch1_dac: bool
+    pub ch1_nr10: u8
+    pub ch1_nr11: u8
+    pub ch1_nr12: u8
+    pub ch1_nr13: u8
+    pub ch1_nr14: u8
+    pub ch1_length: u16
+    pub ch1_timer: u16
+    pub ch1_duty_pos: u8
+    pub ch1_vol: u8
+    pub ch1_env_timer: u8
+    pub ch1_sweep_enabled: bool
+    pub ch1_sweep_timer: u8
+    pub ch1_sweep_shadow: u16
+    pub ch1_sweep_neg_used: bool
+    // Channel 2 (Pulse)
+    pub ch2_enabled: bool
+    pub ch2_dac: bool
+    pub ch2_nr21: u8
+    pub ch2_nr22: u8
+    pub ch2_nr23: u8
+    pub ch2_nr24: u8
+    pub ch2_length: u16
+    pub ch2_timer: u16
+    pub ch2_duty_pos: u8
+    pub ch2_vol: u8
+    pub ch2_env_timer: u8
+    // Channel 3 (Wave)
+    pub ch3_enabled: bool
+    pub ch3_dac: bool
+    pub ch3_nr30: u8
+    pub ch3_nr31: u8
+    pub ch3_nr32: u8
+    pub ch3_nr33: u8
+    pub ch3_nr34: u8
+    pub ch3_length: u16
+    pub ch3_timer: u16
+    pub ch3_pos: u8
+    pub ch3_sample_buf: u8
+    pub ch3_just_read: bool
+    pub ch3_read_ticks_ago: u8
+    // Channel 4 (Noise)
+    pub ch4_enabled: bool
+    pub ch4_dac: bool
+    pub ch4_nr41: u8
+    pub ch4_nr42: u8
+    pub ch4_nr43: u8
+    pub ch4_nr44: u8
+    pub ch4_length: u16
+    pub ch4_timer: u32
+    pub ch4_lfsr: u16
+    pub ch4_vol: u8
+    pub ch4_env_timer: u8
+    // Resampler & Mixer
+    pub audio_enabled: bool
+    pub sample_rate: u32
+    pub sample_accum: u64
+    pub hp_cap_l: f32
+    pub hp_cap_r: f32
+    pub ch_mute_mask: u8
+    pub accum_l: f32
+    pub accum_r: f32
+    pub accum_ticks: u32
+}
+
+/// Cartridge mapper + RTC state.
+@derive(Copy, Eq)
+pub struct MbcState {
+    pub mbc_type: u8
+    pub has_ram: bool
+    pub has_battery: bool
+    pub has_rtc: bool
+    pub has_rumble: bool
+    pub is_mbc1m: bool
+    pub rom_bank_count: u16
+    pub ram_bank_count: u8
+    pub ram_enabled: bool
+    pub rom_bank_lo: u8
+    pub rom_bank_hi: u8
+    pub ram_bank: RamBank4
+    pub banking_mode: u8
+    pub rom_bank_effective: RomBank9
+    pub rtc_reg_select: u8
+    pub rtc_latch_prev: u8
+    pub rtc_sec: u8
+    pub rtc_min: u8
+    pub rtc_hour: u8
+    pub rtc_day_lo: u8
+    pub rtc_day_hi: u8
+    pub rtc_latched_sec: u8
+    pub rtc_latched_min: u8
+    pub rtc_latched_hour: u8
+    pub rtc_latched_day_lo: u8
+    pub rtc_latched_day_hi: u8
+    pub rtc_subsec_t_cycles: u32
+    pub rumble_on: bool
+    pub sram_dirty: bool
+}
+
+/// Bus, interrupt, DMA, joypad, serial, and CGB control state.
+@derive(Copy, Eq)
+pub struct BusState {
+    pub if_reg: u8
+    pub ie_reg: u8
+    pub joyp_select: u8
+    pub buttons: u8
+    pub sb: u8
+    pub sc: u8
+    pub serial_cycles: u16
+    pub serial_bits_left: u8
+    pub vram_bank: VramBank
+    pub wram_bank: WramBank
+    pub oam_dma_active: bool
+    pub oam_dma_src: u16
+    pub oam_dma_byte: u8
+    pub oam_dma_delay: u8
+    pub oam_dma_pending: bool
+    pub oam_dma_pending_src: u16
+    pub oam_dma_pending_delay: u8
+    pub hdma_src: u16
+    pub hdma_dst: u16
+    pub hdma_remaining: u8
+    pub hdma_active: bool
+    pub hdma_mode: u8
+    pub hdma_hblank_done: bool
+    pub cgb_rp: u8
+    pub cgb_ff72: u8
+    pub cgb_ff73: u8
+    pub cgb_ff74: u8
+    pub cgb_ff75: u8
+    pub model: HwModel
+    pub blargg_sram_snoop: bool
+    pub serial_out_len: u16
+}
+
+/// Compact register bundle (all refinement-typed hardware registers).
+pub struct GbRegs {
+    pub cpu: CpuState
+    pub timer: TimerState
+    pub ppu: PpuState
+    pub apu: ApuState
+    pub mbc: MbcState
+    pub bus: BusState
+}
+
+/// Flat C-ABI-compatible memory block (zero-copy across native/WASM/Python).
+/// Intentionally non-Copy to avoid accidental stack copies; use `.clone()` for snapshots.
+@repr(C)
+pub struct GbMem {
+    pub wram: [u8; 32768]
+    pub vram: [u8; 16384]
+    pub sram: [u8; 131072]
+    pub oam: [u8; 160]
+    pub hram: [u8; 127]
+    pub bg_pal: [u8; 64]
+    pub obj_pal: [u8; 64]
+    pub wave_ram: [u8; 16]
+    pub serial_buf: [u8; 4096]
+}
+
+/// Complete deterministic Game Boy / Game Boy Color machine state (excluding read-only ROM).
+pub struct Gb {
+    pub regs: GbRegs
+    pub mem: GbMem
+}
+
+pub fn GbMem.new() -> GbMem {
+    GbMem {
+        wram: [0u8; 32768],
+        vram: [0u8; 16384],
+        sram: [0u8; 131072],
+        oam: [0u8; 160],
+        hram: [0u8; 127],
+        bg_pal: [0xFFu8; 64],
+        obj_pal: [0xFFu8; 64],
+        wave_ram: [0u8; 16],
+        serial_buf: [0u8; 4096],
+    }
+}
+
+pub fn CpuState.post_boot(model: HwModel) -> CpuState {
+    if model == MODEL_CGB {
+        CpuState {
+            a: 0x11, f: 0x80, b: 0x00, c: 0x00, d: 0xFF, e: 0x56, h: 0x00, l: 0x0D,
+            sp: 0xFFFE, pc: 0x0100,
+            ime: false, ei_delay: 0, halted: false, halt_bug: false, stopped: false,
+            double_speed: false, speed_switch_armed: false, speed_switch_cycles: 0,
+            mooneye_hit: false, mooneye_pass: false, mooneye_fail: false,
+            total_m_cycles: 0, total_t_cycles: 0,
+        }
+    } else if model == MODEL_CGB_DMG {
+        CpuState {
+            a: 0x11, f: 0x80, b: 0x00, c: 0x00, d: 0x00, e: 0x08, h: 0x00, l: 0x7C,
+            sp: 0xFFFE, pc: 0x0100,
+            ime: false, ei_delay: 0, halted: false, halt_bug: false, stopped: false,
+            double_speed: false, speed_switch_armed: false, speed_switch_cycles: 0,
+            mooneye_hit: false, mooneye_pass: false, mooneye_fail: false,
+            total_m_cycles: 0, total_t_cycles: 0,
+        }
+    } else {
+        // DMG-ABC exact post-boot state (matches Mooneye boot_regs-dmgABC)
+        CpuState {
+            a: 0x01, f: 0xB0, b: 0x00, c: 0x13, d: 0x00, e: 0xD8, h: 0x01, l: 0x4D,
+            sp: 0xFFFE, pc: 0x0100,
+            ime: false, ei_delay: 0, halted: false, halt_bug: false, stopped: false,
+            double_speed: false, speed_switch_armed: false, speed_switch_cycles: 0,
+            mooneye_hit: false, mooneye_pass: false, mooneye_fail: false,
+            total_m_cycles: 0, total_t_cycles: 0,
+        }
+    }
+}
+
+pub fn TimerState.post_boot(model: HwModel) -> TimerState {
+    let div_init: u16 = if model == MODEL_DMG { 0xABCC } else { 0x267C }
+    TimerState {
+        sys_counter: div_init,
+        tima: 0,
+        tma: 0,
+        tac: 0xF8,
+        prev_and_bit: false,
+        overflow_pending: false,
+        reload_cycle: false,
+    }
+}
+
+pub fn PpuState.post_boot(model: HwModel) -> PpuState {
+    let stat_init: u8 = if model == MODEL_DMG { 0x85 } else { 0x81 }
+    let opri_init: u8 = if model == MODEL_CGB { 0 } else { 1 }
+    PpuState {
+        lcdc: 0x91,
+        stat: stat_init,
+        scy: 0,
+        scx: 0,
+        ly: Scanline(0),
+        lyc: 0,
+        bgp: 0xFC,
+        obp0: 0xFF,
+        obp1: 0xFF,
+        wy: 0,
+        wx: 0,
+        bcps: 0xC0,
+        ocps: 0xC0,
+        opri: opri_init,
+        mode: PpuMode(1),
+        dot: 0,
+        phys_line: Scanline(0),
+        stat_irq_line: false,
+        stat_write_glitch: false,
+        window_ly: 0,
+        wy_triggered: false,
+        lcd_just_enabled: false,
+        frame_ready: false,
+        frame_count: 0,
+        mode3_len: 172,
+        line_sprites: [0u8; 10],
+        line_sprite_count: SpriteCount(0),
+        render_enabled: true,
+        color_mode: ColorMode(COLOR_CHROMATIC_UVC),
+        line_rendered: false,
+        lyc_eq: true,
+    }
+}
+
+pub fn ApuState.post_boot() -> ApuState {
+    ApuState {
+        enabled: true,
+        nr50: 0x77,
+        nr51: 0xF3,
+        frame_seq_step: ApuStep(0),
+        prev_div_apu_bit: false,
+        ch1_enabled: true,
+        ch1_dac: true,
+        ch1_nr10: 0x80,
+        ch1_nr11: 0xBF,
+        ch1_nr12: 0xF3,
+        ch1_nr13: 0xFF,
+        ch1_nr14: 0xBF,
+        ch1_length: 0,
+        ch1_timer: 0,
+        ch1_duty_pos: 0,
+        ch1_vol: 0,
+        ch1_env_timer: 0,
+        ch1_sweep_enabled: false,
+        ch1_sweep_timer: 0,
+        ch1_sweep_shadow: 0,
+        ch1_sweep_neg_used: false,
+        ch2_enabled: false,
+        ch2_dac: false,
+        ch2_nr21: 0x3F,
+        ch2_nr22: 0x00,
+        ch2_nr23: 0xFF,
+        ch2_nr24: 0xBF,
+        ch2_length: 0,
+        ch2_timer: 0,
+        ch2_duty_pos: 0,
+        ch2_vol: 0,
+        ch2_env_timer: 0,
+        ch3_enabled: false,
+        ch3_dac: false,
+        ch3_nr30: 0x7F,
+        ch3_nr31: 0xFF,
+        ch3_nr32: 0x9F,
+        ch3_nr33: 0xFF,
+        ch3_nr34: 0xBF,
+        ch3_length: 0,
+        ch3_timer: 0,
+        ch3_pos: 0,
+        ch3_sample_buf: 0,
+        ch3_just_read: false,
+        ch3_read_ticks_ago: 255,
+        ch4_enabled: false,
+        ch4_dac: false,
+        ch4_nr41: 0xFF,
+        ch4_nr42: 0x00,
+        ch4_nr43: 0x00,
+        ch4_nr44: 0xBF,
+        ch4_length: 0,
+        ch4_timer: 0,
+        ch4_lfsr: 0x7FFF,
+        ch4_vol: 0,
+        ch4_env_timer: 0,
+        audio_enabled: true,
+        sample_rate: 44100,
+        sample_accum: 0,
+        hp_cap_l: 0.0,
+        hp_cap_r: 0.0,
+        ch_mute_mask: 0,
+        accum_l: 0.0,
+        accum_r: 0.0,
+        accum_ticks: 0,
+    }
+}
+
+pub fn MbcState.empty() -> MbcState {
+    MbcState {
+        mbc_type: MBC_ROM_ONLY,
+        has_ram: false,
+        has_battery: false,
+        has_rtc: false,
+        has_rumble: false,
+        is_mbc1m: false,
+        rom_bank_count: 2,
+        ram_bank_count: 0,
+        ram_enabled: false,
+        rom_bank_lo: 1,
+        rom_bank_hi: 0,
+        ram_bank: RamBank4(0),
+        banking_mode: 0,
+        rom_bank_effective: RomBank9(1),
+        rtc_reg_select: 0,
+        rtc_latch_prev: 0xFF,
+        rtc_sec: 0,
+        rtc_min: 0,
+        rtc_hour: 0,
+        rtc_day_lo: 0,
+        rtc_day_hi: 0,
+        rtc_latched_sec: 0,
+        rtc_latched_min: 0,
+        rtc_latched_hour: 0,
+        rtc_latched_day_lo: 0,
+        rtc_latched_day_hi: 0,
+        rtc_subsec_t_cycles: 0,
+        rumble_on: false,
+        sram_dirty: false,
+    }
+}
+
+pub fn BusState.post_boot(model: HwModel) -> BusState {
+    BusState {
+        if_reg: 0xE1,
+        ie_reg: 0x00,
+        joyp_select: 0x30,
+        buttons: 0x00,
+        sb: 0x00,
+        sc: if model == MODEL_DMG { 0x7E } else { 0x7F },
+        serial_cycles: 0,
+        serial_bits_left: 0,
+        vram_bank: VramBank(0),
+        wram_bank: WramBank(1),
+        oam_dma_active: false,
+        oam_dma_src: 0,
+        oam_dma_byte: 0,
+        oam_dma_delay: 0,
+        oam_dma_pending: false,
+        oam_dma_pending_src: 0,
+        oam_dma_pending_delay: 0,
+        hdma_src: 0,
+        hdma_dst: 0,
+        hdma_remaining: 0xFF,
+        hdma_active: false,
+        hdma_mode: 0,
+        hdma_hblank_done: false,
+        cgb_rp: 0x3E,
+        cgb_ff72: 0,
+        cgb_ff73: 0,
+        cgb_ff74: 0,
+        cgb_ff75: 0,
+        model: model,
+        blargg_sram_snoop: false,
+        serial_out_len: 0,
+    }
+}
+
+pub fn GbRegs.post_boot(model: HwModel) -> GbRegs {
+    GbRegs {
+        cpu: CpuState.post_boot(model),
+        timer: TimerState.post_boot(model),
+        ppu: PpuState.post_boot(model),
+        apu: ApuState.post_boot(),
+        mbc: MbcState.empty(),
+        bus: BusState.post_boot(model),
+    }
+}
+
+pub fn Gb.new_raw(model: HwModel) -> Gb {
+    Gb {
+        regs: GbRegs.post_boot(model),
+        mem: GbMem.new(),
+    }
+}

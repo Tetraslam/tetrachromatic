@@ -1,0 +1,5 @@
+namespace gb_core
+
+pub fn timer_tick_m_cycle(mut _timer: TimerState, mut _bus: BusState, _double_speed: bool) -> bool { false }
+pub fn timer_read(_timer: TimerState, _addr: u16) -> u8 { 0xFF }
+pub fn timer_write(mut _timer: TimerState, mut _bus: BusState, _double_speed: bool, _addr: u16, _val: u8) -> bool { false }

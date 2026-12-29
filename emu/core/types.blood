@@ -1,0 +1,109 @@
+namespace gb_core
+
+/// Screen dimensions for DMG and CGB (ModRetro Chromatic).
+pub const SCREEN_W: u64 = 160
+pub const SCREEN_H: u64 = 144
+pub const FB_LEN: u64 = 23040
+pub const DOTS_PER_LINE: u16 = 456
+pub const LINES_PER_FRAME: u8 = 154
+pub const VISIBLE_LINES: u8 = 144
+pub const DOTS_PER_FRAME: u64 = 70224
+pub const MCYCLES_PER_FRAME_NORMAL: u64 = 17556
+pub const WRAM_SIZE: u64 = 32768
+pub const VRAM_SIZE: u64 = 16384
+pub const SRAM_SIZE: u64 = 131072
+pub const OAM_SIZE: u64 = 160
+pub const HRAM_SIZE: u64 = 127
+pub const PAL_RAM_SIZE: u64 = 64
+pub const WAVE_RAM_SIZE: u64 = 16
+pub const SERIAL_BUF_SIZE: u64 = 4096
+
+/// Refinement types encoding hardware invariants across CPU, PPU, APU, Bus, and MBC.
+pub type PpuMode = u8 where self <= 3
+pub type Scanline = u8 where self <= 153
+pub type VramBank = u8 where self <= 1
+pub type WramBank = u8 where self <= 7
+pub type PaletteIdx = u8 where self <= 7
+pub type ColorIdx = u8 where self <= 3
+pub type SpriteCount = u8 where self <= 10
+pub type ApuStep = u8 where self <= 7
+pub type DutyIdx = u8 where self <= 3
+pub type RomBank9 = u16 where self <= 511
+pub type RamBank4 = u8 where self <= 15
+pub type IrqBit = u8 where self <= 4
+pub type ColorMode = u8 where self <= 3
+pub type HwModel = u8 where self <= 2
+
+/// Hardware model constants.
+pub const MODEL_DMG: u8 = 0
+pub const MODEL_CGB: u8 = 1
+pub const MODEL_CGB_DMG: u8 = 2
+
+/// Color output mode constants.
+pub const COLOR_RAW: u8 = 0
+pub const COLOR_CHROMATIC_UVC: u8 = 1
+pub const COLOR_CHROMATIC_LCD: u8 = 2
+pub const COLOR_DMG_CLASSIC: u8 = 3
+
+/// Interrupt bit constants (IF / IE).
+pub const IRQ_VBLANK: u8 = 0x01
+pub const IRQ_STAT: u8 = 0x02
+pub const IRQ_TIMER: u8 = 0x04
+pub const IRQ_SERIAL: u8 = 0x08
+pub const IRQ_JOYPAD: u8 = 0x10
+
+/// Joypad button bitmask constants (1 = pressed).
+pub const BTN_RIGHT: u8 = 0x01
+pub const BTN_LEFT: u8 = 0x02
+pub const BTN_UP: u8 = 0x04
+pub const BTN_DOWN: u8 = 0x08
+pub const BTN_A: u8 = 0x10
+pub const BTN_B: u8 = 0x20
+pub const BTN_SELECT: u8 = 0x40
+pub const BTN_START: u8 = 0x80
+
+/// MBC kind constants.
+pub const MBC_ROM_ONLY: u8 = 0
+pub const MBC_MBC1: u8 = 1
+pub const MBC_MBC2: u8 = 2
+pub const MBC_MBC3: u8 = 3
+pub const MBC_MBC5: u8 = 5
+
+/// CPU flag bit masks in register F.
+pub const FLAG_Z: u8 = 0x80
+pub const FLAG_N: u8 = 0x40
+pub const FLAG_H: u8 = 0x20
+pub const FLAG_C: u8 = 0x10
+
+/// Output sinks passed by caller so core never allocates in the hot loop.
+pub struct FrameSink {
+    pub pixels: [u32; 23040]
+}
+
+pub fn FrameSink.new() -> FrameSink {
+    FrameSink { pixels: [0xFF000000u32; 23040] }
+}
+
+/// Fixed-capacity stereo PCM audio sink (interleaved L, R i16 samples).
+pub const AUDIO_SINK_CAP: u64 = 4096
+
+pub struct AudioSink {
+    pub samples: [i16; 4096]
+    pub len: u64
+}
+
+pub fn AudioSink.new() -> AudioSink {
+    AudioSink { samples: [0i16; 4096], len: 0 }
+}
+
+pub fn AudioSink.clear(mut a: AudioSink) {
+    a.len = 0
+}
+
+pub fn AudioSink.push_stereo(mut a: AudioSink, left: i16, right: i16) {
+    if a.len + 2 <= AUDIO_SINK_CAP {
+        a.samples[a.len] = left
+        a.samples[a.len + 1] = right
+        a.len = a.len + 2
+    }
+}

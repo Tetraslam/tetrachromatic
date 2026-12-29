@@ -1,0 +1,8 @@
+namespace gb_core
+
+pub fn ppu_tick(mut _ppu: PpuState, mut _bus: BusState, _mem: GbMem, _dots: u16, mut _fb: FrameSink) {}
+pub fn ppu_read(_ppu: PpuState, _mem: GbMem, _model: HwModel, _addr: u16) -> u8 { 0xFF }
+pub fn ppu_write(mut _ppu: PpuState, mut _bus: BusState, mut _mem: GbMem, _model: HwModel, _addr: u16, _val: u8) {}
+pub fn rgb555_to_rgba(_rgb555: u16, _color_mode: ColorMode) -> u32 { 0xFF000000u32 }
+pub fn ppu_debug_render_vram_tiles(_ppu: PpuState, _mem: GbMem, _model: HwModel, _bank: VramBank, mut _out: [u32]) {}
+pub fn ppu_debug_render_tilemap(_ppu: PpuState, _mem: GbMem, _model: HwModel, _map_sel: u8, mut _out: [u32]) {}
