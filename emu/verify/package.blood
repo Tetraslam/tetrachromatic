@@ -1,0 +1,9 @@
+Package {
+    name: "gb_verify"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "gb_core" }
+        Dep { name: "verify", source: .Blood }
+    ]
+}

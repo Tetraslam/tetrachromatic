@@ -1,8 +1,429 @@
 namespace gb_core
 
-pub fn ppu_tick(mut _ppu: PpuState, mut _bus: BusState, _mem: GbMem, _dots: u16, mut _fb: FrameSink) {}
-pub fn ppu_read(_ppu: PpuState, _mem: GbMem, _model: HwModel, _addr: u16) -> u8 { 0xFF }
-pub fn ppu_write(mut _ppu: PpuState, mut _bus: BusState, mut _mem: GbMem, _model: HwModel, _addr: u16, _val: u8) {}
-pub fn rgb555_to_rgba(_rgb555: u16, _color_mode: ColorMode) -> u32 { 0xFF000000u32 }
-pub fn ppu_debug_render_vram_tiles(_ppu: PpuState, _mem: GbMem, _model: HwModel, _bank: VramBank, mut _out: [u32]) {}
-pub fn ppu_debug_render_tilemap(_ppu: PpuState, _mem: GbMem, _model: HwModel, _map_sel: u8, mut _out: [u32]) {}
+// Mode and coincidence are sampled together: two adjacent active sources
+// keep the wired STAT line high, even after the CPU acknowledges IF.
+priv fn ppu_stat(mut p: PpuState, mut bus: BusState) {
+    p.lyc_eq = p.ly == p.lyc
+    let enables: u8 = if p.stat_write_glitch { 0x78 } else { p.stat }
+    let high = (p.lcdc & 0x80) != 0 && (
+        (p.lyc_eq && (enables & 0x40) != 0) ||
+        (p.mode == 2 && (enables & 0x20) != 0) ||
+        (p.mode == 1 && (enables & 0x10) != 0) ||
+        (p.mode == 0 && (enables & 8) != 0))
+    if high && !p.stat_irq_line { bus.if_reg |= IRQ_STAT }
+    p.stat_irq_line = high
+}
+
+priv fn ppu_start_line(mut p: PpuState, mut bus: BusState) {
+    p.dot = 0
+    p.ly = p.phys_line
+    p.line_rendered = false
+    p.line_sprite_count = SpriteCount(0)
+    bus.hdma_hblank_done = false
+    if p.ly < VISIBLE_LINES {
+        p.mode = PpuMode(2)
+        if p.ly == 0 {
+            p.window_ly = 0
+            p.wy_triggered = false
+        }
+        if p.ly == p.wy { p.wy_triggered = true }
+    } else {
+        p.mode = PpuMode(1)
+        if p.ly == VISIBLE_LINES {
+            bus.if_reg |= IRQ_VBLANK
+            p.frame_ready = true
+            p.frame_count = p.frame_count.wrapping_add(1)
+            p.lcd_just_enabled = false
+        }
+    }
+    ppu_stat(mut p, mut bus)
+}
+
+priv fn ppu_window(p: PpuState, model: HwModel) -> bool {
+    p.wy_triggered && p.wx < 167 && (p.lcdc & 0x20) != 0 &&
+        (model == MODEL_CGB || (p.lcdc & 1) != 0)
+}
+
+// Each pair of dots samples one OAM entry. X clipping comes later.
+@overflow(wrap)
+priv fn ppu_scan(mut p: PpuState, mem: GbMem, first: u16, end: u16) {
+    let i = first.to_u64()
+    let y = p.phys_line.to_u16() + 16
+    let height: u16 = if (p.lcdc & 4) != 0 { 16 } else { 8 }
+    while i < end.to_u64() && p.line_sprite_count < 10 {
+        let top = mem.oam[i * 4].to_u16()
+        if y >= top && y < top + height {
+            p.line_sprites[p.line_sprite_count.to_u64()] = i.to_u8()
+            let count: u8 = p.line_sprite_count + 1
+            if count <= 10 { p.line_sprite_count = SpriteCount(count) }
+        }
+        i += 1
+    }
+}
+
+// Jump only over intervals in which no STAT source can change. CPU writes
+// split these intervals at the bus boundary, including during OAM search.
+@overflow(wrap)
+pub fn ppu_tick(mut p: PpuState, mut bus: BusState, mem: GbMem, dots: u16, mut fb: FrameSink) {
+    if dots == 0 { return }
+    if (p.lcdc & 0x80) == 0 {
+        // FF40 has no sink, so present the blank once on the next tick.
+        if p.render_enabled && !p.line_rendered {
+            for i in 0..FB_LEN { fb.pixels[i] = 0xFFFFFFFF }
+            p.line_rendered = true
+        }
+        return
+    }
+    // The post-boot register snapshot reports mode 1 at LY=0.
+    if p.phys_line == 0 && p.dot == 0 && p.mode == 1 { ppu_start_line(mut p, mut bus) }
+    let left = dots
+    while left != 0 {
+        let stop = DOTS_PER_LINE
+        if p.mode == 2 { stop = 80 }
+        if p.mode == 3 { stop = 80 + p.mode3_len }
+        if p.phys_line == 153 && p.dot < 4 { stop = 4 }
+        let step = stop - p.dot
+        // No STAT input changes between edges. OAM is the sole device
+        // sampling memory during an otherwise uneventful interval.
+        if left < step && !p.stat_write_glitch {
+            let end = p.dot + left
+            if p.mode == 2 && p.line_sprite_count < 10 {
+                ppu_scan(mut p, mem, p.dot / 2, end / 2)
+            }
+            p.dot = end
+            return
+        }
+        if step > left { step = left }
+        if p.stat_write_glitch {
+            // STAT bits 0..2 are synthesized on read. During the DMG
+            // transient they hold the remaining dots, including split ticks.
+            let remaining = (p.stat & 7).to_u16()
+            if step > remaining { step = remaining }
+            p.stat -= step.to_u8()
+            p.stat_write_glitch = step < remaining
+        }
+        let prior = p.dot
+        p.dot += step
+        left -= step
+        if p.mode == 2 { ppu_scan(mut p, mem, prior / 2, p.dot / 2) }
+        if p.dot == DOTS_PER_LINE {
+            let next: u8 = p.phys_line + 1
+            p.phys_line = if next <= 153 { Scanline(next) } else { Scanline(0) }
+            ppu_start_line(mut p, mut bus)
+        } else {
+            if p.phys_line == 153 && p.dot == 4 {
+                p.ly = Scanline(0)
+            } else if p.mode == 2 && p.dot == 80 {
+                p.mode = PpuMode(3)
+                p.mode3_len = ppu_transfer_length(p, mem, ppu_window(p, bus.model))
+            } else if p.mode == 3 && p.dot == stop {
+                let window = ppu_window(p, bus.model)
+                if p.render_enabled { ppu_draw_line(p, mem, bus.model, window, mut fb) }
+                if window { p.window_ly += 1 }
+                p.line_rendered = true
+                p.mode = PpuMode(0)
+                bus.hdma_hblank_done = true
+            }
+            ppu_stat(mut p, mut bus)
+        }
+    }
+}
+
+pub fn ppu_read(p: PpuState, mem: GbMem, model: HwModel, addr: u16) -> u8 {
+    if addr >= 0xFF68 && model != MODEL_CGB { return 0xFF }
+    match addr {
+        0xFF40 => p.lcdc,
+        0xFF41 => {
+            let coincidence: u8 = if p.lyc_eq { 4 } else { 0 }
+            0x80 | (p.stat & 0x78) | coincidence | p.mode
+        },
+        0xFF42 => p.scy,
+        0xFF43 => p.scx,
+        0xFF44 => p.ly + 0,
+        0xFF45 => p.lyc,
+        0xFF47 => p.bgp,
+        0xFF48 => p.obp0,
+        0xFF49 => p.obp1,
+        0xFF4A => p.wy,
+        0xFF4B => p.wx,
+        0xFF68 => p.bcps | 0x40,
+        0xFF69 => if p.mode == 3 { 0xFF } else { mem.bg_pal[(p.bcps & 63).to_u64()] },
+        0xFF6A => p.ocps | 0x40,
+        0xFF6B => if p.mode == 3 { 0xFF } else { mem.obj_pal[(p.ocps & 63).to_u64()] },
+        0xFF6C => p.opri | 0xFE,
+        _ => 0xFF,
+    }
+}
+
+priv fn ppu_lcdc(mut p: PpuState, mut bus: BusState, val: u8) {
+    let changed = ((p.lcdc ^ val) & 0x80) != 0
+    p.lcdc = val
+    if changed {
+        p.phys_line = Scanline(0)
+        p.lcd_just_enabled = (val & 0x80) != 0
+        if p.lcd_just_enabled {
+            ppu_start_line(mut p, mut bus)
+            return
+        }
+        p.ly = Scanline(0)
+        p.mode = PpuMode(0)
+        p.dot = 0
+        p.window_ly = 0
+        p.wy_triggered = false
+        p.line_sprite_count = SpriteCount(0)
+        p.line_rendered = false
+        p.stat_write_glitch = false
+        bus.hdma_hblank_done = false
+    }
+    ppu_stat(mut p, mut bus)
+}
+
+@overflow(wrap)
+pub fn ppu_write(mut p: PpuState, mut bus: BusState, mut mem: GbMem, model: HwModel, addr: u16, val: u8) {
+    if addr >= 0xFF68 && model != MODEL_CGB { return }
+    match addr {
+        0xFF40 => ppu_lcdc(mut p, mut bus, val),
+        0xFF41 => {
+            p.stat = 0x80 | (val & 0x78)
+            p.stat_write_glitch = model == MODEL_DMG && (p.lcdc & 0x80) != 0
+            if p.stat_write_glitch { p.stat |= 4 }
+            ppu_stat(mut p, mut bus)
+        },
+        0xFF42 => { p.scy = val },
+        0xFF43 => { p.scx = val },
+        0xFF45 => {
+            p.lyc = val
+            ppu_stat(mut p, mut bus)
+        },
+        0xFF47 => { p.bgp = val },
+        0xFF48 => { p.obp0 = val },
+        0xFF49 => { p.obp1 = val },
+        0xFF4A => { p.wy = val },
+        0xFF4B => { p.wx = val },
+        0xFF68 => { p.bcps = val | 0x40 },
+        0xFF69 => {
+            if p.mode != 3 { mem.bg_pal[(p.bcps & 63).to_u64()] = val }
+            if (p.bcps & 0x80) != 0 { p.bcps = 0xC0 | ((p.bcps + 1) & 63) }
+        },
+        0xFF6A => { p.ocps = val | 0x40 },
+        0xFF6B => {
+            if p.mode != 3 { mem.obj_pal[(p.ocps & 63).to_u64()] = val }
+            if (p.ocps & 0x80) != 0 { p.ocps = 0xC0 | ((p.ocps + 1) & 63) }
+        },
+        0xFF6C => { p.opri = val & 1 },
+        _ => {},
+    }
+}
+
+// Only the leftmost OBJ in each fetched tile pays the alignment stall.
+// Taking the maximum per tile avoids sorting (OAM order need not be X order).
+@overflow(wrap)
+priv fn ppu_transfer_length(p: PpuState, mem: GbMem, window: bool) -> u16 {
+    let fine = (p.scx & 7).to_u16()
+    let len: u16 = 172 + fine
+    if window { len += 6 }
+    if (p.lcdc & 2) == 0 || p.line_sprite_count == 0 { return len }
+    let charged = [0u16; 48]
+    for i in 0..p.line_sprite_count.to_u64() {
+        let x = mem.oam[p.line_sprites[i].to_u64() * 4 + 1].to_u16()
+        if x == 0 {
+            len += 11
+        } else if x < 168 {
+            len += 6
+            // Split the tile keys into independent BG and window ranges.
+            let pos = if window && x > p.wx.to_u16() {
+                192 + x - 1 - p.wx.to_u16()
+            } else { x + fine }
+            let key = (pos / 8).to_u64()
+            let offset = pos & 7
+            if offset < 5 && charged[key] < 5 - offset {
+                len += 5 - offset - charged[key]
+                charged[key] = 5 - offset
+            }
+        }
+    }
+    if len > 289 { 289 } else { len }
+}
+
+@overflow(wrap)
+priv fn ppu_tile_pixel(mem: GbMem, offset: u64, x: u8) -> u8 {
+    let bit = 7u8 - x
+    ((mem.vram[offset] >> bit) & 1) | (((mem.vram[offset + 1] >> bit) & 1) << 1)
+}
+
+priv fn ppu_tile_bank(attr: u8) -> u64 {
+    if (attr & 8) != 0 { 0x2000 } else { 0 }
+}
+
+// Pixel coordinates in a 256-square map. In signed addressing, tile IDs
+// 128..255 keep their original byte offsets; only 0..127 change pages.
+@overflow(wrap)
+priv fn ppu_map_pixel(p: PpuState, mem: GbMem, model: HwModel, base: u64, x: u8, y: u8) -> (u8, u8) {
+    let addr = base + (y.to_u64() / 8) * 32 + x.to_u64() / 8
+    let tile = mem.vram[addr]
+    let attr: u8 = if model == MODEL_CGB { mem.vram[0x2000 + addr] } else { 0 }
+    let offset = ppu_tile_bank(attr) + tile.to_u64() * 16
+    if (p.lcdc & 0x10) == 0 && tile < 128 { offset += 0x1000 }
+    let row = if (attr & 0x40) != 0 { 7 - (y & 7) } else { y & 7 }
+    let col = if (attr & 0x20) != 0 { 7 - (x & 7) } else { x & 7 }
+    (ppu_tile_pixel(mem, offset + row.to_u64() * 2, col), attr)
+}
+
+// Resolve opaque objects in OAM order before consulting the background.
+// In coordinate-priority mode only a strictly smaller X can displace one.
+@overflow(wrap)
+priv fn ppu_objects(p: PpuState, mem: GbMem, model: HwModel, mut indices: [u8], mut attrs: [u8]) {
+    let x_priority = model != MODEL_CGB || (p.opri & 1) != 0
+    let xs = [0u8; 160]
+    let height: u8 = if (p.lcdc & 4) != 0 { 16 } else { 8 }
+    for i in 0..p.line_sprite_count.to_u64() {
+        let o = p.line_sprites[i].to_u64() * 4
+        let sx = mem.oam[o + 1]
+        let row: u8 = p.phys_line + 16 - mem.oam[o]
+        if sx == 0 || sx >= 168 || row >= height { continue }
+        let attr = mem.oam[o + 3]
+        let tile = mem.oam[o + 2]
+        if height == 16 { tile &= 0xFE }
+        if (attr & 0x40) != 0 { row = height - 1 - row }
+        let offset = tile.to_u64() * 16 + row.to_u64() * 2
+        if model == MODEL_CGB { offset += ppu_tile_bank(attr) }
+        for col in 0..8u64 {
+            let pos = sx.to_u64() + col
+            if pos < 8 || pos >= 168 { continue }
+            let x = pos - 8
+            if indices[x] != 0 && (!x_priority || sx >= xs[x]) { continue }
+            let tx = if (attr & 0x20) != 0 { 7 - col.to_u8() } else { col.to_u8() }
+            let index = ppu_tile_pixel(mem, offset, tx)
+            if index != 0 {
+                indices[x] = index
+                attrs[x] = attr
+                xs[x] = sx
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn ppu_draw_line(p: PpuState, mem: GbMem, model: HwModel, window: bool, mut fb: FrameSink) {
+    let start = p.phys_line.to_u64() * SCREEN_W
+    // LCD restart clocks the PPU normally but the panel stays blank until
+    // the first VBlank. Keep counting window rows and OAM stalls upstream.
+    if p.lcd_just_enabled {
+        for x in 0..SCREEN_W { fb.pixels[start + x] = 0xFFFFFFFF }
+        return
+    }
+    let indices = [0u8; 160]
+    let attrs = [0u8; 160]
+    if (p.lcdc & 2) != 0 && p.line_sprite_count != 0 {
+        ppu_objects(p, mem, model, mut indices, mut attrs)
+    }
+    let bg_base: u64 = if (p.lcdc & 8) != 0 { 0x1C00 } else { 0x1800 }
+    let win_base: u64 = if (p.lcdc & 0x40) != 0 { 0x1C00 } else { 0x1800 }
+    let bg_y: u8 = p.scy + p.phys_line
+    let blank = model != MODEL_CGB && (p.lcdc & 1) == 0
+    for x in 0..SCREEN_W {
+        let (bg, attr) = if blank {
+            (0u8, 0u8)
+        } else if window && x + 7 >= p.wx.to_u64() {
+            ppu_map_pixel(p, mem, model, win_base, x.to_u8() + 7 - p.wx, p.window_ly)
+        } else {
+            ppu_map_pixel(p, mem, model, bg_base, x.to_u8() + p.scx, bg_y)
+        }
+        let behind = (p.lcdc & 1) != 0 && bg != 0 && ((attr | attrs[x]) & 0x80) != 0
+        fb.pixels[start + x] = if indices[x] != 0 && !behind {
+            ppu_color(p, mem, model, true, attrs[x], indices[x])
+        } else {
+            ppu_color(p, mem, model, false, attr, bg)
+        }
+    }
+}
+
+priv fn ppu_pack(r: u32, g: u32, b: u32) -> u32 {
+    0xFF000000 | (b << 16) | (g << 8) | r
+}
+
+priv fn ppu_classic(shade: u32) -> u32 {
+    match shade {
+        0 => 0xFFD0F8E0,
+        1 => 0xFF70C088,
+        2 => 0xFF566834,
+        _ => 0xFF201808,
+    }
+}
+
+priv fn ppu_lcd_channel(n: i32) -> u32 {
+    if n <= 0 { return 0 }
+    let level = n.to_u32() / 128
+    if level >= 63 { return 255 }
+    (level * 255 + 31) / 63
+}
+
+priv fn ppu_uvc_channel(n: u32) -> u32 {
+    ((n / 8) * 255 + 31) / 62
+}
+
+// ModRetro oss-chromatic-console-fpga, vid_system_top.sv (a01aa375).
+// Preserve the FPGA's truncation before normalizing the six-bit output.
+pub fn rgb555_to_rgba(rgb555: u16, color_mode: ColorMode) -> u32 {
+    let r = (rgb555 & 31).to_u32()
+    let g = ((rgb555 >> 5) & 31).to_u32()
+    let b = ((rgb555 >> 10) & 31).to_u32()
+    if color_mode == COLOR_CHROMATIC_UVC {
+        return ppu_pack(ppu_uvc_channel(13 * r + 2 * g + b),
+            ppu_uvc_channel(12 * g + 4 * b), ppu_uvc_channel(3 * r + 2 * g + 11 * b))
+    }
+    if color_mode == COLOR_CHROMATIC_LCD {
+        let ri = r.to_i32()
+        let gi = g.to_i32()
+        let bi = b.to_i32()
+        return ppu_pack(ppu_lcd_channel(216 * ri + 30 * gi - 25 * bi),
+            ppu_lcd_channel(39 * ri + 137 * gi + 24 * bi),
+            ppu_lcd_channel(21 * ri + 24 * gi + 125 * bi))
+    }
+    if color_mode == COLOR_DMG_CLASSIC {
+        return ppu_classic(3 - ((2 * r + 5 * g + b) >> 6))
+    }
+    ppu_pack((r << 3) | (r >> 2), (g << 3) | (g >> 2), (b << 3) | (b >> 2))
+}
+
+@overflow(wrap)
+priv fn ppu_color(p: PpuState, mem: GbMem, model: HwModel, obj: bool, attr: u8, index: u8) -> u32 {
+    if model == MODEL_CGB {
+        let off = (attr & 7).to_u64() * 8 + index.to_u64() * 2
+        let rgb = if obj {
+            mem.obj_pal[off].to_u16() | (mem.obj_pal[off + 1].to_u16() << 8)
+        } else {
+            mem.bg_pal[off].to_u16() | (mem.bg_pal[off + 1].to_u16() << 8)
+        }
+        return rgb555_to_rgba(rgb, p.color_mode)
+    }
+    let pal = if !obj { p.bgp } else if (attr & 0x10) != 0 { p.obp1 } else { p.obp0 }
+    let shade = ((pal >> (index * 2)) & 3).to_u32()
+    if p.color_mode == COLOR_DMG_CLASSIC { return ppu_classic(shade) }
+    0xFFFFFFFF - shade * 0x555555
+}
+
+pub fn ppu_debug_render_vram_tiles(p: PpuState, mem: GbMem, model: HwModel, bank: VramBank, mut out: [u32]) {
+    if out.len() < 24576 { return }
+    for tile in 0..384u64 {
+        let base = bank.to_u64() * 8192 + tile * 16
+        let dst = (tile / 16) * 1024 + (tile % 16) * 8
+        for row in 0..8u64 {
+            for x in 0..8u64 {
+                let index = ppu_tile_pixel(mem, base + row * 2, x.to_u8())
+                out[dst + row * 128 + x] = ppu_color(p, mem, model, false, 0, index)
+            }
+        }
+    }
+}
+
+pub fn ppu_debug_render_tilemap(p: PpuState, mem: GbMem, model: HwModel, map_sel: u8, mut out: [u32]) {
+    if out.len() < 65536 { return }
+    let base: u64 = if map_sel == 0 { 0x1800 } else { 0x1C00 }
+    for y in 0..256u64 {
+        for x in 0..256u64 {
+            let (index, attr) = ppu_map_pixel(p, mem, model, base, x.to_u8(), y.to_u8())
+            out[y * 256 + x] = ppu_color(p, mem, model, false, attr, index)
+        }
+    }
+}

@@ -1,0 +1,1834 @@
+namespace gb_core
+
+// ============================================================================
+// Shared test helpers (prefixed to avoid collisions with package internals)
+// ============================================================================
+
+const T1_HEX: str = "0123456789ABCDEF"
+
+priv fn t1_hex2(v: u8) -> str {
+    let hi = ((v >> 4) & 0x0F).to_u64()
+    let lo = (v & 0x0F).to_u64()
+    let s: str = ""
+    s.push(T1_HEX[hi..(hi + 1)])
+    s.push(T1_HEX[lo..(lo + 1)])
+    s
+}
+
+priv fn t1_reg_name(i: u8) -> str {
+    if i == 0u8 {
+        "B"
+    } else if i == 1u8 {
+        "C"
+    } else if i == 2u8 {
+        "D"
+    } else if i == 3u8 {
+        "E"
+    } else if i == 4u8 {
+        "H"
+    } else if i == 5u8 {
+        "L"
+    } else if i == 6u8 {
+        "(HL)"
+    } else {
+        "A"
+    }
+}
+
+priv fn t1_rot_name(op: u8) -> str {
+    if op == 0u8 {
+        "RLC"
+    } else if op == 1u8 {
+        "RRC"
+    } else if op == 2u8 {
+        "RL"
+    } else if op == 3u8 {
+        "RR"
+    } else if op == 4u8 {
+        "SLA"
+    } else if op == 5u8 {
+        "SRA"
+    } else if op == 6u8 {
+        "SWAP"
+    } else {
+        "SRL"
+    }
+}
+
+priv fn t1_alu_prefix(op: u8) -> str {
+    if op == 0u8 {
+        "ADD A,"
+    } else if op == 1u8 {
+        "ADC A,"
+    } else if op == 2u8 {
+        "SUB "
+    } else if op == 3u8 {
+        "SBC A,"
+    } else if op == 4u8 {
+        "AND "
+    } else if op == 5u8 {
+        "XOR "
+    } else if op == 6u8 {
+        "OR "
+    } else {
+        "CP "
+    }
+}
+
+// Expected length table derived independently from the SM83 opcode map.
+priv fn t1_want_len(op: u8) -> u8 {
+    if op == 0x01u8 || op == 0x11u8 || op == 0x21u8 || op == 0x31u8 || op == 0x08u8
+        || op == 0xEAu8 || op == 0xFAu8 || op == 0xC2u8 || op == 0xC3u8 || op == 0xC4u8
+        || op == 0xCAu8 || op == 0xCCu8 || op == 0xCDu8 || op == 0xD2u8 || op == 0xD4u8
+        || op == 0xDAu8 || op == 0xDCu8 {
+        return 3
+    }
+    if op == 0x10u8 || op == 0x18u8 || op == 0x20u8 || op == 0x28u8 || op == 0x30u8
+        || op == 0x38u8 || op == 0x06u8 || op == 0x0Eu8 || op == 0x16u8 || op == 0x1Eu8
+        || op == 0x26u8 || op == 0x2Eu8 || op == 0x36u8 || op == 0x3Eu8 || op == 0xC6u8
+        || op == 0xCEu8 || op == 0xD6u8 || op == 0xDEu8 || op == 0xE6u8 || op == 0xEEu8
+        || op == 0xF6u8 || op == 0xFEu8 || op == 0xE0u8 || op == 0xF0u8 || op == 0xE8u8
+        || op == 0xF8u8 || op == 0xCBu8 {
+        return 2
+    }
+    1
+}
+
+@overflow(wrap)
+priv fn t1_waddr(a: u16, b: u16) -> u16 {
+    a + b
+}
+
+// Assert a full decode result against an explicit expectation.
+priv fn t1_expect(addr: u16, b0: u8, b1: u8, b2: u8, want_len: u8, want_text: str)
+    needs { std.test.Asserts } {
+    let line = disasm_decode(addr, b0, b1, b2)
+    assert line.addr == addr
+    assert line.len == want_len
+    assert line.bytes[0] == b0
+    if want_len == 1u8 {
+        assert line.bytes[1] == 0
+        assert line.bytes[2] == 0
+    } else if want_len == 2u8 {
+        assert line.bytes[1] == b1
+        assert line.bytes[2] == 0
+    } else {
+        assert line.bytes[1] == b1
+        assert line.bytes[2] == b2
+    }
+    assert line.text == want_text
+}
+
+// ============================================================================
+// Worker 1: exhaustive SM83 decode tests (base + CB + exact family strings)
+// ============================================================================
+
+test "disasm base lengths and byte fields for all 256 opcodes" {
+    for i in 0..256 {
+        let op = i.to_u8()
+        let want = t1_want_len(op)
+        let line = disasm_decode(0x0150, op, 0x34, 0x12)
+        assert line.addr == 0x0150
+        assert line.len == want
+        assert line.text.len() > 0
+        assert line.bytes[0] == op
+        if want == 1u8 {
+            assert line.bytes[1] == 0
+            assert line.bytes[2] == 0
+        } else if want == 2u8 {
+            assert line.bytes[1] == 0x34
+            assert line.bytes[2] == 0
+        } else {
+            assert line.bytes[1] == 0x34
+            assert line.bytes[2] == 0x12
+        }
+    }
+}
+
+test "disasm decode row 0x00-0x0F exact" {
+    t1_expect(0x0150, 0x00, 0x00, 0x00, 1, "NOP")
+    t1_expect(0x0150, 0x01, 0x34, 0x12, 3, "LD BC,$$1234")
+    t1_expect(0x0150, 0x02, 0x00, 0x00, 1, "LD (BC),A")
+    t1_expect(0x0150, 0x03, 0x00, 0x00, 1, "INC BC")
+    t1_expect(0x0150, 0x04, 0x00, 0x00, 1, "INC B")
+    t1_expect(0x0150, 0x05, 0x00, 0x00, 1, "DEC B")
+    t1_expect(0x0150, 0x06, 0x05, 0x00, 2, "LD B,$$05")
+    t1_expect(0x0150, 0x07, 0x00, 0x00, 1, "RLCA")
+    t1_expect(0x0150, 0x08, 0x34, 0x12, 3, "LD ($$1234),SP")
+    t1_expect(0x0150, 0x09, 0x00, 0x00, 1, "ADD HL,BC")
+    t1_expect(0x0150, 0x0A, 0x00, 0x00, 1, "LD A,(BC)")
+    t1_expect(0x0150, 0x0B, 0x00, 0x00, 1, "DEC BC")
+    t1_expect(0x0150, 0x0C, 0x00, 0x00, 1, "INC C")
+    t1_expect(0x0150, 0x0D, 0x00, 0x00, 1, "DEC C")
+    t1_expect(0x0150, 0x0E, 0x05, 0x00, 2, "LD C,$$05")
+    t1_expect(0x0150, 0x0F, 0x00, 0x00, 1, "RRCA")
+}
+
+test "disasm decode row 0x10-0x1F exact" {
+    t1_expect(0x0150, 0x10, 0x00, 0x00, 2, "STOP")
+    t1_expect(0x0150, 0x11, 0x34, 0x12, 3, "LD DE,$$1234")
+    t1_expect(0x0150, 0x12, 0x00, 0x00, 1, "LD (DE),A")
+    t1_expect(0x0150, 0x13, 0x00, 0x00, 1, "INC DE")
+    t1_expect(0x0150, 0x14, 0x00, 0x00, 1, "INC D")
+    t1_expect(0x0150, 0x15, 0x00, 0x00, 1, "DEC D")
+    t1_expect(0x0150, 0x16, 0x05, 0x00, 2, "LD D,$$05")
+    t1_expect(0x0150, 0x17, 0x00, 0x00, 1, "RLA")
+    t1_expect(0x0150, 0x18, 0x05, 0x00, 2, "JR $$0157")
+    t1_expect(0x0150, 0x19, 0x00, 0x00, 1, "ADD HL,DE")
+    t1_expect(0x0150, 0x1A, 0x00, 0x00, 1, "LD A,(DE)")
+    t1_expect(0x0150, 0x1B, 0x00, 0x00, 1, "DEC DE")
+    t1_expect(0x0150, 0x1C, 0x00, 0x00, 1, "INC E")
+    t1_expect(0x0150, 0x1D, 0x00, 0x00, 1, "DEC E")
+    t1_expect(0x0150, 0x1E, 0x05, 0x00, 2, "LD E,$$05")
+    t1_expect(0x0150, 0x1F, 0x00, 0x00, 1, "RRA")
+}
+
+test "disasm decode row 0x20-0x2F exact" {
+    t1_expect(0x0150, 0x20, 0x05, 0x00, 2, "JR NZ,$$0157")
+    t1_expect(0x0150, 0x21, 0x34, 0x12, 3, "LD HL,$$1234")
+    t1_expect(0x0150, 0x22, 0x00, 0x00, 1, "LD (HL+),A")
+    t1_expect(0x0150, 0x23, 0x00, 0x00, 1, "INC HL")
+    t1_expect(0x0150, 0x24, 0x00, 0x00, 1, "INC H")
+    t1_expect(0x0150, 0x25, 0x00, 0x00, 1, "DEC H")
+    t1_expect(0x0150, 0x26, 0x05, 0x00, 2, "LD H,$$05")
+    t1_expect(0x0150, 0x27, 0x00, 0x00, 1, "DAA")
+    t1_expect(0x0150, 0x28, 0x05, 0x00, 2, "JR Z,$$0157")
+    t1_expect(0x0150, 0x29, 0x00, 0x00, 1, "ADD HL,HL")
+    t1_expect(0x0150, 0x2A, 0x00, 0x00, 1, "LD A,(HL+)")
+    t1_expect(0x0150, 0x2B, 0x00, 0x00, 1, "DEC HL")
+    t1_expect(0x0150, 0x2C, 0x00, 0x00, 1, "INC L")
+    t1_expect(0x0150, 0x2D, 0x00, 0x00, 1, "DEC L")
+    t1_expect(0x0150, 0x2E, 0x05, 0x00, 2, "LD L,$$05")
+    t1_expect(0x0150, 0x2F, 0x00, 0x00, 1, "CPL")
+}
+
+test "disasm decode row 0x30-0x3F exact" {
+    t1_expect(0x0150, 0x30, 0x05, 0x00, 2, "JR NC,$$0157")
+    t1_expect(0x0150, 0x31, 0x34, 0x12, 3, "LD SP,$$1234")
+    t1_expect(0x0150, 0x32, 0x00, 0x00, 1, "LD (HL-),A")
+    t1_expect(0x0150, 0x33, 0x00, 0x00, 1, "INC SP")
+    t1_expect(0x0150, 0x34, 0x00, 0x00, 1, "INC (HL)")
+    t1_expect(0x0150, 0x35, 0x00, 0x00, 1, "DEC (HL)")
+    t1_expect(0x0150, 0x36, 0x05, 0x00, 2, "LD (HL),$$05")
+    t1_expect(0x0150, 0x37, 0x00, 0x00, 1, "SCF")
+    t1_expect(0x0150, 0x38, 0x05, 0x00, 2, "JR C,$$0157")
+    t1_expect(0x0150, 0x39, 0x00, 0x00, 1, "ADD HL,SP")
+    t1_expect(0x0150, 0x3A, 0x00, 0x00, 1, "LD A,(HL-)")
+    t1_expect(0x0150, 0x3B, 0x00, 0x00, 1, "DEC SP")
+    t1_expect(0x0150, 0x3C, 0x00, 0x00, 1, "INC A")
+    t1_expect(0x0150, 0x3D, 0x00, 0x00, 1, "DEC A")
+    t1_expect(0x0150, 0x3E, 0x05, 0x00, 2, "LD A,$$05")
+    t1_expect(0x0150, 0x3F, 0x00, 0x00, 1, "CCF")
+}
+
+test "disasm decode row 0x40-0x7F LD r,r and HALT" {
+    for i in 0x40..0x80 {
+        let op = i.to_u8()
+        let s: str = ""
+        if op == 0x76u8 {
+            s.push("HALT")
+            t1_expect(0x0150, op, 0x00, 0x00, 1, s)
+        } else {
+            s.push("LD ")
+            s.push(t1_reg_name((op >> 3) & 0x07))
+            s.push(",")
+            s.push(t1_reg_name(op & 0x07))
+            t1_expect(0x0150, op, 0x00, 0x00, 1, s)
+        }
+    }
+    // Explicit BRIEF sample strings
+    t1_expect(0x0150, 0x40, 0x00, 0x00, 1, "LD B,B")
+    t1_expect(0x0150, 0x46, 0x00, 0x00, 1, "LD B,(HL)")
+    t1_expect(0x0150, 0x65, 0x00, 0x00, 1, "LD H,L")
+    t1_expect(0x0150, 0x76, 0x00, 0x00, 1, "HALT")
+    t1_expect(0x0150, 0x77, 0x00, 0x00, 1, "LD (HL),A")
+    t1_expect(0x0150, 0x78, 0x00, 0x00, 1, "LD A,B")
+    t1_expect(0x0150, 0x7E, 0x00, 0x00, 1, "LD A,(HL)")
+    t1_expect(0x0150, 0x7F, 0x00, 0x00, 1, "LD A,A")
+}
+
+test "disasm decode row 0x80-0xBF ALU A,r" {
+    for i in 0x80..0xC0 {
+        let op = i.to_u8()
+        let s: str = ""
+        s.push(t1_alu_prefix((op >> 3) & 0x07))
+        s.push(t1_reg_name(op & 0x07))
+        t1_expect(0x0150, op, 0x00, 0x00, 1, s)
+    }
+    // Explicit BRIEF sample strings for every ALU op and operand forms
+    t1_expect(0x0150, 0x80, 0x00, 0x00, 1, "ADD A,B")
+    t1_expect(0x0150, 0x86, 0x00, 0x00, 1, "ADD A,(HL)")
+    t1_expect(0x0150, 0x87, 0x00, 0x00, 1, "ADD A,A")
+    t1_expect(0x0150, 0x88, 0x00, 0x00, 1, "ADC A,B")
+    t1_expect(0x0150, 0x90, 0x00, 0x00, 1, "SUB B")
+    t1_expect(0x0150, 0x96, 0x00, 0x00, 1, "SUB (HL)")
+    t1_expect(0x0150, 0x98, 0x00, 0x00, 1, "SBC A,B")
+    t1_expect(0x0150, 0xA0, 0x00, 0x00, 1, "AND B")
+    t1_expect(0x0150, 0xA8, 0x00, 0x00, 1, "XOR B")
+    t1_expect(0x0150, 0xB0, 0x00, 0x00, 1, "OR B")
+    t1_expect(0x0150, 0xB8, 0x00, 0x00, 1, "CP B")
+    t1_expect(0x0150, 0xBF, 0x00, 0x00, 1, "CP A")
+}
+
+test "disasm decode row 0xC0-0xCF exact" {
+    t1_expect(0x0150, 0xC0, 0x00, 0x00, 1, "RET NZ")
+    t1_expect(0x0150, 0xC1, 0x00, 0x00, 1, "POP BC")
+    t1_expect(0x0150, 0xC2, 0x50, 0x01, 3, "JP NZ,$$0150")
+    t1_expect(0x0150, 0xC3, 0x50, 0x01, 3, "JP $$0150")
+    t1_expect(0x0150, 0xC4, 0x50, 0x01, 3, "CALL NZ,$$0150")
+    t1_expect(0x0150, 0xC5, 0x00, 0x00, 1, "PUSH BC")
+    t1_expect(0x0150, 0xC6, 0x12, 0x00, 2, "ADD A,$$12")
+    t1_expect(0x0150, 0xC7, 0x00, 0x00, 1, "RST $$00")
+    t1_expect(0x0150, 0xC8, 0x00, 0x00, 1, "RET Z")
+    t1_expect(0x0150, 0xC9, 0x00, 0x00, 1, "RET")
+    t1_expect(0x0150, 0xCA, 0x50, 0x01, 3, "JP Z,$$0150")
+    t1_expect(0x0150, 0xCB, 0x00, 0x00, 2, "RLC B")
+    t1_expect(0x0150, 0xCC, 0x50, 0x01, 3, "CALL Z,$$0150")
+    t1_expect(0x0150, 0xCD, 0x50, 0x01, 3, "CALL $$0150")
+    t1_expect(0x0150, 0xCE, 0x12, 0x00, 2, "ADC A,$$12")
+    t1_expect(0x0150, 0xCF, 0x00, 0x00, 1, "RST $$08")
+}
+
+test "disasm decode row 0xD0-0xDF exact" {
+    t1_expect(0x0150, 0xD0, 0x00, 0x00, 1, "RET NC")
+    t1_expect(0x0150, 0xD1, 0x00, 0x00, 1, "POP DE")
+    t1_expect(0x0150, 0xD2, 0x50, 0x01, 3, "JP NC,$$0150")
+    t1_expect(0x0150, 0xD3, 0x00, 0x00, 1, "DB $$D3")
+    t1_expect(0x0150, 0xD4, 0x50, 0x01, 3, "CALL NC,$$0150")
+    t1_expect(0x0150, 0xD5, 0x00, 0x00, 1, "PUSH DE")
+    t1_expect(0x0150, 0xD6, 0x12, 0x00, 2, "SUB $$12")
+    t1_expect(0x0150, 0xD7, 0x00, 0x00, 1, "RST $$10")
+    t1_expect(0x0150, 0xD8, 0x00, 0x00, 1, "RET C")
+    t1_expect(0x0150, 0xD9, 0x00, 0x00, 1, "RETI")
+    t1_expect(0x0150, 0xDA, 0x50, 0x01, 3, "JP C,$$0150")
+    t1_expect(0x0150, 0xDB, 0x00, 0x00, 1, "DB $$DB")
+    t1_expect(0x0150, 0xDC, 0x50, 0x01, 3, "CALL C,$$0150")
+    t1_expect(0x0150, 0xDD, 0x00, 0x00, 1, "DB $$DD")
+    t1_expect(0x0150, 0xDE, 0x12, 0x00, 2, "SBC A,$$12")
+    t1_expect(0x0150, 0xDF, 0x00, 0x00, 1, "RST $$18")
+}
+
+test "disasm decode row 0xE0-0xEF exact" {
+    t1_expect(0x0150, 0xE0, 0x40, 0x00, 2, "LDH ($$FF40),A")
+    t1_expect(0x0150, 0xE1, 0x00, 0x00, 1, "POP HL")
+    t1_expect(0x0150, 0xE2, 0x00, 0x00, 1, "LD ($$FF00+C),A")
+    t1_expect(0x0150, 0xE3, 0x00, 0x00, 1, "DB $$E3")
+    t1_expect(0x0150, 0xE4, 0x00, 0x00, 1, "DB $$E4")
+    t1_expect(0x0150, 0xE5, 0x00, 0x00, 1, "PUSH HL")
+    t1_expect(0x0150, 0xE6, 0x12, 0x00, 2, "AND $$12")
+    t1_expect(0x0150, 0xE7, 0x00, 0x00, 1, "RST $$20")
+    t1_expect(0x0150, 0xE8, 0x05, 0x00, 2, "ADD SP,+$$05")
+    t1_expect(0x0150, 0xE9, 0x00, 0x00, 1, "JP (HL)")
+    t1_expect(0x0150, 0xEA, 0x50, 0x01, 3, "LD ($$0150),A")
+    t1_expect(0x0150, 0xEB, 0x00, 0x00, 1, "DB $$EB")
+    t1_expect(0x0150, 0xEC, 0x00, 0x00, 1, "DB $$EC")
+    t1_expect(0x0150, 0xED, 0x00, 0x00, 1, "DB $$ED")
+    t1_expect(0x0150, 0xEE, 0x12, 0x00, 2, "XOR $$12")
+    t1_expect(0x0150, 0xEF, 0x00, 0x00, 1, "RST $$28")
+}
+
+test "disasm decode row 0xF0-0xFF exact" {
+    t1_expect(0x0150, 0xF0, 0x40, 0x00, 2, "LDH A,($$FF40)")
+    t1_expect(0x0150, 0xF1, 0x00, 0x00, 1, "POP AF")
+    t1_expect(0x0150, 0xF2, 0x00, 0x00, 1, "LD A,($$FF00+C)")
+    t1_expect(0x0150, 0xF3, 0x00, 0x00, 1, "DI")
+    t1_expect(0x0150, 0xF4, 0x00, 0x00, 1, "DB $$F4")
+    t1_expect(0x0150, 0xF5, 0x00, 0x00, 1, "PUSH AF")
+    t1_expect(0x0150, 0xF6, 0x12, 0x00, 2, "OR $$12")
+    t1_expect(0x0150, 0xF7, 0x00, 0x00, 1, "RST $$30")
+    t1_expect(0x0150, 0xF8, 0xFE, 0x00, 2, "LD HL,SP,-$$02")
+    t1_expect(0x0150, 0xF9, 0x00, 0x00, 1, "LD SP,HL")
+    t1_expect(0x0150, 0xFA, 0x50, 0x01, 3, "LD A,($$0150)")
+    t1_expect(0x0150, 0xFB, 0x00, 0x00, 1, "EI")
+    t1_expect(0x0150, 0xFC, 0x00, 0x00, 1, "DB $$FC")
+    t1_expect(0x0150, 0xFD, 0x00, 0x00, 1, "DB $$FD")
+    t1_expect(0x0150, 0xFE, 0x12, 0x00, 2, "CP $$12")
+    t1_expect(0x0150, 0xFF, 0x00, 0x00, 1, "RST $$38")
+}
+
+test "disasm illegal opcode list" {
+    for i in 0..11 {
+        let op: u8 = if i == 0u64 {
+            0xD3u8
+        } else if i == 1u64 {
+            0xDBu8
+        } else if i == 2u64 {
+            0xDDu8
+        } else if i == 3u64 {
+            0xE3u8
+        } else if i == 4u64 {
+            0xE4u8
+        } else if i == 5u64 {
+            0xEBu8
+        } else if i == 6u64 {
+            0xECu8
+        } else if i == 7u64 {
+            0xEDu8
+        } else if i == 8u64 {
+            0xF4u8
+        } else if i == 9u64 {
+            0xFCu8
+        } else {
+            0xFDu8
+        }
+        let want: str = "DB $$"
+        want.push(t1_hex2(op))
+        t1_expect(0x0150, op, 0x00, 0x00, 1, want)
+    }
+}
+
+test "disasm JR targets signed and wrapping" {
+    t1_expect(0x0000, 0x18, 0x80, 0x00, 2, "JR $$FF82")
+    t1_expect(0x0150, 0x20, 0x05, 0x00, 2, "JR NZ,$$0157")
+    t1_expect(0x0100, 0x18, 0xFE, 0x00, 2, "JR $$0100")
+    t1_expect(0x0150, 0x28, 0xFB, 0x00, 2, "JR Z,$$014D")
+    t1_expect(0x2000, 0x30, 0x7F, 0x00, 2, "JR NC,$$2081")
+    t1_expect(0x0001, 0x38, 0x80, 0x00, 2, "JR C,$$FF83")
+    t1_expect(0xFFFE, 0x18, 0x05, 0x00, 2, "JR $$0005")
+    t1_expect(0xFFFF, 0x20, 0x00, 0x00, 2, "JR NZ,$$0001")
+    t1_expect(0x0150, 0x18, 0x00, 0x00, 2, "JR $$0152")
+}
+
+test "disasm ADD SP,e8 and LD HL,SP+e8 signed hex" {
+    t1_expect(0x0150, 0xE8, 0x05, 0x00, 2, "ADD SP,+$$05")
+    t1_expect(0x0150, 0xE8, 0xFB, 0x00, 2, "ADD SP,-$$05")
+    t1_expect(0x0150, 0xE8, 0x7F, 0x00, 2, "ADD SP,+$$7F")
+    t1_expect(0x0150, 0xE8, 0x80, 0x00, 2, "ADD SP,-$$80")
+    t1_expect(0x0150, 0xE8, 0x00, 0x00, 2, "ADD SP,+$$00")
+    t1_expect(0x0150, 0xE8, 0xFF, 0x00, 2, "ADD SP,-$$01")
+    t1_expect(0x0150, 0xF8, 0xFE, 0x00, 2, "LD HL,SP,-$$02")
+    t1_expect(0x0150, 0xF8, 0x05, 0x00, 2, "LD HL,SP,+$$05")
+    t1_expect(0x0150, 0xF8, 0x80, 0x00, 2, "LD HL,SP,-$$80")
+    t1_expect(0x0150, 0xF8, 0x00, 0x00, 2, "LD HL,SP,+$$00")
+}
+
+test "disasm LDH, EA/FA, LD (a16),SP variants" {
+    t1_expect(0x0150, 0xE0, 0x80, 0x00, 2, "LDH ($$FF80),A")
+    t1_expect(0x0150, 0xE0, 0x00, 0x00, 2, "LDH ($$FF00),A")
+    t1_expect(0x0150, 0xF0, 0x41, 0x00, 2, "LDH A,($$FF41)")
+    t1_expect(0x0150, 0xF0, 0xFF, 0x00, 2, "LDH A,($$FFFF)")
+    t1_expect(0x0150, 0xEA, 0x00, 0xC0, 3, "LD ($$C000),A")
+    t1_expect(0x0150, 0xFA, 0xFF, 0xFF, 3, "LD A,($$FFFF)")
+    t1_expect(0x0150, 0x08, 0x00, 0xC0, 3, "LD ($$C000),SP")
+    t1_expect(0x0150, 0x08, 0x00, 0x01, 3, "LD ($$0100),SP")
+    t1_expect(0x0150, 0x01, 0x34, 0x12, 3, "LD BC,$$1234")
+    t1_expect(0x0150, 0x11, 0x78, 0x56, 3, "LD DE,$$5678")
+    t1_expect(0x0150, 0x21, 0xBC, 0x9A, 3, "LD HL,$$9ABC")
+    t1_expect(0x0150, 0x31, 0xF0, 0xDE, 3, "LD SP,$$DEF0")
+}
+
+test "disasm RST all eight vectors" {
+    t1_expect(0x0150, 0xC7, 0x00, 0x00, 1, "RST $$00")
+    t1_expect(0x0150, 0xCF, 0x00, 0x00, 1, "RST $$08")
+    t1_expect(0x0150, 0xD7, 0x00, 0x00, 1, "RST $$10")
+    t1_expect(0x0150, 0xDF, 0x00, 0x00, 1, "RST $$18")
+    t1_expect(0x0150, 0xE7, 0x00, 0x00, 1, "RST $$20")
+    t1_expect(0x0150, 0xEF, 0x00, 0x00, 1, "RST $$28")
+    t1_expect(0x0150, 0xF7, 0x00, 0x00, 1, "RST $$30")
+    t1_expect(0x0150, 0xFF, 0x00, 0x00, 1, "RST $$38")
+}
+
+priv fn t1_cb_want(b1: u8) -> str {
+    let op = (b1 >> 3) & 0x07
+    let operand = t1_reg_name(b1 & 0x07)
+    let s: str = ""
+    if b1 < 0x40u8 {
+        s.push(t1_rot_name(op))
+        s.push(" ")
+        s.push(operand)
+    } else if b1 < 0x80u8 {
+        s.push("BIT ")
+        s.push_u64(op.to_u64())
+        s.push(",")
+        s.push(operand)
+    } else if b1 < 0xC0u8 {
+        s.push("RES ")
+        s.push_u64(op.to_u64())
+        s.push(",")
+        s.push(operand)
+    } else {
+        s.push("SET ")
+        s.push_u64(op.to_u64())
+        s.push(",")
+        s.push(operand)
+    }
+    s
+}
+
+test "disasm CB exhaustive 256 opcodes" {
+    for i in 0..256 {
+        let b1 = i.to_u8()
+        let line = disasm_decode(0x0150, 0xCB, b1, 0x12)
+        assert line.addr == 0x0150
+        assert line.len == 2
+        assert line.bytes[0] == 0xCB
+        assert line.bytes[1] == b1
+        assert line.bytes[2] == 0
+        assert line.text == t1_cb_want(b1)
+    }
+}
+
+test "disasm CB sample exact strings" {
+    t1_expect(0x0150, 0xCB, 0x00, 0x00, 2, "RLC B")
+    t1_expect(0x0150, 0xCB, 0x06, 0x00, 2, "RLC (HL)")
+    t1_expect(0x0150, 0xCB, 0x09, 0x00, 2, "RRC C")
+    t1_expect(0x0150, 0xCB, 0x12, 0x00, 2, "RL D")
+    t1_expect(0x0150, 0xCB, 0x1B, 0x00, 2, "RR E")
+    t1_expect(0x0150, 0xCB, 0x24, 0x00, 2, "SLA H")
+    t1_expect(0x0150, 0xCB, 0x2D, 0x00, 2, "SRA L")
+    t1_expect(0x0150, 0xCB, 0x37, 0x00, 2, "SWAP A")
+    t1_expect(0x0150, 0xCB, 0x38, 0x00, 2, "SRL B")
+    t1_expect(0x0150, 0xCB, 0x3E, 0x00, 2, "SRL (HL)")
+    t1_expect(0x0150, 0xCB, 0x40, 0x00, 2, "BIT 0,B")
+    t1_expect(0x0150, 0xCB, 0x5A, 0x00, 2, "BIT 3,D")
+    t1_expect(0x0150, 0xCB, 0x7E, 0x00, 2, "BIT 7,(HL)")
+    t1_expect(0x0150, 0xCB, 0x7F, 0x00, 2, "BIT 7,A")
+    t1_expect(0x0150, 0xCB, 0x87, 0x00, 2, "RES 0,A")
+    t1_expect(0x0150, 0xCB, 0x9E, 0x00, 2, "RES 3,(HL)")
+    t1_expect(0x0150, 0xCB, 0xBE, 0x00, 2, "RES 7,(HL)")
+    t1_expect(0x0150, 0xCB, 0xC6, 0x00, 2, "SET 0,(HL)")
+    t1_expect(0x0150, 0xCB, 0xFF, 0x00, 2, "SET 7,A")
+}
+
+// ============================================================================
+// Worker 2: format_cpu_regs, disasm_at/disasm_window structural, DebugState
+// ============================================================================
+
+test "format_cpu_regs post_boot DMG" {
+    let cpu = CpuState.post_boot(MODEL_DMG)
+    assert format_cpu_regs(cpu) == "AF=01B0 BC=0013 DE=00D8 HL=014D SP=FFFE PC=0100 [Z-HC]"
+}
+
+test "format_cpu_regs post_boot CGB" {
+    let cpu = CpuState.post_boot(MODEL_CGB)
+    assert format_cpu_regs(cpu) == "AF=1180 BC=0000 DE=FF56 HL=000D SP=FFFE PC=0100 [Z---]"
+}
+
+test "format_cpu_regs post_boot CGB_DMG" {
+    let cpu = CpuState.post_boot(MODEL_CGB_DMG)
+    assert format_cpu_regs(cpu) == "AF=1180 BC=0000 DE=0008 HL=007C SP=FFFE PC=0100 [Z---]"
+}
+
+test "format_cpu_regs flag combinations" {
+    let cpu = CpuState.post_boot(MODEL_DMG)
+    cpu.f = 0x00
+    assert format_cpu_regs(cpu) == "AF=0100 BC=0013 DE=00D8 HL=014D SP=FFFE PC=0100 [----]"
+    cpu.f = 0x80
+    assert format_cpu_regs(cpu) == "AF=0180 BC=0013 DE=00D8 HL=014D SP=FFFE PC=0100 [Z---]"
+    cpu.f = 0x40
+    assert format_cpu_regs(cpu) == "AF=0140 BC=0013 DE=00D8 HL=014D SP=FFFE PC=0100 [-N--]"
+    cpu.f = 0x20
+    assert format_cpu_regs(cpu) == "AF=0120 BC=0013 DE=00D8 HL=014D SP=FFFE PC=0100 [--H-]"
+    cpu.f = 0x10
+    assert format_cpu_regs(cpu) == "AF=0110 BC=0013 DE=00D8 HL=014D SP=FFFE PC=0100 [---C]"
+    cpu.f = 0x50
+    assert format_cpu_regs(cpu) == "AF=0150 BC=0013 DE=00D8 HL=014D SP=FFFE PC=0100 [-N-C]"
+    cpu.f = 0xF0
+    assert format_cpu_regs(cpu) == "AF=01F0 BC=0013 DE=00D8 HL=014D SP=FFFE PC=0100 [ZNHC]"
+    cpu.f = 0xB0
+    assert format_cpu_regs(cpu) == "AF=01B0 BC=0013 DE=00D8 HL=014D SP=FFFE PC=0100 [Z-HC]"
+    cpu.f = 0xE0
+    assert format_cpu_regs(cpu) == "AF=01E0 BC=0013 DE=00D8 HL=014D SP=FFFE PC=0100 [ZNH-]"
+    cpu.f = 0x70
+    assert format_cpu_regs(cpu) == "AF=0170 BC=0013 DE=00D8 HL=014D SP=FFFE PC=0100 [-NHC]"
+    // Low nibble of F is not a flag bit: it still shows in AF but formats as `----`.
+    cpu.f = 0x0F
+    assert format_cpu_regs(cpu) == "AF=010F BC=0013 DE=00D8 HL=014D SP=FFFE PC=0100 [----]"
+}
+
+test "format_cpu_regs hex formatting spot checks" {
+    let cpu = CpuState.post_boot(MODEL_DMG)
+    cpu.a = 0xAB
+    cpu.f = 0x00
+    cpu.b = 0xCD
+    cpu.c = 0xEF
+    cpu.d = 0x12
+    cpu.e = 0x34
+    cpu.h = 0x56
+    cpu.l = 0x78
+    cpu.sp = 0x9ABC
+    cpu.pc = 0xDEF0
+    assert format_cpu_regs(cpu) == "AF=AB00 BC=CDEF DE=1234 HL=5678 SP=9ABC PC=DEF0 [----]"
+    cpu.a = 0x00
+    cpu.b = 0x00
+    cpu.c = 0x00
+    cpu.d = 0x00
+    cpu.e = 0x00
+    cpu.h = 0x00
+    cpu.l = 0x00
+    cpu.sp = 0x0000
+    cpu.pc = 0x0001
+    assert format_cpu_regs(cpu) == "AF=0000 BC=0000 DE=0000 HL=0000 SP=0000 PC=0001 [----]"
+}
+
+test "disasm_at structural invariants" {
+    let gb = Gb.new_raw(MODEL_DMG)
+    let rom: Vec<u8> = []
+    for i in 0..6 {
+        let a: u16 = if i == 0 { 0x0000u16 }
+            else if i == 1 { 0x0100u16 }
+            else if i == 2 { 0x7FFFu16 }
+            else if i == 3 { 0x8000u16 }
+            else if i == 4 { 0xFFFEu16 }
+            else { 0xFFFFu16 }
+        let line = disasm_at(gb, rom, a)
+        assert line.addr == a
+        assert line.len >= 1u8
+        assert line.len <= 3u8
+        assert line.text.len() > 0
+        if line.len == 1u8 {
+            assert line.bytes[1] == 0
+            assert line.bytes[2] == 0
+        } else if line.len == 2u8 {
+            assert line.bytes[2] == 0
+        }
+    }
+}
+
+test "disasm_window count zero is empty" {
+    let gb = Gb.new_raw(MODEL_DMG)
+    let rom: Vec<u8> = []
+    let lines = disasm_window(gb, rom, 0x0100, 0)
+    assert lines.len() == 0
+}
+
+test "disasm_window three lines wrapping through 0xFFFE" {
+    let gb = Gb.new_raw(MODEL_DMG)
+    let rom: Vec<u8> = []
+    let lines = disasm_window(gb, rom, 0xFFFE, 3)
+    assert lines.len() == 3
+    let a0: u16 = lines[0].addr
+    let n0: u16 = lines[0].len.to_u16()
+    let a1: u16 = lines[1].addr
+    let n1: u16 = lines[1].len.to_u16()
+    let a2: u16 = lines[2].addr
+    assert a0 == 0xFFFE
+    assert a1 == t1_waddr(a0, n0)
+    assert a2 == t1_waddr(a1, n1)
+    // For the len-1 bus stub path this is 0xFFFE -> 0xFFFF -> 0x0000.
+    assert lines[0].len >= 1u8 && lines[0].len <= 3u8
+    assert lines[1].len >= 1u8 && lines[1].len <= 3u8
+    assert lines[2].len >= 1u8 && lines[2].len <= 3u8
+    assert lines[0].text.len() > 0
+    assert lines[1].text.len() > 0
+    assert lines[2].text.len() > 0
+}
+
+test "disasm_window general addr progression 10 lines" {
+    let gb = Gb.new_raw(MODEL_DMG)
+    let rom: Vec<u8> = []
+    let start: u16 = 0x0100
+    let lines = disasm_window(gb, rom, start, 10)
+    assert lines.len() == 10
+    let expected: u16 = start
+    for i in 0..10 {
+        assert lines[i].addr == expected
+        assert lines[i].len >= 1u8 && lines[i].len <= 3u8
+        assert lines[i].text.len() > 0
+        if lines[i].len == 1u8 {
+            assert lines[i].bytes[1] == 0
+            assert lines[i].bytes[2] == 0
+        } else if lines[i].len == 2u8 {
+            assert lines[i].bytes[2] == 0
+        }
+        expected = t1_waddr(expected, lines[i].len.to_u16())
+    }
+}
+
+test "debugstate new is empty" {
+    let d = DebugState.new()
+    assert d.bp_count == 0
+    assert d.wp_count == 0
+    assert !d.hit_bp
+    assert !d.hit_wp
+    assert d.hit_addr == 0
+    assert !d.has_breakpoint(0x0100)
+    assert !d.remove_breakpoint(0x0100)
+    assert !d.remove_watchpoint(0x1234)
+    assert !d.check_breakpoint(0x0100)
+    assert !d.check_read(0x1234)
+    assert !d.check_write(0x1234)
+}
+
+test "debugstate breakpoint add has remove preserves order" {
+    let d = DebugState.new()
+    assert d.add_breakpoint(0x0100)
+    assert d.has_breakpoint(0x0100)
+    assert !d.has_breakpoint(0x0101)
+    assert d.bp_count == 1
+    assert d.add_breakpoint(0x0200)
+    assert d.add_breakpoint(0x0300)
+    assert d.bp_count == 3
+    assert d.remove_breakpoint(0x0200)
+    assert d.bp_count == 2
+    assert !d.has_breakpoint(0x0200)
+    assert d.has_breakpoint(0x0100)
+    assert d.has_breakpoint(0x0300)
+    assert d.breakpoints[0] == 0x0100
+    assert d.breakpoints[1] == 0x0300
+    assert !d.remove_breakpoint(0x0200)
+    assert d.bp_count == 2
+    assert d.add_breakpoint(0x0400)
+    assert d.bp_count == 3
+    assert d.breakpoints[2] == 0x0400
+}
+
+test "debugstate duplicate breakpoint is idempotent" {
+    let d = DebugState.new()
+    assert d.add_breakpoint(0x0150)
+    assert d.add_breakpoint(0x0150)
+    assert d.add_breakpoint(0x0150)
+    assert d.bp_count == 1
+    assert d.has_breakpoint(0x0150)
+    assert d.remove_breakpoint(0x0150)
+    assert !d.has_breakpoint(0x0150)
+    assert d.bp_count == 0
+    assert !d.remove_breakpoint(0x0150)
+}
+
+test "debugstate breakpoint capacity 32 then 33rd false" {
+    let d = DebugState.new()
+    for i in 0..32 {
+        let pc = (0x0100u64 + i * 2u64).to_u16()
+        assert d.add_breakpoint(pc)
+    }
+    assert d.bp_count == 32
+    for i in 0..32 {
+        let pc = (0x0100u64 + i * 2u64).to_u16()
+        assert d.has_breakpoint(pc)
+    }
+    assert !d.add_breakpoint(0x5000)
+    assert d.bp_count == 32
+    assert !d.has_breakpoint(0x5000)
+    // Existing still returns true when full
+    assert d.add_breakpoint(0x0100)
+    assert d.bp_count == 32
+}
+
+test "debugstate clear_breakpoints" {
+    let d = DebugState.new()
+    assert d.add_breakpoint(0x0100)
+    assert d.add_breakpoint(0x0200)
+    assert d.add_breakpoint(0x0300)
+    d.clear_breakpoints()
+    assert d.bp_count == 0
+    assert !d.has_breakpoint(0x0100)
+    assert !d.has_breakpoint(0x0200)
+    assert !d.has_breakpoint(0x0300)
+    assert !d.remove_breakpoint(0x0100)
+    assert d.add_breakpoint(0x0400)
+    assert d.bp_count == 1
+    assert d.has_breakpoint(0x0400)
+}
+
+test "debugstate check_breakpoint sets hit flags" {
+    let d = DebugState.new()
+    assert !d.check_breakpoint(0x0100)
+    assert !d.hit_bp
+    assert !d.hit_wp
+    assert d.hit_addr == 0
+    assert d.add_breakpoint(0x0100)
+    assert d.add_breakpoint(0x0200)
+    assert d.check_breakpoint(0x0100)
+    assert d.hit_bp
+    assert !d.hit_wp
+    assert d.hit_addr == 0x0100
+    d.clear_hits()
+    assert !d.hit_bp
+    assert !d.hit_wp
+    assert d.hit_addr == 0
+    assert d.check_breakpoint(0x0200)
+    assert d.hit_bp
+    assert d.hit_addr == 0x0200
+    assert !d.check_breakpoint(0x0300)
+    assert d.hit_bp
+    assert d.hit_addr == 0x0200
+}
+
+test "debugstate watchpoint add kinds and fields" {
+    let d = DebugState.new()
+    assert d.add_watchpoint(0xC000, WatchFlags.read())
+    assert d.add_watchpoint(0xC001, WatchFlags.write())
+    assert d.add_watchpoint(0xC002, WatchFlags.both())
+    assert d.wp_count == 3
+    assert d.watchpoints[0].addr == 0xC000
+    assert d.watchpoints[0].enabled
+    assert d.watchpoints[0].on_read
+    assert !d.watchpoints[0].on_write
+    assert d.watchpoints[1].addr == 0xC001
+    assert d.watchpoints[1].enabled
+    assert !d.watchpoints[1].on_read
+    assert d.watchpoints[1].on_write
+    assert d.watchpoints[2].addr == 0xC002
+    assert d.watchpoints[2].enabled
+    assert d.watchpoints[2].on_read
+    assert d.watchpoints[2].on_write
+}
+
+test "debugstate check_read and check_write hit flags" {
+    let d = DebugState.new()
+    assert d.add_watchpoint(0xC000, WatchFlags.read())
+    assert !d.check_write(0xC000)
+    assert !d.hit_wp
+    assert d.hit_addr == 0
+    assert d.check_read(0xC000)
+    assert d.hit_wp
+    assert !d.hit_bp
+    assert d.hit_addr == 0xC000
+    d.clear_hits()
+    assert !d.hit_wp
+    assert d.hit_addr == 0
+    // read-only does not fire on write, absent does not fire either
+    assert !d.check_write(0xC000)
+    assert !d.check_read(0xC001)
+    assert !d.hit_wp
+    assert d.hit_addr == 0
+}
+
+test "debugstate write-only and both watchpoints" {
+    let d = DebugState.new()
+    assert d.add_watchpoint(0xC001, WatchFlags.write())
+    assert d.add_watchpoint(0xC002, WatchFlags.both())
+    assert !d.check_read(0xC001)
+    assert !d.hit_wp
+    assert d.check_write(0xC001)
+    assert d.hit_wp
+    assert d.hit_addr == 0xC001
+    d.clear_hits()
+    assert d.check_read(0xC002)
+    assert d.hit_wp
+    assert d.hit_addr == 0xC002
+    d.clear_hits()
+    assert d.check_write(0xC002)
+    assert d.hit_wp
+    assert d.hit_addr == 0xC002
+    assert !d.hit_bp
+}
+
+test "debugstate watchpoint update existing flags" {
+    let d = DebugState.new()
+    assert d.add_watchpoint(0x8000, WatchFlags.read())
+    assert d.wp_count == 1
+    assert d.add_watchpoint(0x8000, WatchFlags.write())
+    assert d.wp_count == 1
+    assert d.watchpoints[0].addr == 0x8000
+    assert d.watchpoints[0].enabled
+    assert !d.watchpoints[0].on_read
+    assert d.watchpoints[0].on_write
+    assert !d.check_read(0x8000)
+    assert !d.hit_wp
+    assert d.check_write(0x8000)
+    assert d.hit_wp
+    assert d.hit_addr == 0x8000
+    // Updating re-enables a disabled entry
+    d.watchpoints[0].enabled = false
+    assert d.add_watchpoint(0x8000, WatchFlags.both())
+    assert d.wp_count == 1
+    assert d.watchpoints[0].enabled
+    assert d.watchpoints[0].on_read
+    assert d.watchpoints[0].on_write
+}
+
+test "debugstate watchpoint remove preserves order" {
+    let d = DebugState.new()
+    assert d.add_watchpoint(0x1000, WatchFlags.read())
+    assert d.add_watchpoint(0x1001, WatchFlags.both())
+    assert d.add_watchpoint(0x1002, WatchFlags.write())
+    assert d.remove_watchpoint(0x1001)
+    assert d.wp_count == 2
+    assert d.watchpoints[0].addr == 0x1000
+    assert d.watchpoints[1].addr == 0x1002
+    assert !d.remove_watchpoint(0x1001)
+    assert !d.remove_watchpoint(0x9999)
+    assert d.wp_count == 2
+    assert d.remove_watchpoint(0x1000)
+    assert d.wp_count == 1
+    assert d.watchpoints[0].addr == 0x1002
+}
+
+test "debugstate disabled watchpoint ignored" {
+    let d = DebugState.new()
+    assert d.add_watchpoint(0xD000, WatchFlags.both())
+    d.watchpoints[0].enabled = false
+    assert !d.check_read(0xD000)
+    assert !d.check_write(0xD000)
+    assert !d.hit_wp
+    assert !d.hit_bp
+    assert d.hit_addr == 0
+    // Re-adding re-enables it
+    assert d.add_watchpoint(0xD000, WatchFlags.both())
+    assert d.check_read(0xD000)
+    assert d.hit_wp
+    assert d.hit_addr == 0xD000
+}
+
+test "debugstate watchpoint capacity 16 then 17th false" {
+    let d = DebugState.new()
+    for i in 0..16 {
+        let addr = (0xC000u64 + i).to_u16()
+        assert d.add_watchpoint(addr, WatchFlags.both())
+    }
+    assert d.wp_count == 16
+    assert !d.add_watchpoint(0xD000, WatchFlags.both())
+    assert d.wp_count == 16
+    assert d.add_watchpoint(0xC005, WatchFlags.write())
+    assert d.wp_count == 16
+    assert !d.watchpoints[5].on_read
+    assert d.watchpoints[5].on_write
+}
+
+test "debugstate clear_hits resets all hit fields" {
+    let d = DebugState.new()
+    assert d.add_breakpoint(0x0100)
+    assert d.add_watchpoint(0xC000, WatchFlags.both())
+    assert d.check_breakpoint(0x0100)
+    assert d.hit_bp
+    assert d.hit_addr == 0x0100
+    assert d.check_read(0xC000)
+    assert d.hit_wp
+    assert d.hit_addr == 0xC000
+    d.clear_hits()
+    assert !d.hit_bp
+    assert !d.hit_wp
+    assert d.hit_addr == 0
+    // check_read must not clear hit_bp; check_breakpoint must not set hit_wp.
+    assert d.check_breakpoint(0x0100)
+    assert d.check_read(0xC000)
+    assert d.hit_bp
+    assert d.hit_wp
+    d.clear_hits()
+    assert d.check_read(0xC000)
+    assert d.hit_wp
+    assert !d.hit_bp
+    d.clear_hits()
+    assert d.check_breakpoint(0x0100)
+    assert d.hit_bp
+    assert !d.hit_wp
+}
+
+// ============================================================================
+// Worker 3: RewindBuffer, gb_copy_into, zero-allocation budget wrapper
+// ============================================================================
+
+test "rewind new with zero capacity becomes 1" {
+    let t = Gb.new_raw(MODEL_DMG)
+    let rb = RewindBuffer.new(0, t)
+    assert rb.capacity == 1
+    assert rb.slots.len() == 1
+    assert rb.head == 0
+    assert rb.count == 0
+    assert rb.cursor == 0
+    assert rb.available_frames() == 0
+    // push two frames into cap 1: only newest retained
+    let g = Gb.new_raw(MODEL_DMG)
+    g.regs.cpu.a = 0x11
+    rb.push(g)
+    assert rb.count == 1
+    assert rb.cursor == 0
+    g.regs.cpu.a = 0x22
+    rb.push(g)
+    assert rb.count == 1
+    assert rb.cursor == 0
+    let out = Gb.new_raw(MODEL_DMG)
+    assert rb.seek(0, mut out)
+    assert out.regs.cpu.a == 0x22
+    assert !rb.seek(1, mut out)
+}
+
+test "rewind new with capacity 4 preallocates slots" {
+    let t = Gb.new_raw(MODEL_DMG)
+    let rb = RewindBuffer.new(4, t)
+    assert rb.capacity == 4
+    assert rb.slots.len() == 4
+    assert rb.head == 0
+    assert rb.count == 0
+    assert rb.cursor == 0
+    assert rb.oldest_frame() == 0
+    assert rb.current_frame() == 0
+    assert rb.available_frames() == 0
+    // Every slot is an independent clone of the template.
+    t.regs.cpu.a = 0x5A
+    let rb2 = RewindBuffer.new(3, t)
+    let slots = rb2.slots.view_of_mut()
+    assert slots[0].regs.cpu.a == 0x5A
+    assert slots[2].regs.cpu.a == 0x5A
+    slots[0].regs.cpu.a = 0x00
+    assert slots[1].regs.cpu.a == 0x5A
+    assert slots[2].regs.cpu.a == 0x5A
+    assert t.regs.cpu.a == 0x5A
+}
+
+test "rewind push count cursor head progression" {
+    let t = Gb.new_raw(MODEL_DMG)
+    let rb = RewindBuffer.new(4, t)
+    let g = Gb.new_raw(MODEL_DMG)
+    g.regs.cpu.a = 1
+    rb.push(g)
+    assert rb.count == 1
+    assert rb.cursor == 0
+    assert rb.head == 1
+    g.regs.cpu.a = 2
+    rb.push(g)
+    assert rb.count == 2
+    assert rb.cursor == 1
+    assert rb.head == 2
+    g.regs.cpu.a = 3
+    rb.push(g)
+    assert rb.count == 3
+    assert rb.cursor == 2
+    assert rb.head == 3
+    g.regs.cpu.a = 4
+    rb.push(g)
+    assert rb.count == 4
+    assert rb.cursor == 3
+    assert rb.head == 0
+    g.regs.cpu.a = 5
+    rb.push(g)
+    assert rb.count == 4
+    assert rb.cursor == 3
+    assert rb.head == 1
+    assert rb.slots.len() == 4
+}
+
+test "rewind rewind_one boundaries leave gb unchanged" {
+    let t = Gb.new_raw(MODEL_DMG)
+    let rb = RewindBuffer.new(4, t)
+    let out = Gb.new_raw(MODEL_DMG)
+    out.regs.cpu.a = 0xEE
+    assert !rb.rewind_one(mut out)
+    assert out.regs.cpu.a == 0xEE
+    assert rb.cursor == 0
+    let g = Gb.new_raw(MODEL_DMG)
+    g.regs.cpu.a = 11
+    rb.push(g)
+    out.regs.cpu.a = 0xEE
+    assert !rb.rewind_one(mut out)
+    assert out.regs.cpu.a == 0xEE
+    assert rb.cursor == 0
+    g.regs.cpu.a = 22
+    rb.push(g)
+    assert rb.cursor == 1
+    assert rb.rewind_one(mut out)
+    assert out.regs.cpu.a == 11
+    assert rb.cursor == 0
+    assert !rb.rewind_one(mut out)
+    assert out.regs.cpu.a == 11
+    assert rb.cursor == 0
+}
+
+test "rewind forward_one boundaries leave gb unchanged" {
+    let t = Gb.new_raw(MODEL_DMG)
+    let rb = RewindBuffer.new(4, t)
+    let out = Gb.new_raw(MODEL_DMG)
+    out.regs.cpu.a = 0xEE
+    assert !rb.forward_one(mut out)
+    assert out.regs.cpu.a == 0xEE
+    let g = Gb.new_raw(MODEL_DMG)
+    g.regs.cpu.a = 11
+    rb.push(g)
+    assert !rb.forward_one(mut out)
+    assert out.regs.cpu.a == 0xEE
+    assert rb.cursor == 0
+    g.regs.cpu.a = 22
+    rb.push(g)
+    assert !rb.forward_one(mut out)
+    assert out.regs.cpu.a == 0xEE
+    assert rb.cursor == 1
+    assert rb.rewind_one(mut out)
+    assert out.regs.cpu.a == 11
+    assert rb.cursor == 0
+    assert rb.forward_one(mut out)
+    assert out.regs.cpu.a == 22
+    assert rb.cursor == 1
+    assert !rb.forward_one(mut out)
+    assert out.regs.cpu.a == 22
+}
+
+test "rewind seek every valid index and invalid leaves state" {
+    let t = Gb.new_raw(MODEL_DMG)
+    let rb = RewindBuffer.new(4, t)
+    let g = Gb.new_raw(MODEL_DMG)
+    g.regs.cpu.a = 10
+    rb.push(g)
+    g.regs.cpu.a = 20
+    rb.push(g)
+    g.regs.cpu.a = 30
+    rb.push(g)
+    let out = Gb.new_raw(MODEL_DMG)
+    for i in 0..3 {
+        assert rb.seek(i, mut out)
+        assert rb.cursor == i
+        assert out.regs.cpu.a == ((i.to_u8() + 1u8) * 10u8)
+    }
+    assert rb.seek(1, mut out)
+    assert out.regs.cpu.a == 20
+    assert rb.cursor == 1
+    assert !rb.seek(3, mut out)
+    assert rb.cursor == 1
+    assert out.regs.cpu.a == 20
+    assert !rb.seek(99, mut out)
+    assert rb.cursor == 1
+    assert out.regs.cpu.a == 20
+    assert rb.seek(2, mut out)
+    assert rb.cursor == 2
+    assert out.regs.cpu.a == 30
+}
+
+test "rewind ring wrap retains newest capacity frames" {
+    let t = Gb.new_raw(MODEL_DMG)
+    let rb = RewindBuffer.new(4, t)
+    let g = Gb.new_raw(MODEL_DMG)
+    for i in 1..7 {
+        g.regs.cpu.a = i.to_u8()
+        rb.push(g)
+    }
+    assert rb.count == 4
+    assert rb.cursor == 3
+    assert rb.head == 2
+    assert rb.available_frames() == 4
+    assert rb.current_frame() == 3
+    let out = Gb.new_raw(MODEL_DMG)
+    // frames 2..5 pushed (values 3,4,5,6) retained at logical 0..3
+    assert rb.seek(0, mut out)
+    assert out.regs.cpu.a == 3
+    assert rb.seek(1, mut out)
+    assert out.regs.cpu.a == 4
+    assert rb.seek(2, mut out)
+    assert out.regs.cpu.a == 5
+    assert rb.seek(3, mut out)
+    assert out.regs.cpu.a == 6
+    // rewind through all
+    assert rb.rewind_one(mut out)
+    assert out.regs.cpu.a == 5
+    assert rb.cursor == 2
+    assert rb.rewind_one(mut out)
+    assert out.regs.cpu.a == 4
+    assert rb.cursor == 1
+    assert rb.rewind_one(mut out)
+    assert out.regs.cpu.a == 3
+    assert rb.cursor == 0
+    assert !rb.rewind_one(mut out)
+    assert out.regs.cpu.a == 3
+    // forward through all
+    assert rb.forward_one(mut out)
+    assert out.regs.cpu.a == 4
+    assert rb.forward_one(mut out)
+    assert out.regs.cpu.a == 5
+    assert rb.forward_one(mut out)
+    assert out.regs.cpu.a == 6
+    assert !rb.forward_one(mut out)
+    assert out.regs.cpu.a == 6
+}
+
+test "rewind push after rewind truncates future branch" {
+    let t = Gb.new_raw(MODEL_DMG)
+    let rb = RewindBuffer.new(4, t)
+    let g = Gb.new_raw(MODEL_DMG)
+    g.regs.cpu.a = 1
+    rb.push(g)
+    g.regs.cpu.a = 2
+    rb.push(g)
+    g.regs.cpu.a = 3
+    rb.push(g)
+    g.regs.cpu.a = 4
+    rb.push(g)
+    assert rb.count == 4
+    assert rb.cursor == 3
+    let out = Gb.new_raw(MODEL_DMG)
+    assert rb.seek(1, mut out)
+    assert out.regs.cpu.a == 2
+    assert rb.cursor == 1
+    g.regs.cpu.a = 9
+    rb.push(g)
+    assert rb.count == 3
+    assert rb.cursor == 2
+    assert rb.head == 3
+    assert rb.available_frames() == 3
+    assert !rb.seek(3, mut out)
+    assert rb.seek(0, mut out)
+    assert out.regs.cpu.a == 1
+    assert rb.seek(1, mut out)
+    assert out.regs.cpu.a == 2
+    assert rb.seek(2, mut out)
+    assert out.regs.cpu.a == 9
+    // future frames 3 and 4 are gone; forward from newest fails
+    assert !rb.forward_one(mut out)
+    assert out.regs.cpu.a == 9
+}
+
+test "rewind truncation at cursor zero keeps current plus new" {
+    let t = Gb.new_raw(MODEL_DMG)
+    let rb = RewindBuffer.new(4, t)
+    let g = Gb.new_raw(MODEL_DMG)
+    g.regs.cpu.a = 1
+    rb.push(g)
+    g.regs.cpu.a = 2
+    rb.push(g)
+    g.regs.cpu.a = 3
+    rb.push(g)
+    let out = Gb.new_raw(MODEL_DMG)
+    assert rb.seek(0, mut out)
+    assert rb.cursor == 0
+    g.regs.cpu.a = 9
+    rb.push(g)
+    assert rb.count == 2
+    assert rb.cursor == 1
+    assert rb.seek(0, mut out)
+    assert out.regs.cpu.a == 1
+    assert rb.seek(1, mut out)
+    assert out.regs.cpu.a == 9
+    assert !rb.seek(2, mut out)
+    // rewind from newest (cursor 1) goes to logical 0
+    assert rb.rewind_one(mut out)
+    assert out.regs.cpu.a == 1
+    assert !rb.rewind_one(mut out)
+}
+
+test "rewind truncation after ring wrap" {
+    let t = Gb.new_raw(MODEL_DMG)
+    let rb = RewindBuffer.new(3, t)
+    let g = Gb.new_raw(MODEL_DMG)
+    // push 1..=4 with cap 3 -> retained logical [2,3,4]
+    g.regs.cpu.a = 1
+    rb.push(g)
+    g.regs.cpu.a = 2
+    rb.push(g)
+    g.regs.cpu.a = 3
+    rb.push(g)
+    g.regs.cpu.a = 4
+    rb.push(g)
+    assert rb.count == 3
+    assert rb.cursor == 2
+    assert rb.head == 1
+    let out = Gb.new_raw(MODEL_DMG)
+    assert rb.seek(0, mut out)
+    assert out.regs.cpu.a == 2
+    assert rb.cursor == 0
+    g.regs.cpu.a = 5
+    rb.push(g)
+    assert rb.count == 2
+    assert rb.cursor == 1
+    assert rb.head == 0
+    assert rb.seek(0, mut out)
+    assert out.regs.cpu.a == 2
+    assert rb.seek(1, mut out)
+    assert out.regs.cpu.a == 5
+    assert !rb.seek(2, mut out)
+    assert !rb.forward_one(mut out)
+    assert out.regs.cpu.a == 5
+}
+
+test "rewind oldest current available consistency across wrap and branch" {
+    let t = Gb.new_raw(MODEL_DMG)
+    let rb = RewindBuffer.new(5, t)
+    let g = Gb.new_raw(MODEL_DMG)
+    g.regs.cpu.a = 1
+    rb.push(g)
+    g.regs.cpu.a = 2
+    rb.push(g)
+    g.regs.cpu.a = 3
+    rb.push(g)
+    assert rb.available_frames() == 3
+    assert rb.current_frame() == 2
+    assert rb.oldest_frame() == 0
+    assert rb.head == 3
+    g.regs.cpu.a = 4
+    rb.push(g)
+    assert rb.oldest_frame() == 0
+    assert rb.head == 4
+    g.regs.cpu.a = 5
+    rb.push(g)
+    assert rb.count == 5
+    assert rb.oldest_frame() == 0
+    assert rb.head == 0
+    g.regs.cpu.a = 6
+    rb.push(g)
+    assert rb.count == 5
+    assert rb.head == 1
+    assert rb.oldest_frame() == 1
+    assert rb.current_frame() == 4
+    assert rb.available_frames() == 5
+    let out = Gb.new_raw(MODEL_DMG)
+    assert rb.seek(1, mut out)
+    assert out.regs.cpu.a == 3
+    assert rb.current_frame() == 1
+    assert rb.oldest_frame() == 1
+    assert rb.available_frames() == 5
+    g.regs.cpu.a = 7
+    rb.push(g)
+    assert rb.count == 3
+    assert rb.cursor == 2
+    assert rb.head == 4
+    assert rb.available_frames() == 3
+    assert rb.current_frame() == 2
+    assert rb.oldest_frame() == 1
+    assert rb.seek(0, mut out)
+    assert out.regs.cpu.a == 2
+    assert rb.seek(1, mut out)
+    assert out.regs.cpu.a == 3
+    assert rb.seek(2, mut out)
+    assert out.regs.cpu.a == 7
+}
+
+test "gb_copy_into copies every regs sub-struct" {
+    let src = Gb.new_raw(MODEL_DMG)
+    let dst = Gb.new_raw(MODEL_DMG)
+    // Sentinel destination fields to ensure they are overwritten
+    dst.regs.cpu.a = 0xAA
+    dst.regs.timer.tima = 0xBB
+    dst.regs.ppu.lcdc = 0xCC
+    dst.regs.apu.nr50 = 0xDD
+    dst.regs.mbc.mbc_type = MBC_MBC5
+    dst.regs.bus.if_reg = 0xEE
+    // CPU
+    src.regs.cpu.a = 0x12
+    src.regs.cpu.f = 0x34
+    src.regs.cpu.b = 0x56
+    src.regs.cpu.c = 0x78
+    src.regs.cpu.d = 0x9A
+    src.regs.cpu.e = 0xBC
+    src.regs.cpu.h = 0xDE
+    src.regs.cpu.l = 0xF0
+    src.regs.cpu.sp = 0x1234
+    src.regs.cpu.pc = 0x5678
+    src.regs.cpu.ime = true
+    src.regs.cpu.ei_delay = 3
+    src.regs.cpu.halted = true
+    src.regs.cpu.halt_bug = true
+    src.regs.cpu.stopped = true
+    src.regs.cpu.double_speed = true
+    src.regs.cpu.speed_switch_armed = true
+    src.regs.cpu.speed_switch_cycles = 0x1234
+    src.regs.cpu.mooneye_hit = true
+    src.regs.cpu.mooneye_pass = true
+    src.regs.cpu.mooneye_fail = true
+    src.regs.cpu.total_m_cycles = 0x1122334455667788
+    src.regs.cpu.total_t_cycles = 0x99AABBCCDDEEFF00
+    // Timer
+    src.regs.timer.sys_counter = 0xABCD
+    src.regs.timer.tima = 0x11
+    src.regs.timer.tma = 0x22
+    src.regs.timer.tac = 0x33
+    src.regs.timer.prev_and_bit = true
+    src.regs.timer.overflow_pending = true
+    src.regs.timer.reload_cycle = true
+    // PPU
+    src.regs.ppu.lcdc = 0x12
+    src.regs.ppu.stat = 0x34
+    src.regs.ppu.scy = 0x56
+    src.regs.ppu.scx = 0x78
+    src.regs.ppu.ly = Scanline(99)
+    src.regs.ppu.lyc = 0x77
+    src.regs.ppu.bgp = 0x81
+    src.regs.ppu.obp0 = 0x92
+    src.regs.ppu.obp1 = 0xA3
+    src.regs.ppu.wy = 0xB4
+    src.regs.ppu.wx = 0xC5
+    src.regs.ppu.bcps = 0xD6
+    src.regs.ppu.ocps = 0xE7
+    src.regs.ppu.opri = 0xF8
+    src.regs.ppu.mode = PpuMode(2)
+    src.regs.ppu.dot = 0x0ABC
+    src.regs.ppu.phys_line = Scanline(123)
+    src.regs.ppu.stat_irq_line = true
+    src.regs.ppu.stat_write_glitch = true
+    src.regs.ppu.window_ly = 0x99
+    src.regs.ppu.wy_triggered = true
+    src.regs.ppu.lcd_just_enabled = true
+    src.regs.ppu.frame_ready = true
+    src.regs.ppu.frame_count = 0x123456789A
+    src.regs.ppu.mode3_len = 0x01AA
+    src.regs.ppu.line_sprites[0] = 0x11
+    src.regs.ppu.line_sprites[9] = 0x22
+    src.regs.ppu.line_sprite_count = SpriteCount(7)
+    src.regs.ppu.render_enabled = false
+    src.regs.ppu.color_mode = ColorMode(2)
+    src.regs.ppu.line_rendered = true
+    src.regs.ppu.lyc_eq = false
+    // APU (representative every channel + mixer/resampler)
+    src.regs.apu.enabled = false
+    src.regs.apu.nr50 = 0x12
+    src.regs.apu.nr51 = 0x34
+    src.regs.apu.frame_seq_step = ApuStep(5)
+    src.regs.apu.prev_div_apu_bit = true
+    src.regs.apu.ch1_enabled = false
+    src.regs.apu.ch1_dac = false
+    src.regs.apu.ch1_nr10 = 0x11
+    src.regs.apu.ch1_nr11 = 0x22
+    src.regs.apu.ch1_nr12 = 0x33
+    src.regs.apu.ch1_nr13 = 0x44
+    src.regs.apu.ch1_nr14 = 0x55
+    src.regs.apu.ch1_length = 0x1234
+    src.regs.apu.ch1_timer = 0x5678
+    src.regs.apu.ch1_duty_pos = 1
+    src.regs.apu.ch1_vol = 2
+    src.regs.apu.ch1_env_timer = 3
+    src.regs.apu.ch1_sweep_enabled = true
+    src.regs.apu.ch1_sweep_timer = 4
+    src.regs.apu.ch1_sweep_shadow = 0x9ABC
+    src.regs.apu.ch1_sweep_neg_used = true
+    src.regs.apu.ch2_enabled = true
+    src.regs.apu.ch2_dac = true
+    src.regs.apu.ch2_nr21 = 0x21
+    src.regs.apu.ch2_nr22 = 0x22
+    src.regs.apu.ch2_nr23 = 0x23
+    src.regs.apu.ch2_nr24 = 0x24
+    src.regs.apu.ch2_length = 0x1111
+    src.regs.apu.ch2_timer = 0x2222
+    src.regs.apu.ch2_duty_pos = 5
+    src.regs.apu.ch2_vol = 6
+    src.regs.apu.ch2_env_timer = 7
+    src.regs.apu.ch3_enabled = true
+    src.regs.apu.ch3_dac = true
+    src.regs.apu.ch3_nr30 = 0x31
+    src.regs.apu.ch3_nr31 = 0x32
+    src.regs.apu.ch3_nr32 = 0x33
+    src.regs.apu.ch3_nr33 = 0x34
+    src.regs.apu.ch3_nr34 = 0x35
+    src.regs.apu.ch3_length = 0x3333
+    src.regs.apu.ch3_timer = 0x4444
+    src.regs.apu.ch3_pos = 8
+    src.regs.apu.ch3_sample_buf = 0x99
+    src.regs.apu.ch3_just_read = true
+    src.regs.apu.ch3_read_ticks_ago = 9
+    src.regs.apu.ch4_enabled = true
+    src.regs.apu.ch4_dac = true
+    src.regs.apu.ch4_nr41 = 0x41
+    src.regs.apu.ch4_nr42 = 0x42
+    src.regs.apu.ch4_nr43 = 0x43
+    src.regs.apu.ch4_nr44 = 0x44
+    src.regs.apu.ch4_length = 0x5555
+    src.regs.apu.ch4_timer = 0x12345678
+    src.regs.apu.ch4_lfsr = 0xABCD
+    src.regs.apu.ch4_vol = 10
+    src.regs.apu.ch4_env_timer = 11
+    src.regs.apu.audio_enabled = false
+    src.regs.apu.sample_rate = 48000
+    src.regs.apu.sample_accum = 0x123456789A
+    src.regs.apu.hp_cap_l = 0.5
+    src.regs.apu.hp_cap_r = 0.25
+    src.regs.apu.ch_mute_mask = 0x0F
+    src.regs.apu.accum_l = 0.125
+    src.regs.apu.accum_r = 0.0625
+    src.regs.apu.accum_ticks = 0x1234
+    // MBC
+    src.regs.mbc.mbc_type = MBC_MBC3
+    src.regs.mbc.has_ram = true
+    src.regs.mbc.has_battery = true
+    src.regs.mbc.has_rtc = true
+    src.regs.mbc.has_rumble = true
+    src.regs.mbc.is_mbc1m = true
+    src.regs.mbc.rom_bank_count = 0x1234
+    src.regs.mbc.ram_bank_count = 0x08
+    src.regs.mbc.ram_enabled = true
+    src.regs.mbc.rom_bank_lo = 0x12
+    src.regs.mbc.rom_bank_hi = 0x34
+    src.regs.mbc.ram_bank = RamBank4(2)
+    src.regs.mbc.banking_mode = 0x05
+    src.regs.mbc.rom_bank_effective = RomBank9(0x1FF)
+    src.regs.mbc.rtc_reg_select = 0x0A
+    src.regs.mbc.rtc_latch_prev = 0x0B
+    src.regs.mbc.rtc_sec = 0x0C
+    src.regs.mbc.rtc_min = 0x0D
+    src.regs.mbc.rtc_hour = 0x0E
+    src.regs.mbc.rtc_day_lo = 0x0F
+    src.regs.mbc.rtc_day_hi = 0x10
+    src.regs.mbc.rtc_latched_sec = 0x11
+    src.regs.mbc.rtc_latched_min = 0x12
+    src.regs.mbc.rtc_latched_hour = 0x13
+    src.regs.mbc.rtc_latched_day_lo = 0x14
+    src.regs.mbc.rtc_latched_day_hi = 0x15
+    src.regs.mbc.rtc_subsec_t_cycles = 0x12345678
+    src.regs.mbc.rumble_on = true
+    src.regs.mbc.sram_dirty = true
+    // BUS
+    src.regs.bus.if_reg = 0x12
+    src.regs.bus.ie_reg = 0x34
+    src.regs.bus.joyp_select = 0x45
+    src.regs.bus.buttons = 0x56
+    src.regs.bus.sb = 0x78
+    src.regs.bus.sc = 0x9A
+    src.regs.bus.serial_cycles = 0x1234
+    src.regs.bus.serial_bits_left = 8
+    src.regs.bus.vram_bank = VramBank(1)
+    src.regs.bus.wram_bank = WramBank(3)
+    src.regs.bus.oam_dma_active = true
+    src.regs.bus.oam_dma_src = 0x1234
+    src.regs.bus.oam_dma_byte = 0x56
+    src.regs.bus.oam_dma_delay = 0x78
+    src.regs.bus.oam_dma_pending = true
+    src.regs.bus.oam_dma_pending_src = 0x2345
+    src.regs.bus.oam_dma_pending_delay = 0x67
+    src.regs.bus.hdma_src = 0x3456
+    src.regs.bus.hdma_dst = 0x4567
+    src.regs.bus.hdma_remaining = 0x89
+    src.regs.bus.hdma_active = true
+    src.regs.bus.hdma_mode = 0x01
+    src.regs.bus.hdma_hblank_done = true
+    src.regs.bus.cgb_rp = 0x11
+    src.regs.bus.cgb_ff72 = 0x22
+    src.regs.bus.cgb_ff73 = 0x33
+    src.regs.bus.cgb_ff74 = 0x44
+    src.regs.bus.cgb_ff75 = 0x55
+    src.regs.bus.model = HwModel(MODEL_CGB)
+    src.regs.bus.blargg_sram_snoop = true
+    src.regs.bus.serial_out_len = 0x1234
+
+    gb_copy_into(src, mut dst)
+
+    assert dst.regs.cpu.a == 0x12
+    assert dst.regs.cpu.f == 0x34
+    assert dst.regs.cpu.b == 0x56
+    assert dst.regs.cpu.c == 0x78
+    assert dst.regs.cpu.d == 0x9A
+    assert dst.regs.cpu.e == 0xBC
+    assert dst.regs.cpu.h == 0xDE
+    assert dst.regs.cpu.l == 0xF0
+    assert dst.regs.cpu.sp == 0x1234
+    assert dst.regs.cpu.pc == 0x5678
+    assert dst.regs.cpu.ime
+    assert dst.regs.cpu.ei_delay == 3
+    assert dst.regs.cpu.halted
+    assert dst.regs.cpu.halt_bug
+    assert dst.regs.cpu.stopped
+    assert dst.regs.cpu.double_speed
+    assert dst.regs.cpu.speed_switch_armed
+    assert dst.regs.cpu.speed_switch_cycles == 0x1234
+    assert dst.regs.cpu.mooneye_hit
+    assert dst.regs.cpu.mooneye_pass
+    assert dst.regs.cpu.mooneye_fail
+    assert dst.regs.cpu.total_m_cycles == 0x1122334455667788
+    assert dst.regs.cpu.total_t_cycles == 0x99AABBCCDDEEFF00
+    assert dst.regs.timer.sys_counter == 0xABCD
+    assert dst.regs.timer.tima == 0x11
+    assert dst.regs.timer.tma == 0x22
+    assert dst.regs.timer.tac == 0x33
+    assert dst.regs.timer.prev_and_bit
+    assert dst.regs.timer.overflow_pending
+    assert dst.regs.timer.reload_cycle
+    assert dst.regs.ppu.lcdc == 0x12
+    assert dst.regs.ppu.stat == 0x34
+    assert dst.regs.ppu.scy == 0x56
+    assert dst.regs.ppu.scx == 0x78
+    assert dst.regs.ppu.ly == Scanline(99)
+    assert dst.regs.ppu.lyc == 0x77
+    assert dst.regs.ppu.bgp == 0x81
+    assert dst.regs.ppu.obp0 == 0x92
+    assert dst.regs.ppu.obp1 == 0xA3
+    assert dst.regs.ppu.wy == 0xB4
+    assert dst.regs.ppu.wx == 0xC5
+    assert dst.regs.ppu.bcps == 0xD6
+    assert dst.regs.ppu.ocps == 0xE7
+    assert dst.regs.ppu.opri == 0xF8
+    assert dst.regs.ppu.mode == PpuMode(2)
+    assert dst.regs.ppu.dot == 0x0ABC
+    assert dst.regs.ppu.phys_line == Scanline(123)
+    assert dst.regs.ppu.stat_irq_line
+    assert dst.regs.ppu.stat_write_glitch
+    assert dst.regs.ppu.window_ly == 0x99
+    assert dst.regs.ppu.wy_triggered
+    assert dst.regs.ppu.lcd_just_enabled
+    assert dst.regs.ppu.frame_ready
+    assert dst.regs.ppu.frame_count == 0x123456789A
+    assert dst.regs.ppu.mode3_len == 0x01AA
+    assert dst.regs.ppu.line_sprites[0] == 0x11
+    assert dst.regs.ppu.line_sprites[9] == 0x22
+    assert dst.regs.ppu.line_sprite_count == SpriteCount(7)
+    assert !dst.regs.ppu.render_enabled
+    assert dst.regs.ppu.color_mode == ColorMode(2)
+    assert dst.regs.ppu.line_rendered
+    assert !dst.regs.ppu.lyc_eq
+    assert !dst.regs.apu.enabled
+    assert dst.regs.apu.nr50 == 0x12
+    assert dst.regs.apu.nr51 == 0x34
+    assert dst.regs.apu.frame_seq_step == ApuStep(5)
+    assert dst.regs.apu.prev_div_apu_bit
+    assert !dst.regs.apu.ch1_enabled
+    assert !dst.regs.apu.ch1_dac
+    assert dst.regs.apu.ch1_nr10 == 0x11
+    assert dst.regs.apu.ch1_nr11 == 0x22
+    assert dst.regs.apu.ch1_nr12 == 0x33
+    assert dst.regs.apu.ch1_nr13 == 0x44
+    assert dst.regs.apu.ch1_nr14 == 0x55
+    assert dst.regs.apu.ch1_length == 0x1234
+    assert dst.regs.apu.ch1_timer == 0x5678
+    assert dst.regs.apu.ch1_duty_pos == 1
+    assert dst.regs.apu.ch1_vol == 2
+    assert dst.regs.apu.ch1_env_timer == 3
+    assert dst.regs.apu.ch1_sweep_enabled
+    assert dst.regs.apu.ch1_sweep_timer == 4
+    assert dst.regs.apu.ch1_sweep_shadow == 0x9ABC
+    assert dst.regs.apu.ch1_sweep_neg_used
+    assert dst.regs.apu.ch2_enabled
+    assert dst.regs.apu.ch2_dac
+    assert dst.regs.apu.ch2_nr21 == 0x21
+    assert dst.regs.apu.ch2_nr22 == 0x22
+    assert dst.regs.apu.ch2_nr23 == 0x23
+    assert dst.regs.apu.ch2_nr24 == 0x24
+    assert dst.regs.apu.ch2_length == 0x1111
+    assert dst.regs.apu.ch2_timer == 0x2222
+    assert dst.regs.apu.ch2_duty_pos == 5
+    assert dst.regs.apu.ch2_vol == 6
+    assert dst.regs.apu.ch2_env_timer == 7
+    assert dst.regs.apu.ch3_enabled
+    assert dst.regs.apu.ch3_dac
+    assert dst.regs.apu.ch3_nr30 == 0x31
+    assert dst.regs.apu.ch3_nr31 == 0x32
+    assert dst.regs.apu.ch3_nr32 == 0x33
+    assert dst.regs.apu.ch3_nr33 == 0x34
+    assert dst.regs.apu.ch3_nr34 == 0x35
+    assert dst.regs.apu.ch3_length == 0x3333
+    assert dst.regs.apu.ch3_timer == 0x4444
+    assert dst.regs.apu.ch3_pos == 8
+    assert dst.regs.apu.ch3_sample_buf == 0x99
+    assert dst.regs.apu.ch3_just_read
+    assert dst.regs.apu.ch3_read_ticks_ago == 9
+    assert dst.regs.apu.ch4_enabled
+    assert dst.regs.apu.ch4_dac
+    assert dst.regs.apu.ch4_nr41 == 0x41
+    assert dst.regs.apu.ch4_nr42 == 0x42
+    assert dst.regs.apu.ch4_nr43 == 0x43
+    assert dst.regs.apu.ch4_nr44 == 0x44
+    assert dst.regs.apu.ch4_length == 0x5555
+    assert dst.regs.apu.ch4_timer == 0x12345678
+    assert dst.regs.apu.ch4_lfsr == 0xABCD
+    assert dst.regs.apu.ch4_vol == 10
+    assert dst.regs.apu.ch4_env_timer == 11
+    assert !dst.regs.apu.audio_enabled
+    assert dst.regs.apu.sample_rate == 48000
+    assert dst.regs.apu.sample_accum == 0x123456789A
+    assert dst.regs.apu.hp_cap_l == 0.5
+    assert dst.regs.apu.hp_cap_r == 0.25
+    assert dst.regs.apu.ch_mute_mask == 0x0F
+    assert dst.regs.apu.accum_l == 0.125
+    assert dst.regs.apu.accum_r == 0.0625
+    assert dst.regs.apu.accum_ticks == 0x1234
+    assert dst.regs.mbc.mbc_type == MBC_MBC3
+    assert dst.regs.mbc.has_ram
+    assert dst.regs.mbc.has_battery
+    assert dst.regs.mbc.has_rtc
+    assert dst.regs.mbc.has_rumble
+    assert dst.regs.mbc.is_mbc1m
+    assert dst.regs.mbc.rom_bank_count == 0x1234
+    assert dst.regs.mbc.ram_bank_count == 0x08
+    assert dst.regs.mbc.ram_enabled
+    assert dst.regs.mbc.rom_bank_lo == 0x12
+    assert dst.regs.mbc.rom_bank_hi == 0x34
+    assert dst.regs.mbc.ram_bank == RamBank4(2)
+    assert dst.regs.mbc.banking_mode == 0x05
+    assert dst.regs.mbc.rom_bank_effective == RomBank9(0x1FF)
+    assert dst.regs.mbc.rtc_reg_select == 0x0A
+    assert dst.regs.mbc.rtc_latch_prev == 0x0B
+    assert dst.regs.mbc.rtc_sec == 0x0C
+    assert dst.regs.mbc.rtc_min == 0x0D
+    assert dst.regs.mbc.rtc_hour == 0x0E
+    assert dst.regs.mbc.rtc_day_lo == 0x0F
+    assert dst.regs.mbc.rtc_day_hi == 0x10
+    assert dst.regs.mbc.rtc_latched_sec == 0x11
+    assert dst.regs.mbc.rtc_latched_min == 0x12
+    assert dst.regs.mbc.rtc_latched_hour == 0x13
+    assert dst.regs.mbc.rtc_latched_day_lo == 0x14
+    assert dst.regs.mbc.rtc_latched_day_hi == 0x15
+    assert dst.regs.mbc.rtc_subsec_t_cycles == 0x12345678
+    assert dst.regs.mbc.rumble_on
+    assert dst.regs.mbc.sram_dirty
+    assert dst.regs.bus.if_reg == 0x12
+    assert dst.regs.bus.ie_reg == 0x34
+    assert dst.regs.bus.joyp_select == 0x45
+    assert dst.regs.bus.buttons == 0x56
+    assert dst.regs.bus.sb == 0x78
+    assert dst.regs.bus.sc == 0x9A
+    assert dst.regs.bus.serial_cycles == 0x1234
+    assert dst.regs.bus.serial_bits_left == 8
+    assert dst.regs.bus.vram_bank == VramBank(1)
+    assert dst.regs.bus.wram_bank == WramBank(3)
+    assert dst.regs.bus.oam_dma_active
+    assert dst.regs.bus.oam_dma_src == 0x1234
+    assert dst.regs.bus.oam_dma_byte == 0x56
+    assert dst.regs.bus.oam_dma_delay == 0x78
+    assert dst.regs.bus.oam_dma_pending
+    assert dst.regs.bus.oam_dma_pending_src == 0x2345
+    assert dst.regs.bus.oam_dma_pending_delay == 0x67
+    assert dst.regs.bus.hdma_src == 0x3456
+    assert dst.regs.bus.hdma_dst == 0x4567
+    assert dst.regs.bus.hdma_remaining == 0x89
+    assert dst.regs.bus.hdma_active
+    assert dst.regs.bus.hdma_mode == 0x01
+    assert dst.regs.bus.hdma_hblank_done
+    assert dst.regs.bus.cgb_rp == 0x11
+    assert dst.regs.bus.cgb_ff72 == 0x22
+    assert dst.regs.bus.cgb_ff73 == 0x33
+    assert dst.regs.bus.cgb_ff74 == 0x44
+    assert dst.regs.bus.cgb_ff75 == 0x55
+    assert dst.regs.bus.model == MODEL_CGB
+    assert dst.regs.bus.blargg_sram_snoop
+    assert dst.regs.bus.serial_out_len == 0x1234
+}
+
+test "gb_copy_into copies every mem array" {
+    let src = Gb.new_raw(MODEL_DMG)
+    let dst = Gb.new_raw(MODEL_DMG)
+    dst.mem.wram[0] = 0xAA
+    dst.mem.vram[0] = 0xAA
+    dst.mem.sram[0] = 0xAA
+    dst.mem.oam[0] = 0xAA
+    dst.mem.hram[0] = 0xAA
+    dst.mem.bg_pal[0] = 0xAA
+    dst.mem.obj_pal[0] = 0xAA
+    dst.mem.wave_ram[0] = 0xAA
+    dst.mem.serial_buf[0] = 0xAA
+    src.mem.wram[0] = 0x11
+    src.mem.wram[1] = 0x22
+    src.mem.wram[1000] = 0x42
+    src.mem.wram[32767] = 0x33
+    src.mem.vram[0] = 0x44
+    src.mem.vram[8192] = 0x45
+    src.mem.vram[16383] = 0x55
+    src.mem.sram[0] = 0x66
+    src.mem.sram[65536] = 0x67
+    src.mem.sram[131071] = 0x77
+    src.mem.oam[0] = 0x88
+    src.mem.oam[159] = 0x99
+    src.mem.hram[0] = 0xAA
+    src.mem.hram[126] = 0xBB
+    src.mem.bg_pal[0] = 0xCC
+    src.mem.bg_pal[63] = 0xDD
+    src.mem.obj_pal[0] = 0xEE
+    src.mem.obj_pal[63] = 0xF1
+    src.mem.wave_ram[0] = 0x12
+    src.mem.wave_ram[15] = 0x34
+    src.mem.serial_buf[0] = 0x56
+    src.mem.serial_buf[4095] = 0x78
+
+    gb_copy_into(src, mut dst)
+
+    assert dst.mem.wram[0] == 0x11
+    assert dst.mem.wram[1] == 0x22
+    assert dst.mem.wram[1000] == 0x42
+    assert dst.mem.wram[32767] == 0x33
+    assert dst.mem.vram[0] == 0x44
+    assert dst.mem.vram[8192] == 0x45
+    assert dst.mem.vram[16383] == 0x55
+    assert dst.mem.sram[0] == 0x66
+    assert dst.mem.sram[65536] == 0x67
+    assert dst.mem.sram[131071] == 0x77
+    assert dst.mem.oam[0] == 0x88
+    assert dst.mem.oam[159] == 0x99
+    assert dst.mem.hram[0] == 0xAA
+    assert dst.mem.hram[126] == 0xBB
+    assert dst.mem.bg_pal[0] == 0xCC
+    assert dst.mem.bg_pal[63] == 0xDD
+    assert dst.mem.obj_pal[0] == 0xEE
+    assert dst.mem.obj_pal[63] == 0xF1
+    assert dst.mem.wave_ram[0] == 0x12
+    assert dst.mem.wave_ram[15] == 0x34
+    assert dst.mem.serial_buf[0] == 0x56
+    assert dst.mem.serial_buf[4095] == 0x78
+
+    // Overwritten default positions copy zero too (full array copy, not sparse)
+    dst.mem.wram[12345] = 0x77
+    dst.mem.vram[100] = 0x77
+    dst.mem.sram[100] = 0x77
+    dst.mem.oam[50] = 0x77
+    dst.mem.hram[50] = 0x77
+    dst.mem.bg_pal[30] = 0x77
+    dst.mem.obj_pal[30] = 0x77
+    dst.mem.wave_ram[7] = 0x77
+    dst.mem.serial_buf[2000] = 0x77
+    gb_copy_into(src, mut dst)
+    assert dst.mem.wram[12345] == 0
+    assert dst.mem.vram[100] == 0
+    assert dst.mem.sram[100] == 0
+    assert dst.mem.oam[50] == 0
+    assert dst.mem.hram[50] == 0
+    assert dst.mem.bg_pal[30] == 0xFF
+    assert dst.mem.obj_pal[30] == 0xFF
+    assert dst.mem.wave_ram[7] == 0
+    assert dst.mem.serial_buf[2000] == 0
+
+    // Arrays are copies, not aliases
+    dst.mem.wram[0] = 0x00
+    dst.mem.vram[0] = 0x00
+    dst.mem.sram[0] = 0x00
+    dst.mem.oam[0] = 0x00
+    dst.mem.hram[0] = 0x00
+    dst.mem.bg_pal[0] = 0x00
+    dst.mem.obj_pal[0] = 0x00
+    dst.mem.wave_ram[0] = 0x00
+    dst.mem.serial_buf[0] = 0x00
+    assert src.mem.wram[0] == 0x11
+    assert src.mem.vram[0] == 0x44
+    assert src.mem.sram[0] == 0x66
+    assert src.mem.oam[0] == 0x88
+    assert src.mem.hram[0] == 0xAA
+    assert src.mem.bg_pal[0] == 0xCC
+    assert src.mem.obj_pal[0] == 0xEE
+    assert src.mem.wave_ram[0] == 0x12
+    assert src.mem.serial_buf[0] == 0x56
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t3_zero_alloc_ops(mut rb: RewindBuffer, mut src: Gb, mut dst: Gb) {
+    // normal pushes
+    src.regs.cpu.a = 1
+    rb.push(src)
+    src.regs.cpu.a = 2
+    rb.push(src)
+    src.regs.cpu.a = 3
+    rb.push(src)
+    // rewind / forward / seek valid + invalid
+    let _ = rb.rewind_one(mut dst)
+    let _ = rb.forward_one(mut dst)
+    let _ = rb.seek(1, mut dst)
+    let _ = rb.seek(99, mut dst)
+    gb_copy_into(src, mut dst)
+    // branch truncation then wrap past capacity
+    let _ = rb.seek(0, mut dst)
+    src.regs.cpu.a = 9
+    rb.push(src)
+    src.regs.cpu.a = 10
+    rb.push(src)
+    src.regs.cpu.a = 11
+    rb.push(src)
+    src.regs.cpu.a = 12
+    rb.push(src)
+    let _ = rb.rewind_one(mut dst)
+    let _ = rb.forward_one(mut dst)
+    let _ = rb.seek(0, mut dst)
+    gb_copy_into(src, mut dst)
+}
+
+test "rewind zero heap allocation budget" {
+    let t = Gb.new_raw(MODEL_DMG)
+    let rb = RewindBuffer.new(3, t)
+    let src = Gb.new_raw(MODEL_DMG)
+    let dst = Gb.new_raw(MODEL_DMG)
+    t3_zero_alloc_ops(mut rb, mut src, mut dst)
+    // cap 3; pushes 1,2,3 -> [1,2,3]; seek0; push 9,10,11,12:
+    // truncation at 0 -> [1,9]; then [1,9,10]; then push 11 overwrites oldest -> [9,10,11];
+    // then push 12 -> [10,11,12]; wrapper ends with seek(0), so cursor is 0.
+    assert rb.count == 3
+    assert rb.cursor == 0
+    assert rb.seek(0, mut dst)
+    assert dst.regs.cpu.a == 10
+    assert rb.seek(1, mut dst)
+    assert dst.regs.cpu.a == 11
+    assert rb.seek(2, mut dst)
+    assert dst.regs.cpu.a == 12
+    assert !rb.seek(3, mut dst)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t3_zero_alloc_copy_only(src: Gb, mut dst: Gb) {
+    gb_copy_into(src, mut dst)
+}
+
+test "gb_copy_into zero heap allocation budget" {
+    let src = Gb.new_raw(MODEL_CGB)
+    let dst = Gb.new_raw(MODEL_DMG)
+    src.regs.cpu.a = 0x37
+    src.mem.wram[17] = 0x99
+    t3_zero_alloc_copy_only(src, mut dst)
+    assert dst.regs.cpu.a == 0x37
+    assert dst.mem.wram[17] == 0x99
+}

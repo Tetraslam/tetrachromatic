@@ -1,6 +1,461 @@
 namespace gb_core
 
-pub fn apu_clock_frame_sequencer(mut _apu: ApuState) {}
-pub fn apu_tick(mut _apu: ApuState, _mem: GbMem, _t_cycles: u32, mut _audio: AudioSink) {}
-pub fn apu_read(_apu: ApuState, _mem: GbMem, _model: HwModel, _addr: u16) -> u8 { 0xFF }
-pub fn apu_write(mut _apu: ApuState, mut _mem: GbMem, _model: HwModel, _addr: u16, _val: u8) {}
+// frame_seq_step is the NEXT edge of DIV-APU. Only the timer advances it.
+priv fn length_clock(mut length: u16, mut active: bool, control: u8) {
+    if (control & 0x40) != 0 && length != 0 {
+        length -= 1
+        if length == 0 { active = false }
+    }
+}
+
+priv fn length_write(mut length: u16, mut active: bool, old: u8, value: u8, odd: bool, limit: u16) {
+    let extra = odd && (value & 0x40) != 0
+    if extra && (old & 0x40) == 0 {
+        length_clock(mut length, mut active, value)
+    }
+    if (value & 0x80) != 0 && length == 0 {
+        length = if extra { limit - 1 } else { limit }
+    }
+}
+
+priv fn pace_timer(pace: u8) -> u8 {
+    if pace == 0 { 8 } else { pace }
+}
+
+priv fn envelope_clock(mut timer: u8, mut volume: u8, reg: u8) {
+    if timer == 0 { return }
+    timer -= 1
+    if timer != 0 { return }
+    timer = pace_timer(reg & 7)
+    if (reg & 7) == 0 { return }
+    if (reg & 8) != 0 {
+        if volume < 15 { volume += 1 } else { timer = 0 }
+    } else if volume > 0 { volume -= 1 } else { timer = 0 }
+}
+
+priv fn period_bits(low: u8, high: u8) -> u16 {
+    low.to_u16() | ((high.to_u16() & 7) << 8)
+}
+
+priv fn sweep_calculate(mut a: ApuState) -> u16 {
+    let delta = a.ch1_sweep_shadow >> (a.ch1_nr10 & 7)
+    if (a.ch1_nr10 & 8) != 0 {
+        a.ch1_sweep_neg_used = true
+        return a.ch1_sweep_shadow - delta
+    }
+    let sum = a.ch1_sweep_shadow + delta
+    if sum > 2047 { a.ch1_enabled = false }
+    sum
+}
+
+priv fn sweep_clock(mut a: ApuState) {
+    if a.ch1_sweep_timer == 0 { return }
+    a.ch1_sweep_timer -= 1
+    if a.ch1_sweep_timer != 0 { return }
+    let pace = (a.ch1_nr10 >> 4) & 7
+    a.ch1_sweep_timer = pace_timer(pace)
+    if a.ch1_sweep_enabled && pace != 0 {
+        let freq = sweep_calculate(mut a)
+        if freq <= 2047 && (a.ch1_nr10 & 7) != 0 {
+            a.ch1_sweep_shadow = freq
+            a.ch1_nr13 = (freq & 255).to_u8()
+            a.ch1_nr14 = (a.ch1_nr14 & 0xF8) | (freq >> 8).to_u8()
+            let _ = sweep_calculate(mut a)
+        }
+    }
+}
+
+pub fn apu_clock_frame_sequencer(mut a: ApuState) {
+    if !a.enabled { return }
+    let step: u8 = a.frame_seq_step
+    if (step & 1) == 0 {
+        length_clock(mut a.ch1_length, mut a.ch1_enabled, a.ch1_nr14)
+        length_clock(mut a.ch2_length, mut a.ch2_enabled, a.ch2_nr24)
+        length_clock(mut a.ch3_length, mut a.ch3_enabled, a.ch3_nr34)
+        length_clock(mut a.ch4_length, mut a.ch4_enabled, a.ch4_nr44)
+        if (step & 2) != 0 { sweep_clock(mut a) }
+    } else if step == 7 {
+        envelope_clock(mut a.ch1_env_timer, mut a.ch1_vol, a.ch1_nr12)
+        envelope_clock(mut a.ch2_env_timer, mut a.ch2_vol, a.ch2_nr22)
+        envelope_clock(mut a.ch4_env_timer, mut a.ch4_vol, a.ch4_nr42)
+    }
+    a.frame_seq_step = ApuStep((step + 1) & 7)
+}
+
+priv fn power_off(mut a: ApuState, model: HwModel) {
+    a.enabled = false
+    a.nr50 = 0
+    a.nr51 = 0
+    a.ch1_nr10 = 0
+    a.ch1_nr11 = 0
+    a.ch1_nr12 = 0
+    a.ch1_nr13 = 0
+    a.ch1_nr14 = 0
+    a.ch2_nr21 = 0
+    a.ch2_nr22 = 0
+    a.ch2_nr23 = 0
+    a.ch2_nr24 = 0
+    a.ch3_nr30 = 0
+    a.ch3_nr31 = 0
+    a.ch3_nr32 = 0
+    a.ch3_nr33 = 0
+    a.ch3_nr34 = 0
+    a.ch4_nr41 = 0
+    a.ch4_nr42 = 0
+    a.ch4_nr43 = 0
+    a.ch4_nr44 = 0
+    a.ch1_enabled = false
+    a.ch2_enabled = false
+    a.ch3_enabled = false
+    a.ch4_enabled = false
+    a.ch1_dac = false
+    a.ch2_dac = false
+    a.ch3_dac = false
+    a.ch4_dac = false
+    a.ch1_sweep_enabled = false
+    a.ch1_sweep_neg_used = false
+    a.ch1_sweep_timer = 0
+    a.ch1_sweep_shadow = 0
+    a.ch1_env_timer = 0
+    a.ch2_env_timer = 0
+    a.ch4_env_timer = 0
+    a.ch1_duty_pos = 0
+    a.ch2_duty_pos = 0
+    a.ch3_pos = 0
+    a.ch3_sample_buf = 0
+    a.ch3_just_read = false
+    a.ch3_read_ticks_ago = 255
+    a.ch1_timer = 0
+    a.ch2_timer = 0
+    a.ch3_timer = 0
+    a.ch4_timer = 0
+    a.ch1_vol = 0
+    a.ch2_vol = 0
+    a.ch4_vol = 0
+    if model != MODEL_DMG {
+        a.ch1_length = 0
+        a.ch2_length = 0
+        a.ch3_length = 0
+        a.ch4_length = 0
+    }
+    a.hp_cap_l = 0.0
+    a.hp_cap_r = 0.0
+    a.accum_l = 0.0
+    a.accum_r = 0.0
+    a.accum_ticks = 0
+}
+
+priv fn wave_index(a: ApuState, model: HwModel, addr: u16) -> u64 {
+    if !a.ch3_enabled { return (addr & 15).to_u64() }
+    if model == MODEL_DMG && !a.ch3_just_read { return 16 }
+    (a.ch3_pos >> 1).to_u64()
+}
+
+pub fn apu_read(a: ApuState, mem: GbMem, model: HwModel, addr: u16) -> u8 {
+    if addr >= 0xFF30 && addr <= 0xFF3F {
+        let i = wave_index(a, model, addr)
+        return if i < 16 { mem.wave_ram[i] } else { 0xFF }
+    }
+    match addr {
+        0xFF10 => a.ch1_nr10 | 0x80,
+        0xFF11 => a.ch1_nr11 | 0x3F,
+        0xFF12 => a.ch1_nr12,
+        0xFF14 => a.ch1_nr14 | 0xBF,
+        0xFF16 => a.ch2_nr21 | 0x3F,
+        0xFF17 => a.ch2_nr22,
+        0xFF19 => a.ch2_nr24 | 0xBF,
+        0xFF1A => a.ch3_nr30 | 0x7F,
+        0xFF1C => a.ch3_nr32 | 0x9F,
+        0xFF1E => a.ch3_nr34 | 0xBF,
+        0xFF21 => a.ch4_nr42,
+        0xFF22 => a.ch4_nr43,
+        0xFF23 => a.ch4_nr44 | 0xBF,
+        0xFF24 => a.nr50,
+        0xFF25 => a.nr51,
+        0xFF26 => {
+            let status: u8 = 0x70
+            if a.enabled { status |= 0x80 }
+            if a.ch1_enabled { status |= 1 }
+            if a.ch2_enabled { status |= 2 }
+            if a.ch3_enabled { status |= 4 }
+            if a.ch4_enabled { status |= 8 }
+            status
+        },
+        _ => 0xFF,
+    }
+}
+
+priv fn noise_period(reg: u8) -> u32 {
+    let r = (reg & 7).to_u32()
+    let base: u32 = if r == 0 { 8 } else { r * 16 }
+    base << (reg >> 4)
+}
+
+priv fn trigger_wave(mut a: ApuState, mut mem: GbMem, model: HwModel) {
+    // The DMG address bus selects the incoming byte one APU clock (2 T)
+    // before the sample latch. A concurrent trigger redirects that transfer.
+    if model == MODEL_DMG && a.ch3_enabled && a.ch3_timer <= 2 {
+        let i = (((a.ch3_pos + 1) & 31) >> 1).to_u64()
+        if i < 4 {
+            mem.wave_ram[0] = mem.wave_ram[i]
+        } else {
+            for j in 0..4 { mem.wave_ram[j] = mem.wave_ram[(i & 12) + j] }
+        }
+    }
+    a.ch3_enabled = a.ch3_dac
+    a.ch3_pos = 0
+    a.ch3_just_read = false
+    a.ch3_read_ticks_ago = 255
+    // The first period has six extra T-cycles. Keep the previous sample latch.
+    a.ch3_timer = (2048 - period_bits(a.ch3_nr33, a.ch3_nr34)) * 2 + 6
+}
+
+pub fn apu_write(mut a: ApuState, mut mem: GbMem, model: HwModel, addr: u16, val: u8) {
+    if addr >= 0xFF30 && addr <= 0xFF3F {
+        let i = wave_index(a, model, addr)
+        if i < 16 { mem.wave_ram[i] = val }
+        return
+    }
+    if addr == 0xFF26 {
+        if (val & 0x80) == 0 {
+            if a.enabled { power_off(mut a, model) }
+        } else if !a.enabled {
+            a.enabled = true
+            a.frame_seq_step = ApuStep(0)
+        }
+        return
+    }
+    if !a.enabled && model != MODEL_DMG { return }
+    match addr {
+        0xFF11 => { a.ch1_length = 64 - (val & 63).to_u16() },
+        0xFF16 => { a.ch2_length = 64 - (val & 63).to_u16() },
+        0xFF1B => { a.ch3_length = 256 - val.to_u16() },
+        0xFF20 => { a.ch4_length = 64 - (val & 63).to_u16() },
+        _ => {},
+    }
+    if !a.enabled { return }
+    let odd = (a.frame_seq_step & 1) != 0
+    let trigger = (val & 0x80) != 0
+    match addr {
+        0xFF10 => {
+            if a.ch1_sweep_neg_used && (a.ch1_nr10 & 8) != 0 && (val & 8) == 0 { a.ch1_enabled = false }
+            a.ch1_nr10 = val & 0x7F
+        },
+        0xFF11 => { a.ch1_nr11 = val },
+        0xFF12 => {
+            a.ch1_nr12 = val
+            a.ch1_dac = (val & 0xF8) != 0
+            if !a.ch1_dac { a.ch1_enabled = false }
+        },
+        0xFF13 => { a.ch1_nr13 = val },
+        0xFF14 => {
+            length_write(mut a.ch1_length, mut a.ch1_enabled, a.ch1_nr14, val, odd, 64)
+            a.ch1_nr14 = val & 0x47
+            if trigger {
+                a.ch1_enabled = a.ch1_dac
+                a.ch1_vol = a.ch1_nr12 >> 4
+                a.ch1_env_timer = pace_timer(a.ch1_nr12 & 7)
+                a.ch1_sweep_shadow = period_bits(a.ch1_nr13, val)
+                a.ch1_timer = (2048 - a.ch1_sweep_shadow) * 4
+                let pace = (a.ch1_nr10 >> 4) & 7
+                let shift = a.ch1_nr10 & 7
+                a.ch1_sweep_timer = pace_timer(pace)
+                a.ch1_sweep_enabled = pace != 0 || shift != 0
+                a.ch1_sweep_neg_used = false
+                if shift != 0 { let _ = sweep_calculate(mut a) }
+            }
+        },
+        0xFF16 => { a.ch2_nr21 = val },
+        0xFF17 => {
+            a.ch2_nr22 = val
+            a.ch2_dac = (val & 0xF8) != 0
+            if !a.ch2_dac { a.ch2_enabled = false }
+        },
+        0xFF18 => { a.ch2_nr23 = val },
+        0xFF19 => {
+            length_write(mut a.ch2_length, mut a.ch2_enabled, a.ch2_nr24, val, odd, 64)
+            a.ch2_nr24 = val & 0x47
+            if trigger {
+                a.ch2_enabled = a.ch2_dac
+                a.ch2_vol = a.ch2_nr22 >> 4
+                a.ch2_env_timer = pace_timer(a.ch2_nr22 & 7)
+                a.ch2_timer = (2048 - period_bits(a.ch2_nr23, val)) * 4
+            }
+        },
+        0xFF1A => {
+            a.ch3_nr30 = val & 0x80
+            a.ch3_dac = trigger
+            if !a.ch3_dac { a.ch3_enabled = false }
+        },
+        0xFF1B => { a.ch3_nr31 = val },
+        0xFF1C => { a.ch3_nr32 = val & 0x60 },
+        0xFF1D => { a.ch3_nr33 = val },
+        0xFF1E => {
+            length_write(mut a.ch3_length, mut a.ch3_enabled, a.ch3_nr34, val, odd, 256)
+            a.ch3_nr34 = val & 0x47
+            if trigger { trigger_wave(mut a, mut mem, model) }
+        },
+        0xFF20 => { a.ch4_nr41 = val & 63 },
+        0xFF21 => {
+            a.ch4_nr42 = val
+            a.ch4_dac = (val & 0xF8) != 0
+            if !a.ch4_dac { a.ch4_enabled = false }
+        },
+        0xFF22 => { a.ch4_nr43 = val },
+        0xFF23 => {
+            length_write(mut a.ch4_length, mut a.ch4_enabled, a.ch4_nr44, val, odd, 64)
+            a.ch4_nr44 = val & 0x40
+            if trigger {
+                a.ch4_enabled = a.ch4_dac
+                a.ch4_vol = a.ch4_nr42 >> 4
+                a.ch4_env_timer = pace_timer(a.ch4_nr42 & 7)
+                a.ch4_lfsr = 0x7FFF
+                a.ch4_timer = noise_period(a.ch4_nr43)
+            }
+        },
+        0xFF24 => { a.nr50 = val },
+        0xFF25 => { a.nr51 = val },
+        _ => {},
+    }
+}
+
+priv fn pulse_level(reg: u8, pos: u8, vol: u8) -> u8 {
+    let duty: u8 = match reg >> 6 {
+        0 => 0x01,
+        1 => 0x81,
+        2 => 0x87,
+        _ => 0x7E,
+    }
+    if (duty & (0x80 >> pos)) != 0 { vol } else { 0 }
+}
+
+priv fn wave_level(a: ApuState) -> u8 {
+    let level = (a.ch3_nr32 >> 5) & 3
+    if level == 0 { return 0 }
+    let sample = if (a.ch3_pos & 1) == 0 { a.ch3_sample_buf >> 4 } else { a.ch3_sample_buf & 15 }
+    sample >> (level - 1)
+}
+
+priv fn analog(dac: bool, active: bool, sample: u8) -> f32 {
+    if !dac { return 0.0 }
+    if !active { return -1.0 }
+    sample.to_f32() / 7.5 - 1.0
+}
+
+priv fn route(mask: u8, volume: u8, p1: f32, p2: f32, wave: f32, noise: f32) -> f32 {
+    let sum: f32 = 0.0
+    if (mask & 1) != 0 { sum += p1 }
+    if (mask & 2) != 0 { sum += p2 }
+    if (mask & 4) != 0 { sum += wave }
+    if (mask & 8) != 0 { sum += noise }
+    sum * ((volume & 7) + 1).to_f32() / 32.0
+}
+
+priv fn high_pass(mut cap: f32, input: f32) -> i16 {
+    let output = input - cap
+    cap = input - output * 0.996
+    let pcm = output * 32767.0
+    if pcm > 32767.0 { return 32767 }
+    if pcm < -32768.0 { return -32768 }
+    pcm.to_i32().to_i16()
+}
+
+priv fn integrate(mut a: ApuState, ticks: u32, mut audio: AudioSink) {
+    let connected = a.enabled && (a.ch1_dac || a.ch2_dac || a.ch3_dac || a.ch4_dac)
+    if connected {
+        let p1 = analog(a.ch1_dac, a.ch1_enabled, pulse_level(a.ch1_nr11, a.ch1_duty_pos, a.ch1_vol))
+        let p2 = analog(a.ch2_dac, a.ch2_enabled, pulse_level(a.ch2_nr21, a.ch2_duty_pos, a.ch2_vol))
+        let wave = analog(a.ch3_dac, a.ch3_enabled, wave_level(a))
+        let noise = analog(a.ch4_dac, a.ch4_enabled && (a.ch4_lfsr & 1) == 0, a.ch4_vol)
+        let left = (a.nr51 >> 4) & ~a.ch_mute_mask
+        let right = a.nr51 & ~a.ch_mute_mask
+        a.accum_l += route(left, a.nr50 >> 4, p1, p2, wave, noise) * ticks.to_f32()
+        a.accum_r += route(right, a.nr50, p1, p2, wave, noise) * ticks.to_f32()
+    }
+    a.accum_ticks += ticks
+    a.sample_accum += ticks.to_u64() * a.sample_rate.to_u64()
+    if a.sample_accum < 4194304 { return }
+    let l = a.accum_l / a.accum_ticks.to_f32()
+    let r = a.accum_r / a.accum_ticks.to_f32()
+    while a.sample_accum >= 4194304 {
+        a.sample_accum -= 4194304
+        if connected {
+            let left = high_pass(mut a.hp_cap_l, l)
+            let right = high_pass(mut a.hp_cap_r, r)
+            audio.push_stereo(left, right)
+        } else { audio.push_stereo(0, 0) }
+    }
+    a.accum_l = 0.0
+    a.accum_r = 0.0
+    a.accum_ticks = 0
+}
+
+priv fn noise_shift(mut a: ApuState) {
+    let bit = (a.ch4_lfsr ^ (a.ch4_lfsr >> 1)) & 1
+    a.ch4_lfsr = (a.ch4_lfsr >> 1) | (bit << 14)
+    if (a.ch4_nr43 & 8) != 0 {
+        a.ch4_lfsr = (a.ch4_lfsr & 0xFFBF) | (bit << 6)
+    }
+}
+
+// Integrate runs of identical DAC values, ending exactly at the first timer
+// edge or sample boundary. Headless mode omits only the audio path.
+pub fn apu_tick(mut a: ApuState, mem: GbMem, t_cycles: u32, mut audio: AudioSink) {
+    let remaining = t_cycles
+    let mix = a.audio_enabled && a.sample_rate != 0
+    if t_cycles == 0 || (!mix && !a.ch1_enabled && !a.ch2_enabled && !a.ch3_enabled && !a.ch4_enabled) { return }
+    let clock_noise = a.ch4_enabled && (a.ch4_nr43 >> 4) < 14
+    if a.ch1_enabled && a.ch1_timer == 0 { a.ch1_timer = (2048 - period_bits(a.ch1_nr13, a.ch1_nr14)) * 4 }
+    if a.ch2_enabled && a.ch2_timer == 0 { a.ch2_timer = (2048 - period_bits(a.ch2_nr23, a.ch2_nr24)) * 4 }
+    if a.ch3_enabled && a.ch3_timer == 0 { a.ch3_timer = (2048 - period_bits(a.ch3_nr33, a.ch3_nr34)) * 2 }
+    if clock_noise && a.ch4_timer == 0 { a.ch4_timer = noise_period(a.ch4_nr43) }
+    while remaining > 0 {
+        let ticks = remaining
+        if a.ch1_enabled && ticks > a.ch1_timer.to_u32() { ticks = a.ch1_timer.to_u32() }
+        if a.ch2_enabled && ticks > a.ch2_timer.to_u32() { ticks = a.ch2_timer.to_u32() }
+        if a.ch3_enabled && ticks > a.ch3_timer.to_u32() { ticks = a.ch3_timer.to_u32() }
+        if clock_noise && ticks > a.ch4_timer { ticks = a.ch4_timer }
+        if mix {
+            let rate = a.sample_rate.to_u64()
+            if a.sample_accum + ticks.to_u64() * rate >= 4194304 {
+                ticks = ((4194304 - a.sample_accum + rate - 1) / rate).to_u32()
+            }
+            integrate(mut a, ticks, mut audio)
+        }
+        remaining -= ticks
+        if a.ch1_enabled {
+            a.ch1_timer -= ticks.to_u16()
+            if a.ch1_timer == 0 {
+                a.ch1_timer = (2048 - period_bits(a.ch1_nr13, a.ch1_nr14)) * 4
+                a.ch1_duty_pos = (a.ch1_duty_pos + 1) & 7
+            }
+        }
+        if a.ch2_enabled {
+            a.ch2_timer -= ticks.to_u16()
+            if a.ch2_timer == 0 {
+                a.ch2_timer = (2048 - period_bits(a.ch2_nr23, a.ch2_nr24)) * 4
+                a.ch2_duty_pos = (a.ch2_duty_pos + 1) & 7
+            }
+        }
+        if a.ch3_enabled {
+            a.ch3_timer -= ticks.to_u16()
+            a.ch3_just_read = a.ch3_timer == 0
+            if a.ch3_just_read {
+                a.ch3_timer = (2048 - period_bits(a.ch3_nr33, a.ch3_nr34)) * 2
+                a.ch3_pos = (a.ch3_pos + 1) & 31
+                a.ch3_sample_buf = mem.wave_ram[(a.ch3_pos >> 1).to_u64()]
+                a.ch3_read_ticks_ago = 0
+            } else {
+                let age = a.ch3_read_ticks_ago.to_u32() + ticks
+                a.ch3_read_ticks_ago = if age >= 255 { 255 } else { age.to_u8() }
+            }
+        }
+        if clock_noise {
+            a.ch4_timer -= ticks
+            if a.ch4_timer == 0 {
+                a.ch4_timer = noise_period(a.ch4_nr43)
+                noise_shift(mut a)
+            }
+        }
+    }
+}

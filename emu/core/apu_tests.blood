@@ -1,0 +1,387 @@
+namespace gb_core
+
+priv fn sound_write(mut a: ApuState, mut m: GbMem, addr: u16, value: u8) {
+    apu_write(mut a, mut m, HwModel(MODEL_DMG), addr, value)
+}
+
+test "APU wave fetch latches nibbles and aliases active RAM for one DMG T-cycle" {
+    let a = ApuState.post_boot()
+    let m = GbMem.new()
+    let sink = AudioSink.new()
+    let dmg = HwModel(MODEL_DMG)
+    let cgb = HwModel(MODEL_CGB)
+    sound_write(mut a, mut m, 0xFF30, 0xA5)
+    sound_write(mut a, mut m, 0xFF31, 0xB7)
+    sound_write(mut a, mut m, 0xFF1A, 0x80)
+    sound_write(mut a, mut m, 0xFF1C, 0x20)
+    sound_write(mut a, mut m, 0xFF1D, 0xFE)
+    sound_write(mut a, mut m, 0xFF1E, 0x87)
+    apu_tick(mut a, m, 9, mut sink)
+    assert apu_read(a, m, dmg, 0xFF30) == 255
+    sound_write(mut a, mut m, 0xFF30, 0)
+    assert m.wave_ram[0] == 0xA5
+    apu_tick(mut a, m, 1, mut sink)
+    assert wave_level(a) == 5
+    assert apu_read(a, m, dmg, 0xFF3F) == 0xA5
+    apu_tick(mut a, m, 4, mut sink)
+    assert wave_level(a) == 11
+    sound_write(mut a, mut m, 0xFF3F, 0x55)
+    assert m.wave_ram[1] == 0x55
+    assert wave_level(a) == 11
+    apu_tick(mut a, m, 1, mut sink)
+    assert apu_read(a, m, dmg, 0xFF30) == 255
+    assert apu_read(a, m, cgb, 0xFF30) == 0x55
+    apu_write(mut a, mut m, cgb, 0xFF30, 0x44)
+    assert m.wave_ram[1] == 0x44
+    sound_write(mut a, mut m, 0xFF1A, 0)
+    assert apu_read(a, m, dmg, 0xFF30) == 0xA5
+}
+
+test "APU DMG retrigger copies a byte or aligned quartet only at a fetch collision" {
+    let a = ApuState.post_boot()
+    let m = GbMem.new()
+    for i in 0..16 { m.wave_ram[i] = (17 * i).to_u8() }
+    sound_write(mut a, mut m, 0xFF1A, 0x80)
+    sound_write(mut a, mut m, 0xFF1E, 0x80)
+    a.ch3_sample_buf = 0xCA
+    a.ch3_timer = 2
+    a.ch3_pos = 5
+    sound_write(mut a, mut m, 0xFF1E, 0x80)
+    assert m.wave_ram[0] == 0x33 && m.wave_ram[1] == 0x11
+    assert a.ch3_pos == 0 && a.ch3_sample_buf == 0xCA
+    a.ch3_pos = 17
+    a.ch3_timer = 2
+    apu_write(mut a, mut m, HwModel(MODEL_CGB), 0xFF1E, 0x80)
+    assert m.wave_ram[0] == 0x33
+    a.ch3_pos = 17
+    a.ch3_timer = 2
+    sound_write(mut a, mut m, 0xFF1E, 0x80)
+    for j in 0..4 { assert m.wave_ram[j] == m.wave_ram[j + 8] }
+}
+
+priv fn noise_after(reg: u8, cycles: u32) -> u16 {
+    let a = ApuState.post_boot()
+    let m = GbMem.new()
+    let sink = AudioSink.new()
+    a.audio_enabled = false
+    sound_write(mut a, mut m, 0xFF12, 0)
+    sound_write(mut a, mut m, 0xFF21, 0xF0)
+    sound_write(mut a, mut m, 0xFF22, reg)
+    sound_write(mut a, mut m, 0xFF23, 0x80)
+    apu_tick(mut a, m, cycles, mut sink)
+    assert sink.len == 0 && a.sample_accum == 0
+    a.ch4_lfsr
+}
+
+test "APU headless LFSR shifts at divisor edges and feeds back into both widths" {
+    assert noise_after(0, 7) == 0x7FFF
+    assert noise_after(0, 8) == 0x3FFF
+    assert noise_after(0, 112) == 1
+    assert noise_after(0, 120) == 0x4000
+    assert noise_after(8, 8) == 0x3FBF
+    assert noise_after(8, 48) == 0x181
+    assert noise_after(8, 56) == 0x40C0
+    assert noise_after(0x25, 319) == 0x7FFF
+    assert noise_after(0x25, 320) == 0x3FFF
+    assert noise_after(0xE0, 262144) == 0x7FFF
+    assert noise_after(0xF0, 262144) == 0x7FFF
+}
+
+test "APU boxcar averages pan changes within a sample and honors mute and master gain" {
+    let a = ApuState.post_boot()
+    let m = GbMem.new()
+    let sink = AudioSink.new()
+    sound_write(mut a, mut m, 0xFF25, 0x10)
+    apu_tick(mut a, m, 48, mut sink)
+    assert sink.len == 0 && a.accum_ticks == 48
+    sound_write(mut a, mut m, 0xFF25, 1)
+    apu_tick(mut a, m, 48, mut sink)
+    assert sink.len == 2 && a.sample_accum == 39296
+    assert sink.samples[0] == -4095 && sink.samples[1] == -4095
+    a.hp_cap_l = 0.0
+    a.hp_cap_r = 0.0
+    sound_write(mut a, mut m, 0xFF25, 0x11)
+    sound_write(mut a, mut m, 0xFF24, 0x71)
+    apu_tick(mut a, m, 95, mut sink)
+    assert sink.samples[2] == -8191 && sink.samples[3] == -2047
+    a.ch_mute_mask = 1
+    a.hp_cap_l = 0.0
+    a.hp_cap_r = 0.0
+    apu_tick(mut a, m, 95, mut sink)
+    assert sink.samples[4] == 0 && sink.samples[5] == 0
+}
+
+test "APU independent high-pass capacitors reject DC" {
+    let a = ApuState.post_boot()
+    let m = GbMem.new()
+    let sink = AudioSink.new()
+    a.nr51 = 0x10
+    a.ch1_timer = 8192
+    a.ch1_nr13 = 0
+    a.ch1_nr14 = 0
+    apu_tick(mut a, m, 190000, mut sink)
+    assert sink.samples[0] == -8191 && sink.samples[1] == 0
+    assert sink.samples[2] == -8158
+    assert sink.samples[sink.len - 2] >= -3
+    assert a.hp_cap_r == 0.0
+}
+
+test "APU exact fractional phase across frames even with power off or a full sink" {
+    let a = ApuState.post_boot()
+    let m = GbMem.new()
+    let sink = AudioSink.new()
+    sound_write(mut a, mut m, 0xFF26, 0)
+    apu_tick(mut a, m, 70224, mut sink)
+    assert sink.len == 1476
+    assert a.sample_accum == (70224u64 * 44100) % 4194304
+    apu_tick(mut a, m, 140448, mut sink)
+    assert sink.len == AUDIO_SINK_CAP
+    assert a.sample_accum == (210672u64 * 44100) % 4194304
+    sink.clear()
+    apu_tick(mut a, m, 70224, mut sink)
+    assert sink.len / 2 == (280896u64 * 44100) / 4194304 - (210672u64 * 44100) / 4194304
+}
+
+test "APU all register read masks after power cycle, zero and all-one writes" {
+    let a = ApuState.post_boot()
+    let m = GbMem.new()
+    let model = HwModel(MODEL_DMG)
+    let masks: [u8; 22] = [0x80, 0x3F, 0, 255, 0xBF, 255, 0x3F, 0, 255, 0xBF, 0x7F, 255, 0x9F, 255, 0xBF, 255, 255, 0, 0, 0xBF, 0, 0]
+    assert apu_read(a, m, model, 0xFF26) == 0xF1
+    sound_write(mut a, mut m, 0xFF26, 0)
+    assert apu_read(a, m, model, 0xFF26) == 0x70
+    sound_write(mut a, mut m, 0xFF26, 255)
+    assert apu_read(a, m, model, 0xFF26) == 0xF0
+    for i in 0..22 {
+        let addr = 0xFF10u16 + i.to_u16()
+        assert apu_read(a, m, model, addr) == masks[i]
+        sound_write(mut a, mut m, addr, 255)
+        assert apu_read(a, m, model, addr) == 255
+        sound_write(mut a, mut m, addr, 0)
+        assert apu_read(a, m, model, addr) == masks[i]
+    }
+    for j in 0..9 { assert apu_read(a, m, model, 0xFF27 + j.to_u16()) == 255 }
+}
+
+test "APU power off preserves only physical DMG lengths and all models' wave RAM" {
+    let m = GbMem.new()
+    for i in 0..3 {
+        let model = HwModel(i.to_u8())
+        let a = ApuState.post_boot()
+        apu_write(mut a, mut m, model, 0xFF11, 0xFE)
+        apu_write(mut a, mut m, model, 0xFF30, 0xAB)
+        apu_clock_frame_sequencer(mut a)
+        apu_write(mut a, mut m, model, 0xFF26, 0)
+        apu_write(mut a, mut m, model, 0xFF12, 0xFF)
+        apu_write(mut a, mut m, model, 0xFF16, 0xFF)
+        apu_write(mut a, mut m, model, 0xFF1B, 0x80)
+        apu_write(mut a, mut m, model, 0xFF20, 0x3C)
+        apu_clock_frame_sequencer(mut a)
+        assert a.ch1_nr12 == 0 && a.ch2_nr21 == 0
+        if model == MODEL_DMG {
+            assert a.ch1_length == 2 && a.ch2_length == 1
+            assert a.ch3_length == 128 && a.ch4_length == 4
+        } else {
+            assert a.ch1_length == 0 && a.ch2_length == 0
+            assert a.ch3_length == 0 && a.ch4_length == 0
+        }
+        apu_write(mut a, mut m, model, 0xFF26, 0x80)
+        assert a.frame_seq_step == 0 && m.wave_ram[0] == 0xAB
+        apu_clock_frame_sequencer(mut a)
+        apu_write(mut a, mut m, model, 0xFF26, 0x80)
+        assert a.frame_seq_step == 1
+    }
+}
+
+test "APU length enable edge clocks once and simultaneous trigger reloads max minus one" {
+    let a = ApuState.post_boot()
+    let m = GbMem.new()
+    sound_write(mut a, mut m, 0xFF11, 62)
+    sound_write(mut a, mut m, 0xFF14, 0xC0)
+    assert a.ch1_length == 2
+    apu_clock_frame_sequencer(mut a)
+    assert a.ch1_length == 1 && a.ch1_enabled
+    sound_write(mut a, mut m, 0xFF14, 0x40)
+    assert a.ch1_length == 1
+    sound_write(mut a, mut m, 0xFF14, 0)
+    sound_write(mut a, mut m, 0xFF14, 0x40)
+    assert a.ch1_length == 0 && !a.ch1_enabled
+    sound_write(mut a, mut m, 0xFF14, 0xC0)
+    assert a.ch1_length == 63 && a.ch1_enabled
+    sound_write(mut a, mut m, 0xFF1A, 0x80)
+    sound_write(mut a, mut m, 0xFF1B, 255)
+    sound_write(mut a, mut m, 0xFF1E, 0xC0)
+    assert a.ch3_length == 255 && a.ch3_enabled
+    sound_write(mut a, mut m, 0xFF19, 0xC0)
+    sound_write(mut a, mut m, 0xFF23, 0xC0)
+    assert a.ch2_length == 63 && !a.ch2_enabled
+    assert a.ch4_length == 63 && !a.ch4_enabled
+    apu_clock_frame_sequencer(mut a)
+    assert a.ch3_length == 255
+    apu_clock_frame_sequencer(mut a)
+    assert a.ch3_length == 254 && a.ch2_length == 62 && a.ch4_length == 62
+}
+
+priv fn sound_edges(mut a: ApuState, count: u64) {
+    for _i in 0..count { apu_clock_frame_sequencer(mut a) }
+}
+
+test "APU sweep trigger overflow thresholds across all shifts" {
+    let a = ApuState.post_boot()
+    let m = GbMem.new()
+    for shift in 0..8 {
+        sound_write(mut a, mut m, 0xFF10, shift.to_u8())
+        for freq in 0..2048 {
+            sound_write(mut a, mut m, 0xFF13, (freq & 255).to_u8())
+            sound_write(mut a, mut m, 0xFF14, 0x80 | (freq >> 8).to_u8())
+            assert a.ch1_enabled == (shift == 0 || freq + (freq >> shift) <= 2047)
+            assert a.ch1_sweep_shadow == freq.to_u16()
+        }
+    }
+}
+
+test "APU sweep uses private shadow then checks overflow a second time after writeback" {
+    let a = ApuState.post_boot()
+    let m = GbMem.new()
+    sound_write(mut a, mut m, 0xFF10, 0x11)
+    sound_write(mut a, mut m, 0xFF13, 0)
+    sound_write(mut a, mut m, 0xFF14, 0x85)
+    sound_write(mut a, mut m, 0xFF13, 0xFF)
+    sound_edges(mut a, 2)
+    assert a.ch1_enabled && a.ch1_sweep_shadow == 0x500
+    sound_edges(mut a, 1)
+    assert !a.ch1_enabled && a.ch1_sweep_shadow == 0x780
+    assert a.ch1_nr13 == 0x80 && (a.ch1_nr14 & 7) == 7
+}
+
+test "APU sweep negate only kills after subtraction and pace zero reloads eight" {
+    let a = ApuState.post_boot()
+    let m = GbMem.new()
+    sound_write(mut a, mut m, 0xFF10, 8)
+    sound_write(mut a, mut m, 0xFF13, 0)
+    sound_write(mut a, mut m, 0xFF14, 0x84)
+    sound_write(mut a, mut m, 0xFF10, 0)
+    assert a.ch1_enabled && !a.ch1_sweep_enabled
+    sound_write(mut a, mut m, 0xFF10, 9)
+    sound_write(mut a, mut m, 0xFF14, 0x84)
+    assert a.ch1_sweep_neg_used && a.ch1_sweep_timer == 8
+    sound_edges(mut a, 32)
+    assert a.ch1_sweep_shadow == 0x400 && a.ch1_sweep_timer == 8
+    sound_write(mut a, mut m, 0xFF10, 0x19)
+    sound_edges(mut a, 30)
+    assert a.ch1_sweep_shadow == 0x400 && a.ch1_sweep_timer == 1
+    sound_edges(mut a, 1)
+    assert a.ch1_sweep_shadow == 0x200 && a.ch1_enabled
+    sound_write(mut a, mut m, 0xFF10, 0x11)
+    assert !a.ch1_enabled
+}
+
+test "APU pulse phase survives trigger, DAC restoration requires trigger and envelope clocks at 64 Hz" {
+    let a = ApuState.post_boot()
+    let m = GbMem.new()
+    let sink = AudioSink.new()
+    sound_write(mut a, mut m, 0xFF17, 0xE9)
+    sound_write(mut a, mut m, 0xFF18, 0xFF)
+    sound_write(mut a, mut m, 0xFF19, 0x87)
+    sound_write(mut a, mut m, 0xFF21, 0xA2)
+    sound_write(mut a, mut m, 0xFF23, 0x80)
+    apu_tick(mut a, m, 7, mut sink)
+    assert a.ch2_duty_pos == 1 && a.ch2_timer == 1
+    sound_write(mut a, mut m, 0xFF19, 0x87)
+    assert a.ch2_duty_pos == 1 && a.ch2_timer == 4
+    sound_edges(mut a, 7)
+    assert a.ch2_vol == 14 && a.ch4_vol == 10
+    sound_edges(mut a, 1)
+    assert a.ch2_vol == 15 && a.ch4_vol == 10
+    sound_edges(mut a, 8)
+    assert a.ch2_vol == 15 && a.ch4_vol == 9
+    sound_write(mut a, mut m, 0xFF17, 7)
+    assert !a.ch2_dac && !a.ch2_enabled
+    sound_write(mut a, mut m, 0xFF17, 8)
+    assert a.ch2_dac && !a.ch2_enabled
+    sound_write(mut a, mut m, 0xFF19, 0x80)
+    assert a.ch2_enabled
+}
+
+// Reproduce the 69 two-T offsets used in Blargg 09/10/12. The CPU writes
+// NR33 after 20 T, then probes wave RAM or retriggers at T=208.
+test "APU wave RAM phase sweep across first fetch, wrap and DMG corruption window" {
+    let a = ApuState.post_boot()
+    let m = GbMem.new()
+    let sink = AudioSink.new()
+    a.audio_enabled = false
+    let dmg = HwModel(MODEL_DMG)
+    let cgb = HwModel(MODEL_CGB)
+    for i in 0..69 {
+        sound_write(mut a, mut m, 0xFF1A, 0)
+        for j in 0..16 { m.wave_ram[j] = (17 * j).to_u8() }
+        sound_write(mut a, mut m, 0xFF1A, 0x80)
+        sound_write(mut a, mut m, 0xFF1D, 0x99 + i.to_u8())
+        sound_write(mut a, mut m, 0xFF1E, 0x87)
+        apu_tick(mut a, m, 20, mut sink)
+        sound_write(mut a, mut m, 0xFF1D, 0xFE)
+        apu_tick(mut a, m, 188, mut sink)
+        let current = (i / 4) & 15
+        let data = (17 * current).to_u8()
+        let fetched = i >= 2 && (i & 1) == 0
+        let expected: u8 = if fetched { data } else { 255 }
+        assert apu_read(a, m, dmg, 0xFF30) == expected
+        assert apu_read(a, m, cgb, 0xFF30) == data
+        sound_write(mut a, mut m, 0xFF30, 0xF7)
+        assert m.wave_ram[current] == (if fetched { 0xF7 } else { data })
+        m.wave_ram[current] = data
+        sound_write(mut a, mut m, 0xFF1E, 0x87)
+        let incoming = ((i + 1) / 4) & 15
+        for k in 0..4 {
+            let source = k
+            if (i & 1) != 0 {
+                if incoming >= 4 { source = (incoming & 12) + k } else if k == 0 { source = incoming }
+            }
+            assert m.wave_ram[k] == (source * 17).to_u8()
+        }
+    }
+}
+
+test "APU pulse duty patterns and wave volume shifts" {
+    let patterns: [u8; 4] = [1, 0x81, 0x87, 0x7E]
+    let levels: [u8; 4] = [0, 15, 7, 3]
+    let a = ApuState.post_boot()
+    a.ch3_sample_buf = 0xF0
+    for duty in 0..4 {
+        a.ch3_nr32 = duty.to_u8() << 5
+        assert wave_level(a) == levels[duty]
+        let bits: u8 = 0
+        for pos in 0..8 {
+            bits = (bits << 1) | pulse_level(duty.to_u8() << 6, pos.to_u8(), 1)
+        }
+        assert bits == patterns[duty]
+    }
+}
+
+test "APU headless hardware state matches audio path across timer and sequencer edges" {
+    let m = GbMem.new()
+    let sink = AudioSink.new()
+    let silent = AudioSink.new()
+    let a = ApuState.post_boot()
+    let b = ApuState.post_boot()
+    b.audio_enabled = false
+    for i in 0..16 { m.wave_ram[i] = (i * 9).to_u8() }
+    let regs: [u8; 20] = [0x1A, 0xBF, 0xF1, 0xC0, 0x84, 0, 0x40, 0x29, 0xFA, 0x87, 0x80, 0, 0x20, 0xFC, 0x87, 0, 0, 0x93, 0x18, 0x80]
+    for j in 0..20 {
+        let addr = 0xFF10 + j.to_u16()
+        sound_write(mut a, mut m, addr, regs[j])
+        sound_write(mut b, mut m, addr, regs[j])
+    }
+    for _step in 0..8 {
+        apu_tick(mut a, m, 8192, mut sink)
+        apu_tick(mut b, m, 8192, mut silent)
+        apu_clock_frame_sequencer(mut a)
+        apu_clock_frame_sequencer(mut b)
+        assert a.ch1_timer == b.ch1_timer && a.ch1_sweep_shadow == b.ch1_sweep_shadow
+        assert a.ch2_duty_pos == b.ch2_duty_pos && a.ch2_vol == b.ch2_vol
+        assert a.ch3_pos == b.ch3_pos && a.ch3_just_read == b.ch3_just_read
+        assert a.ch3_sample_buf == b.ch3_sample_buf && a.ch3_timer == b.ch3_timer
+        assert a.ch4_lfsr == b.ch4_lfsr && a.ch4_timer == b.ch4_timer
+    }
+    assert silent.len == 0 && sink.len > 0
+}

@@ -1,0 +1,1068 @@
+namespace gb_core
+
+// Shared fixtures and tick helpers for the public PPU API.
+
+const PT_WHITE: u32 = 0xFFFFFFFFu32
+const PT_BLACK: u32 = 0xFF000000u32
+const PT_RED: u32 = 0xFF0000FFu32
+const PT_GREEN: u32 = 0xFF00FF00u32
+const PT_BLUE: u32 = 0xFFFF0000u32
+
+priv fn pt_bg555(mut mem: GbMem, pal: u64, idx: u64, word: u16) {
+    let off = pal * 8 + idx * 2
+    mem.bg_pal[off] = (word & 0xFFu16).to_u8()
+    mem.bg_pal[off + 1] = ((word >> 8) & 0xFFu16).to_u8()
+}
+
+priv fn pt_obj555(mut mem: GbMem, pal: u64, idx: u64, word: u16) {
+    let off = pal * 8 + idx * 2
+    mem.obj_pal[off] = (word & 0xFFu16).to_u8()
+    mem.obj_pal[off + 1] = ((word >> 8) & 0xFFu16).to_u8()
+}
+
+priv fn pt_fill_tile(mut mem: GbMem, off: u64, lo: u8, hi: u8) {
+    for row in 0..8u64 {
+        mem.vram[off + row * 2] = lo
+        mem.vram[off + row * 2 + 1] = hi
+    }
+}
+
+priv fn pt_tick(mut p: PpuState, mut bus: BusState, mem: GbMem, dots: u64, mut fb: FrameSink) {
+    let left = dots
+    while left > 0 {
+        let n: u64 = if left > 60000 { 60000 } else { left }
+        ppu_tick(mut p, mut bus, mem, n.to_u16(), mut fb)
+        left -= n
+    }
+}
+
+priv fn pt_hblank(mut p: PpuState, mut bus: BusState, mem: GbMem, mut fb: FrameSink) -> u16 {
+    ppu_tick(mut p, mut bus, mem, 80, mut fb)
+    let len = p.mode3_len
+    ppu_tick(mut p, mut bus, mem, len, mut fb)
+    len
+}
+
+priv fn pt_finish_line(mut p: PpuState, mut bus: BusState, mem: GbMem, mut fb: FrameSink) {
+    let rem: u16 = 456 - p.dot
+    if rem != 0 { ppu_tick(mut p, mut bus, mem, rem, mut fb) }
+}
+
+test "pt post_boot first tick enters mode 2" {
+    let model = HwModel(MODEL_CGB)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    assert p.mode == 1 && p.dot == 0 && p.phys_line == 0 && p.ly == 0
+    ppu_tick(mut p, mut bus, mem, 0, mut fb)
+    assert p.mode == 1 && p.dot == 0
+    ppu_tick(mut p, mut bus, mem, 1, mut fb)
+    assert p.mode == 2 && p.dot == 1 && p.phys_line == 0 && p.ly == 0
+    assert ppu_read(p, mem, model, 0xFF44) == 0
+}
+
+test "pt visible line splits 80 172 204 and clears HDMA at wrap" {
+    let model = HwModel(MODEL_CGB)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    ppu_tick(mut p, mut bus, mem, 80, mut fb)
+    assert p.mode == 3 && p.dot == 80 && p.mode3_len == 172 && p.phys_line == 0
+    ppu_tick(mut p, mut bus, mem, 171, mut fb)
+    assert p.mode == 3 && p.dot == 251 && !bus.hdma_hblank_done
+    ppu_tick(mut p, mut bus, mem, 1, mut fb)
+    assert p.mode == 0 && p.dot == 252 && bus.hdma_hblank_done && p.line_rendered
+    ppu_tick(mut p, mut bus, mem, 203, mut fb)
+    assert p.mode == 0 && p.dot == 455 && bus.hdma_hblank_done
+    ppu_tick(mut p, mut bus, mem, 1, mut fb)
+    assert p.mode == 2 && p.dot == 0 && p.phys_line == 1 && p.ly == 1 && !bus.hdma_hblank_done
+}
+
+test "pt frame wraps at 70224 dots with VBlank at 65664" {
+    let model = HwModel(MODEL_CGB)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    bus.if_reg = 0
+    pt_tick(mut p, mut bus, mem, 65664, mut fb)
+    assert p.phys_line == 144 && p.ly == 144 && p.mode == 1 && p.dot == 0
+    assert p.frame_ready && p.frame_count == 1 && (bus.if_reg & IRQ_VBLANK) != 0
+    pt_tick(mut p, mut bus, mem, 4559, mut fb)
+    assert p.phys_line == 153 && p.ly == 0 && p.mode == 1 && p.dot == 455 && p.frame_count == 1
+    ppu_tick(mut p, mut bus, mem, 1, mut fb)
+    assert p.phys_line == 0 && p.ly == 0 && p.mode == 2 && p.dot == 0 && p.frame_count == 1
+}
+
+test "pt LY153 reads 153 for four dots then 0 while phys_line stays 153" {
+    let model = HwModel(MODEL_CGB)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    p.stat = 0x40
+    p.lyc = 0
+    pt_tick(mut p, mut bus, mem, 69768, mut fb)
+    assert p.phys_line == 153 && p.ly == 153 && p.mode == 1 && p.dot == 0 && !p.stat_irq_line
+    assert ppu_read(p, mem, model, 0xFF44) == 153
+    assert ppu_read(p, mem, model, 0xFF41) == 0xC1
+    bus.if_reg = 0
+    ppu_tick(mut p, mut bus, mem, 3, mut fb)
+    assert p.dot == 3 && p.phys_line == 153 && p.ly == 153
+    assert ppu_read(p, mem, model, 0xFF44) == 153 && bus.if_reg == 0
+    ppu_tick(mut p, mut bus, mem, 1, mut fb)
+    assert p.dot == 4 && p.phys_line == 153 && p.ly == 0 && p.mode == 1
+    assert ppu_read(p, mem, model, 0xFF44) == 0 && ppu_read(p, mem, model, 0xFF41) == 0xC5
+    assert p.lyc_eq && p.stat_irq_line && (bus.if_reg & IRQ_STAT) != 0
+}
+
+test "pt STAT mode2 edge triggers once and re-arms next line" {
+    let model = HwModel(MODEL_CGB)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    p.stat = 0x20
+    bus.if_reg = 0
+    ppu_tick(mut p, mut bus, mem, 1, mut fb)
+    assert p.mode == 2 && p.stat_irq_line && (bus.if_reg & IRQ_STAT) != 0
+    bus.if_reg = 0
+    ppu_tick(mut p, mut bus, mem, 10, mut fb)
+    assert p.stat_irq_line && bus.if_reg == 0
+    ppu_tick(mut p, mut bus, mem, 69, mut fb)
+    assert p.mode == 3 && p.dot == 80 && !p.stat_irq_line && bus.if_reg == 0
+    ppu_tick(mut p, mut bus, mem, 172, mut fb)
+    assert p.mode == 0 && p.dot == 252 && !p.stat_irq_line && bus.if_reg == 0
+    ppu_tick(mut p, mut bus, mem, 204, mut fb)
+    assert p.mode == 2 && p.dot == 0 && p.phys_line == 1 && p.stat_irq_line
+    assert (bus.if_reg & IRQ_STAT) != 0
+}
+
+test "pt STAT mode1 stays armed through VBlank" {
+    let model = HwModel(MODEL_CGB)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    p.stat = 0x10
+    bus.if_reg = 0
+    pt_tick(mut p, mut bus, mem, 65664, mut fb)
+    assert p.mode == 1 && p.phys_line == 144 && p.stat_irq_line
+    assert (bus.if_reg & IRQ_STAT) != 0
+    bus.if_reg = 0
+    ppu_tick(mut p, mut bus, mem, 456, mut fb)
+    assert p.mode == 1 && p.phys_line == 145 && p.stat_irq_line && bus.if_reg == 0
+}
+
+test "pt adjacent STAT sources hold the line without retrigger" {
+    let model = HwModel(MODEL_CGB)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    p.stat = 0x60
+    p.lyc = 0
+    bus.if_reg = 0
+    ppu_tick(mut p, mut bus, mem, 1, mut fb)
+    assert p.stat_irq_line && (bus.if_reg & IRQ_STAT) != 0
+    bus.if_reg = 0
+    ppu_tick(mut p, mut bus, mem, 455, mut fb)
+    assert p.phys_line == 1 && p.mode == 2 && p.dot == 0 && p.stat_irq_line && bus.if_reg == 0
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF41, 0x40)
+    assert !p.stat_irq_line && bus.if_reg == 0
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF45, 1)
+    assert p.stat_irq_line && (bus.if_reg & IRQ_STAT) != 0
+}
+
+test "pt STAT writes re-evaluate edge state immediately" {
+    let model = HwModel(MODEL_CGB)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    p.stat = 0
+    bus.if_reg = 0
+    ppu_tick(mut p, mut bus, mem, 1, mut fb)
+    assert !p.stat_irq_line && (bus.if_reg & IRQ_STAT) == 0
+    assert ppu_read(p, mem, model, 0xFF41) == 0x86
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF41, 0x20)
+    assert p.stat_irq_line && (bus.if_reg & IRQ_STAT) != 0
+    assert ppu_read(p, mem, model, 0xFF41) == 0xA6
+    bus.if_reg = 0
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF41, 0x20)
+    assert bus.if_reg == 0 && p.stat_irq_line
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF41, 0x00)
+    assert !p.stat_irq_line && bus.if_reg == 0
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF41, 0x20)
+    assert p.stat_irq_line && (bus.if_reg & IRQ_STAT) != 0
+}
+
+test "pt LYC write sets coincidence STAT immediately" {
+    let model = HwModel(MODEL_CGB)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    p.stat = 0x40
+    p.lyc = 7
+    bus.if_reg = 0
+    ppu_tick(mut p, mut bus, mem, 1, mut fb)
+    assert !p.lyc_eq && !p.stat_irq_line && (bus.if_reg & IRQ_STAT) == 0
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF45, 0)
+    assert p.lyc_eq && p.stat_irq_line && (bus.if_reg & IRQ_STAT) != 0
+    assert ppu_read(p, mem, model, 0xFF45) == 0 && ppu_read(p, mem, model, 0xFF41) == 0xC6
+}
+
+test "pt CGB STAT write has no DMG transient" {
+    let model = HwModel(MODEL_CGB)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    bus.if_reg = 0
+    ppu_tick(mut p, mut bus, mem, 1, mut fb)
+    assert p.mode == 2
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF41, 0)
+    assert !p.stat_write_glitch && !p.stat_irq_line && (bus.if_reg & IRQ_STAT) == 0
+}
+
+test "pt STAT mode0 triggers at HBlank entry" {
+    let model = HwModel(MODEL_CGB)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    p.stat = 0x08
+    bus.if_reg = 0
+    ppu_tick(mut p, mut bus, mem, 80, mut fb)
+    assert p.mode == 3 && !p.stat_irq_line && (bus.if_reg & IRQ_STAT) == 0
+    ppu_tick(mut p, mut bus, mem, 171, mut fb)
+    assert (bus.if_reg & IRQ_STAT) == 0
+    ppu_tick(mut p, mut bus, mem, 1, mut fb)
+    assert p.mode == 0 && p.stat_irq_line && (bus.if_reg & IRQ_STAT) != 0
+    bus.if_reg = 0
+    ppu_tick(mut p, mut bus, mem, 203, mut fb)
+    assert p.dot == 455 && (bus.if_reg & IRQ_STAT) == 0
+    ppu_tick(mut p, mut bus, mem, 1, mut fb)
+    assert p.phys_line == 1 && p.mode == 2 && !p.stat_irq_line && (bus.if_reg & IRQ_STAT) == 0
+}
+
+test "sp scan keeps first 10 Y hits including offscreen X" {
+    let model = HwModel(MODEL_CGB)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    for i in 0..12u64 {
+        mem.oam[i * 4] = 16
+        mem.oam[i * 4 + 1] = ((i + 1) * 8).to_u8()
+        mem.oam[i * 4 + 2] = i.to_u8()
+        mem.oam[i * 4 + 3] = 0
+    }
+    mem.oam[1] = 0
+    mem.oam[5] = 200
+    mem.oam[8] = 0
+    ppu_tick(mut p, mut bus, mem, 80, mut fb)
+    assert p.mode == 3 && p.line_sprite_count == 10
+    for k in 0..10u64 {
+        let want: u8 = if k < 2 { k.to_u8() } else { (k + 1).to_u8() }
+        assert p.line_sprites[k] == want
+    }
+}
+
+test "sp CGB OPRI selects OAM index then X priority" {
+    let model = HwModel(MODEL_CGB)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    p.lcdc = 0x93
+    p.color_mode = ColorMode(COLOR_RAW)
+    pt_bg555(mut mem, 0, 0, 0x7FFF)
+    pt_obj555(mut mem, 0, 0, 0x7FFF)
+    pt_obj555(mut mem, 0, 1, 0x001F)
+    pt_obj555(mut mem, 0, 2, 0x7C00)
+    pt_fill_tile(mut mem, 16, 0xFF, 0x00)
+    pt_fill_tile(mut mem, 32, 0x00, 0xFF)
+    mem.oam[0] = 16
+    mem.oam[1] = 8
+    mem.oam[2] = 1
+    mem.oam[3] = 0
+    mem.oam[4] = 16
+    mem.oam[5] = 4
+    mem.oam[6] = 2
+    mem.oam[7] = 0
+    assert pt_hblank(mut p, mut bus, mem, mut fb) == 190
+    assert p.mode == 0 && fb.pixels[0] == PT_RED && fb.pixels[4] == PT_RED
+    pt_finish_line(mut p, mut bus, mem, mut fb)
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF6C, 1)
+    assert p.opri == 1 && ppu_read(p, mem, model, 0xFF6C) == 0xFF
+    assert pt_hblank(mut p, mut bus, mem, mut fb) == 190
+    assert p.mode == 0 && fb.pixels[160] == PT_BLUE && fb.pixels[165] == PT_RED
+}
+
+test "sp DMG prefers lower X and ignores OPRI register" {
+    let model = HwModel(MODEL_DMG)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    p.lcdc = 0x93
+    p.color_mode = ColorMode(COLOR_RAW)
+    p.obp0 = 0xE4
+    pt_fill_tile(mut mem, 16, 0xFF, 0x00)
+    pt_fill_tile(mut mem, 32, 0x00, 0xFF)
+    mem.oam[0] = 16
+    mem.oam[1] = 8
+    mem.oam[2] = 1
+    mem.oam[3] = 0
+    mem.oam[4] = 16
+    mem.oam[5] = 4
+    mem.oam[6] = 2
+    mem.oam[7] = 0
+    let _ = pt_hblank(mut p, mut bus, mem, mut fb)
+    assert p.mode == 0 && fb.pixels[0] == 0xFF555555 && fb.pixels[4] == 0xFFAAAAAA
+    pt_finish_line(mut p, mut bus, mem, mut fb)
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF6C, 0)
+    assert p.opri == 1 && ppu_read(p, mem, model, 0xFF6C) == 0xFF
+    let _ = pt_hblank(mut p, mut bus, mem, mut fb)
+    assert p.mode == 0 && fb.pixels[160] == 0xFF555555 && fb.pixels[165] == 0xFFAAAAAA
+}
+
+test "sp equal X sprites resolve by lowest OAM index" {
+    let model = HwModel(MODEL_DMG)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    p.lcdc = 0x93
+    p.color_mode = ColorMode(COLOR_RAW)
+    p.obp0 = 0xE4
+    pt_fill_tile(mut mem, 16, 0xFF, 0x00)
+    pt_fill_tile(mut mem, 32, 0x00, 0xFF)
+    mem.oam[0] = 16
+    mem.oam[1] = 8
+    mem.oam[2] = 2
+    mem.oam[3] = 0
+    mem.oam[4] = 16
+    mem.oam[5] = 8
+    mem.oam[6] = 1
+    mem.oam[7] = 0
+    let _ = pt_hblank(mut p, mut bus, mem, mut fb)
+    assert fb.pixels[0] == 0xFF555555 && fb.pixels[7] == 0xFF555555
+}
+
+test "sp CGB BG priority honors attr7 and LCDC0 override" {
+    let model = HwModel(MODEL_CGB)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    p.lcdc = 0x93
+    p.color_mode = ColorMode(COLOR_RAW)
+    pt_bg555(mut mem, 0, 0, 0x7FFF)
+    pt_bg555(mut mem, 0, 1, 0x03E0)
+    pt_obj555(mut mem, 0, 1, 0x001F)
+    pt_obj555(mut mem, 0, 2, 0x03FF)
+    pt_fill_tile(mut mem, 16, 0xFF, 0x00)
+    pt_fill_tile(mut mem, 32, 0xFF, 0x00)
+    pt_fill_tile(mut mem, 48, 0x00, 0xFF)
+    mem.vram[0x1800] = 1
+    mem.oam[0] = 16
+    mem.oam[1] = 8
+    mem.oam[2] = 2
+    mem.oam[3] = 0x80
+    mem.oam[4] = 16
+    mem.oam[5] = 8
+    mem.oam[6] = 3
+    mem.oam[7] = 0
+    let _ = pt_hblank(mut p, mut bus, mem, mut fb)
+    assert fb.pixels[0] == PT_GREEN
+    pt_finish_line(mut p, mut bus, mem, mut fb)
+    mem.oam[3] = 0
+    let _ = pt_hblank(mut p, mut bus, mem, mut fb)
+    assert fb.pixels[160] == PT_RED
+    pt_finish_line(mut p, mut bus, mem, mut fb)
+    mem.vram[0x3800] = 0x80
+    let _ = pt_hblank(mut p, mut bus, mem, mut fb)
+    assert fb.pixels[320] == PT_GREEN
+    pt_finish_line(mut p, mut bus, mem, mut fb)
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF40, 0x92)
+    let _ = pt_hblank(mut p, mut bus, mem, mut fb)
+    assert fb.pixels[480] == PT_RED
+}
+
+test "sp DMG LCDC0 blanks BG while attr7 keeps BG over OBJ" {
+    let model = HwModel(MODEL_DMG)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    p.lcdc = 0x93
+    p.color_mode = ColorMode(COLOR_RAW)
+    p.bgp = 0xE4
+    p.obp0 = 0xE4
+    pt_fill_tile(mut mem, 16, 0xFF, 0x00)
+    pt_fill_tile(mut mem, 32, 0x00, 0xFF)
+    mem.vram[0x1800] = 1
+    mem.oam[0] = 16
+    mem.oam[1] = 8
+    mem.oam[2] = 2
+    mem.oam[3] = 0
+    let _ = pt_hblank(mut p, mut bus, mem, mut fb)
+    assert fb.pixels[0] == 0xFF555555
+    pt_finish_line(mut p, mut bus, mem, mut fb)
+    mem.oam[3] = 0x80
+    let _ = pt_hblank(mut p, mut bus, mem, mut fb)
+    assert fb.pixels[160] == 0xFFAAAAAA
+    pt_finish_line(mut p, mut bus, mem, mut fb)
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF40, 0x92)
+    mem.oam[3] = 0
+    let _ = pt_hblank(mut p, mut bus, mem, mut fb)
+    assert fb.pixels[320] == 0xFF555555
+}
+
+test "sp OBJ color index zero shows BG" {
+    let model = HwModel(MODEL_CGB)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    p.lcdc = 0x93
+    p.color_mode = ColorMode(COLOR_RAW)
+    pt_bg555(mut mem, 0, 0, 0x7FFF)
+    pt_bg555(mut mem, 0, 1, 0x03E0)
+    pt_obj555(mut mem, 0, 1, 0x001F)
+    pt_fill_tile(mut mem, 16, 0xFF, 0x00)
+    mem.vram[0x1800] = 1
+    mem.oam[0] = 16
+    mem.oam[1] = 8
+    mem.oam[2] = 2
+    mem.oam[3] = 0
+    let _ = pt_hblank(mut p, mut bus, mem, mut fb)
+    assert fb.pixels[0] == PT_GREEN
+}
+
+test "wn window_ly increments at HBlank on rendered window lines" {
+    let model = HwModel(MODEL_CGB)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    p.lcdc = 0xB1
+    p.wy = 0
+    p.wx = 7
+    ppu_tick(mut p, mut bus, mem, 80, mut fb)
+    assert p.mode == 3 && p.mode3_len == 178 && p.window_ly == 0 && p.wy_triggered
+    ppu_tick(mut p, mut bus, mem, 178, mut fb)
+    assert p.mode == 0 && p.dot == 258 && p.window_ly == 1 && bus.hdma_hblank_done
+    pt_finish_line(mut p, mut bus, mem, mut fb)
+    assert pt_hblank(mut p, mut bus, mem, mut fb) == 178
+    assert p.mode == 0 && p.phys_line == 1 && p.window_ly == 2
+    pt_finish_line(mut p, mut bus, mem, mut fb)
+    assert pt_hblank(mut p, mut bus, mem, mut fb) == 178
+    assert p.mode == 0 && p.phys_line == 2 && p.window_ly == 3
+}
+
+test "wn window waits for WY line before counting" {
+    let model = HwModel(MODEL_CGB)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    p.lcdc = 0xB1
+    p.wy = 10
+    p.wx = 7
+    for line in 0..10u64 {
+        let len = pt_hblank(mut p, mut bus, mem, mut fb)
+        assert len == 172 && p.window_ly == 0 && !p.wy_triggered && p.phys_line.to_u64() == line
+        pt_finish_line(mut p, mut bus, mem, mut fb)
+    }
+    assert p.phys_line.to_u64() == 10 && p.mode == 2 && p.dot == 0 && p.wy_triggered
+    assert pt_hblank(mut p, mut bus, mem, mut fb) == 178
+    assert p.mode == 0 && p.phys_line.to_u64() == 10 && p.window_ly == 1
+}
+
+test "wn WY 144 never triggers window" {
+    let model = HwModel(MODEL_CGB)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    p.lcdc = 0xB1
+    p.wy = 144
+    p.wx = 7
+    pt_tick(mut p, mut bus, mem, 65664, mut fb)
+    assert p.phys_line == 144 && p.mode == 1 && p.window_ly == 0 && !p.wy_triggered
+}
+
+test "wn WX 167 hides window and WX 166 draws only the last pixel" {
+    let model = HwModel(MODEL_CGB)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    p.lcdc = 0xB9
+    p.wy = 0
+    p.wx = 167
+    p.color_mode = ColorMode(COLOR_RAW)
+    pt_bg555(mut mem, 0, 0, 0x7FFF)
+    pt_bg555(mut mem, 0, 1, 0x03E0)
+    pt_bg555(mut mem, 0, 2, 0x7C00)
+    pt_fill_tile(mut mem, 16, 0xFF, 0x00)
+    pt_fill_tile(mut mem, 32, 0x00, 0xFF)
+    mem.vram[0x1800] = 1
+    for i in 0..32u64 { mem.vram[0x1C00 + i] = 2 }
+    assert pt_hblank(mut p, mut bus, mem, mut fb) == 172
+    assert p.mode == 0 && p.window_ly == 0 && fb.pixels[0] == PT_BLUE && fb.pixels[159] == PT_BLUE
+    pt_finish_line(mut p, mut bus, mem, mut fb)
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF4B, 166)
+    assert pt_hblank(mut p, mut bus, mem, mut fb) == 178
+    assert p.mode == 0 && p.window_ly == 1
+    assert fb.pixels[318] == PT_BLUE && fb.pixels[319] == PT_GREEN
+    pt_finish_line(mut p, mut bus, mem, mut fb)
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF4B, 0)
+    assert pt_hblank(mut p, mut bus, mem, mut fb) == 178
+    assert p.mode == 0 && p.window_ly == 2 && fb.pixels[320] == PT_GREEN
+}
+
+test "wn window rows follow window_ly and reset at frame wrap" {
+    let model = HwModel(MODEL_CGB)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    p.lcdc = 0xB9
+    p.wy = 0
+    p.wx = 7
+    p.color_mode = ColorMode(COLOR_RAW)
+    pt_bg555(mut mem, 0, 0, 0x7FFF)
+    pt_bg555(mut mem, 0, 1, 0x03E0)
+    pt_bg555(mut mem, 0, 2, 0x7C00)
+    mem.vram[16] = 0xFF
+    mem.vram[17] = 0x00
+    mem.vram[18] = 0x00
+    mem.vram[19] = 0xFF
+    mem.vram[0x1800] = 1
+    assert pt_hblank(mut p, mut bus, mem, mut fb) == 178
+    assert p.mode == 0 && p.window_ly == 1 && fb.pixels[0] == PT_GREEN
+    pt_finish_line(mut p, mut bus, mem, mut fb)
+    assert pt_hblank(mut p, mut bus, mem, mut fb) == 178
+    assert p.mode == 0 && p.window_ly == 2 && fb.pixels[160] == PT_BLUE
+    pt_tick(mut p, mut bus, mem, 69510, mut fb)
+    assert p.phys_line == 0 && p.mode == 2 && p.dot == 0 && p.window_ly == 0 && p.wy_triggered
+}
+
+test "wn scroll wraps tiles and fine scroll extends mode3" {
+    let model = HwModel(MODEL_CGB)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    p.lcdc = 0x91
+    p.color_mode = ColorMode(COLOR_RAW)
+    pt_bg555(mut mem, 0, 0, 0x7FFF)
+    pt_bg555(mut mem, 0, 1, 0x03E0)
+    pt_fill_tile(mut mem, 16, 0xFF, 0x00)
+    mem.vram[0x1821] = 1
+    p.scx = 8
+    p.scy = 8
+    assert pt_hblank(mut p, mut bus, mem, mut fb) == 172
+    assert p.mode == 0 && fb.pixels[0] == PT_GREEN && fb.pixels[8] == PT_WHITE
+    pt_finish_line(mut p, mut bus, mem, mut fb)
+    p.scx = 248
+    p.scy = 248
+    mem.vram[0x1BFF] = 1
+    assert pt_hblank(mut p, mut bus, mem, mut fb) == 172
+    assert p.mode == 0 && fb.pixels[160] == PT_GREEN && fb.pixels[168] == PT_WHITE
+    pt_finish_line(mut p, mut bus, mem, mut fb)
+    p.scx = 15
+    p.wy = 0
+    p.wx = 7
+    p.lcdc = 0xB9
+    ppu_tick(mut p, mut bus, mem, 80, mut fb)
+    assert p.mode == 3 && p.mode3_len == 185
+}
+
+test "wn line pixels render only at HBlank entry" {
+    let model = HwModel(MODEL_CGB)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    p.lcdc = 0x91
+    p.color_mode = ColorMode(COLOR_RAW)
+    pt_bg555(mut mem, 0, 1, 0x03E0)
+    pt_fill_tile(mut mem, 16, 0xFF, 0x00)
+    mem.vram[0x1800] = 1
+    ppu_tick(mut p, mut bus, mem, 80, mut fb)
+    assert p.mode == 3 && p.dot == 80 && fb.pixels[0] == PT_BLACK
+    ppu_tick(mut p, mut bus, mem, 100, mut fb)
+    assert p.mode == 3 && p.dot == 180 && fb.pixels[0] == PT_BLACK
+    ppu_tick(mut p, mut bus, mem, 72, mut fb)
+    assert p.mode == 0 && p.dot == 252 && p.line_rendered && bus.hdma_hblank_done
+    assert fb.pixels[0] == PT_GREEN && fb.pixels[1] == PT_GREEN
+}
+
+test "wn LCD off resets and blanks on the next tick" {
+    let model = HwModel(MODEL_CGB)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    p.lcdc = 0x91
+    p.color_mode = ColorMode(COLOR_RAW)
+    pt_bg555(mut mem, 0, 1, 0x03E0)
+    pt_fill_tile(mut mem, 16, 0xFF, 0x00)
+    mem.vram[0x1800] = 1
+    let _ = pt_hblank(mut p, mut bus, mem, mut fb)
+    assert p.mode == 0 && fb.pixels[0] == PT_GREEN && bus.hdma_hblank_done
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF40, 0x11)
+    assert ppu_read(p, mem, model, 0xFF44) == 0 && p.mode == 0 && p.dot == 0 && p.ly == 0
+    assert p.window_ly == 0 && !p.wy_triggered && !p.lcd_just_enabled
+    assert !p.line_rendered && !bus.hdma_hblank_done && fb.pixels[0] == PT_GREEN
+    ppu_tick(mut p, mut bus, mem, 1, mut fb)
+    assert p.mode == 0 && p.line_rendered && fb.pixels[0] == PT_WHITE && fb.pixels[23039] == PT_WHITE
+    ppu_tick(mut p, mut bus, mem, 1, mut fb)
+    assert fb.pixels[0] == PT_WHITE
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF40, 0x91)
+    assert p.mode == 2 && p.dot == 0 && p.phys_line == 0 && p.ly == 0 && p.lcd_just_enabled
+    ppu_tick(mut p, mut bus, mem, 1, mut fb)
+    assert p.mode == 2 && p.dot == 1 && p.lcd_just_enabled
+}
+
+test "wn LCD off with render disabled keeps framebuffer" {
+    let model = HwModel(MODEL_CGB)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    p.lcdc = 0x91
+    p.color_mode = ColorMode(COLOR_RAW)
+    pt_bg555(mut mem, 0, 1, 0x03E0)
+    pt_fill_tile(mut mem, 16, 0xFF, 0x00)
+    mem.vram[0x1800] = 1
+    let _ = pt_hblank(mut p, mut bus, mem, mut fb)
+    assert fb.pixels[0] == PT_GREEN
+    p.render_enabled = false
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF40, 0x11)
+    ppu_tick(mut p, mut bus, mem, 1, mut fb)
+    assert fb.pixels[0] == PT_GREEN && !p.line_rendered && p.mode == 0
+}
+
+test "cl raw color expands bits little endian" {
+    assert rgb555_to_rgba(0x001F, ColorMode(COLOR_RAW)) == 0xFF0000FF
+    assert rgb555_to_rgba(0x03E0, ColorMode(COLOR_RAW)) == 0xFF00FF00
+    assert rgb555_to_rgba(0x7C00, ColorMode(COLOR_RAW)) == 0xFFFF0000
+    assert rgb555_to_rgba(0x7FFF, ColorMode(COLOR_RAW)) == 0xFFFFFFFF
+    assert rgb555_to_rgba(0x0000, ColorMode(COLOR_RAW)) == 0xFF000000
+    assert rgb555_to_rgba(0x0D55, ColorMode(COLOR_RAW)) == 0xFF1852AD
+}
+
+test "cl UVC matrix rounds normalized to 255" {
+    assert rgb555_to_rgba(0x0000, ColorMode(COLOR_CHROMATIC_UVC)) == 0xFF000000
+    assert rgb555_to_rgba(0x7FFF, ColorMode(COLOR_CHROMATIC_UVC)) == 0xFFFFFFFF
+    assert rgb555_to_rgba(0x001F, ColorMode(COLOR_CHROMATIC_UVC)) == 0xFF2D00CE
+    assert rgb555_to_rgba(0x03E0, ColorMode(COLOR_CHROMATIC_UVC)) == 0xFF1DBD1D
+    assert rgb555_to_rgba(0x7C00, ColorMode(COLOR_CHROMATIC_UVC)) == 0xFFAD3E0C
+}
+
+test "cl LCD matrix clamps and rounds normalized to 255" {
+    assert rgb555_to_rgba(0x0000, ColorMode(COLOR_CHROMATIC_LCD)) == 0xFF000000
+    assert rgb555_to_rgba(0x7FFF, ColorMode(COLOR_CHROMATIC_LCD)) == 0xFFA6C2D7
+    assert rgb555_to_rgba(0x001F, ColorMode(COLOR_CHROMATIC_LCD)) == 0xFF1424D2
+    assert rgb555_to_rgba(0x03E0, ColorMode(COLOR_CHROMATIC_LCD)) == 0xFF14861C
+    assert rgb555_to_rgba(0x7C00, ColorMode(COLOR_CHROMATIC_LCD)) == 0xFF791400
+}
+
+test "cl classic DMG palette maps luma thresholds" {
+    assert rgb555_to_rgba(0x7FFF, ColorMode(COLOR_DMG_CLASSIC)) == 0xFFD0F8E0
+    assert rgb555_to_rgba(0x4210, ColorMode(COLOR_DMG_CLASSIC)) == 0xFF70C088
+    assert rgb555_to_rgba(0x2108, ColorMode(COLOR_DMG_CLASSIC)) == 0xFF566834
+    assert rgb555_to_rgba(0x1CE7, ColorMode(COLOR_DMG_CLASSIC)) == 0xFF201808
+    assert rgb555_to_rgba(0x0000, ColorMode(COLOR_DMG_CLASSIC)) == 0xFF201808
+    assert rgb555_to_rgba(0x001F, ColorMode(COLOR_DMG_CLASSIC)) == 0xFF201808
+    assert rgb555_to_rgba(0x03E0, ColorMode(COLOR_DMG_CLASSIC)) == 0xFF70C088
+}
+
+test "cl BCPS auto increment wraps and preserves bit7" {
+    let model = HwModel(MODEL_CGB)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF68, 0x80)
+    assert p.bcps == 0xC0 && ppu_read(p, mem, model, 0xFF68) == 0xC0
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF69, 0x1F)
+    assert p.bcps == 0xC1 && mem.bg_pal[0] == 0x1F
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF69, 0x00)
+    assert p.bcps == 0xC2 && mem.bg_pal[1] == 0x00
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF69, 0xE0)
+    assert p.bcps == 0xC3 && mem.bg_pal[2] == 0xE0
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF68, 0x00)
+    assert p.bcps == 0x40 && ppu_read(p, mem, model, 0xFF68) == 0x40
+    assert ppu_read(p, mem, model, 0xFF69) == 0x1F
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF69, 0xAA)
+    assert mem.bg_pal[0] == 0xAA && ppu_read(p, mem, model, 0xFF69) == 0xAA
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF68, 0xBF)
+    assert p.bcps == 0xFF
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF69, 0x55)
+    assert mem.bg_pal[63] == 0x55 && p.bcps == 0xC0
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF69, 0x66)
+    assert mem.bg_pal[0] == 0x66 && p.bcps == 0xC1
+}
+
+test "cl BCPD drops writes in mode3 but still auto increments" {
+    let model = HwModel(MODEL_CGB)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF68, 0x80)
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF69, 0x11)
+    assert mem.bg_pal[0] == 0x11 && p.bcps == 0xC1
+    ppu_tick(mut p, mut bus, mem, 80, mut fb)
+    assert p.mode == 3
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF68, 0x80)
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF69, 0x99)
+    assert mem.bg_pal[0] == 0x11 && mem.bg_pal[1] == 0xFF && p.bcps == 0xC1
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF68, 0x00)
+    assert ppu_read(p, mem, model, 0xFF69) == 0xFF
+}
+
+test "cl OCPS auto increment and DMG locks CGB registers" {
+    let model = HwModel(MODEL_CGB)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF6A, 0x80)
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF6B, 0x12)
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF6B, 0x34)
+    assert mem.obj_pal[0] == 0x12 && mem.obj_pal[1] == 0x34 && p.ocps == 0xC2
+    assert ppu_read(p, mem, model, 0xFF6A) == 0xC2
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF6A, 0x00)
+    assert ppu_read(p, mem, model, 0xFF6B) == 0x12
+    assert ppu_read(p, mem, model, 0xFF6C) == 0xFE
+    let dmg = HwModel(MODEL_DMG)
+    let dp = PpuState.post_boot(dmg)
+    let dbus = BusState.post_boot(dmg)
+    let dmem = GbMem.new()
+    ppu_write(mut dp, mut dbus, mut dmem, dmg, 0xFF68, 0x80)
+    ppu_write(mut dp, mut dbus, mut dmem, dmg, 0xFF69, 0x12)
+    ppu_write(mut dp, mut dbus, mut dmem, dmg, 0xFF6C, 0)
+    assert dmem.bg_pal[0] == 0xFF && dp.opri == 1
+    assert ppu_read(dp, dmem, dmg, 0xFF68) == 0xFF && ppu_read(dp, dmem, dmg, 0xFF69) == 0xFF
+    assert ppu_read(dp, dmem, dmg, 0xFF6C) == 0xFF
+}
+
+test "cl debug vram tiles render both banks at 128x192 palette 0" {
+    let model = HwModel(MODEL_CGB)
+    let p = PpuState.post_boot(model)
+    let mem = GbMem.new()
+    p.color_mode = ColorMode(COLOR_RAW)
+    pt_bg555(mut mem, 0, 0, 0x7FFF)
+    pt_bg555(mut mem, 0, 1, 0x03E0)
+    pt_bg555(mut mem, 0, 2, 0x7C00)
+    mem.vram[84] = 0x10
+    mem.vram[6142] = 0x01
+    let out = [0u32; 24576]
+    ppu_debug_render_vram_tiles(p, mem, model, VramBank(0), mut out)
+    assert out[299] == PT_GREEN && out[298] == PT_WHITE && out[24575] == PT_GREEN
+    mem.vram[8276] = 0x00
+    mem.vram[8277] = 0x10
+    ppu_debug_render_vram_tiles(p, mem, model, VramBank(1), mut out)
+    assert out[299] == PT_BLUE
+    let small = [0u32; 8]
+    ppu_debug_render_vram_tiles(p, mem, model, VramBank(0), mut small)
+    assert small[0] == 0
+}
+
+test "cl debug tilemap renders 256x256 both maps with attributes" {
+    let model = HwModel(MODEL_CGB)
+    let p = PpuState.post_boot(model)
+    let mem = GbMem.new()
+    p.color_mode = ColorMode(COLOR_RAW)
+    pt_bg555(mut mem, 0, 0, 0x7FFF)
+    pt_bg555(mut mem, 0, 1, 0x03E0)
+    pt_bg555(mut mem, 1, 1, 0x001F)
+    pt_fill_tile(mut mem, 16, 0xFF, 0x00)
+    pt_fill_tile(mut mem, 32, 0xFF, 0x00)
+    mem.vram[0x1800] = 1
+    mem.vram[0x1C00] = 2
+    mem.vram[0x3C00] = 0x01
+    mem.vram[0x1FFF] = 2
+    mem.vram[0x1820] = 3
+    mem.vram[0x3820] = 0x68
+    mem.vram[0x203E] = 0x01
+    let out = [0u32; 65536]
+    ppu_debug_render_tilemap(p, mem, model, 0, mut out)
+    assert out[0] == PT_GREEN && out[2048] == PT_GREEN && out[3847] == PT_WHITE
+    assert out[65535] == PT_WHITE
+    ppu_debug_render_tilemap(p, mem, model, 1, mut out)
+    assert out[0] == PT_RED && out[65535] == PT_GREEN
+}
+
+test "cl debug tilemap DMG uses BGP and selects maps" {
+    let model = HwModel(MODEL_DMG)
+    let p = PpuState.post_boot(model)
+    let mem = GbMem.new()
+    p.color_mode = ColorMode(COLOR_RAW)
+    p.bgp = 0xE4
+    pt_fill_tile(mut mem, 16, 0xFF, 0x00)
+    pt_fill_tile(mut mem, 32, 0x00, 0xFF)
+    mem.vram[0x1800] = 1
+    mem.vram[0x1C00] = 2
+    let out = [0u32; 65536]
+    ppu_debug_render_tilemap(p, mem, model, 0, mut out)
+    assert out[0] == 0xFFAAAAAA && out[1] == 0xFFAAAAAA
+    ppu_debug_render_tilemap(p, mem, model, 1, mut out)
+    assert out[0] == 0xFF555555 && out[1] == 0xFF555555
+}
+
+test "flipped tall sprite masks the low tile bit and reverses both rows and halves" {
+    let model = HwModel(MODEL_DMG)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    p.lcdc = 0x86
+    p.obp0 = 0xE4
+    p.color_mode = ColorMode(COLOR_RAW)
+    mem.oam[0] = 16
+    mem.oam[1] = 8
+    mem.oam[2] = 7
+    mem.oam[3] = 0x60
+    mem.vram[0x7E] = 1
+    mem.vram[0x6F] = 2
+    ppu_tick(mut p, mut bus, mem, 4104, mut fb)
+    assert fb.pixels[0] == 0xFFAAAAAA && fb.pixels[7] == 0xFFFFFFFF
+    assert fb.pixels[1281] == 0xFF555555 && fb.pixels[1280] == 0xFFFFFFFF
+}
+
+test "alignment stalls charge the leftmost OBJ once per fetched tile" {
+    let model = HwModel(MODEL_DMG)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    p.lcdc = 0x93
+    p.scx = 248
+    mem.oam[0] = 16
+    mem.oam[1] = 15
+    mem.oam[4] = 16
+    mem.oam[5] = 8
+    ppu_tick(mut p, mut bus, mem, 80, mut fb)
+    assert p.mode3_len == 189
+}
+
+test "signed tile IDs straddle the map wrap at SCX 248" {
+    let model = HwModel(MODEL_DMG)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    p.lcdc = 0x81
+    p.scx = 248
+    p.bgp = 0xE4
+    p.color_mode = ColorMode(COLOR_RAW)
+    mem.vram[0x181F] = 0xFF
+    mem.vram[0x1800] = 0x80
+    mem.vram[0x1801] = 0x7F
+    mem.vram[0x0FF0] = 0xFF
+    mem.vram[0x0801] = 0xFF
+    mem.vram[0x17F0] = 0xFF
+    mem.vram[0x17F1] = 0xFF
+    ppu_tick(mut p, mut bus, mem, 252, mut fb)
+    assert fb.pixels[7] == 0xFFAAAAAA && fb.pixels[8] == 0xFF555555
+    assert fb.pixels[16] == 0xFF000000 && fb.pixels[24] == 0xFFFFFFFF
+}
+
+test "palette RAM rejects transfer writes but advances both auto indices" {
+    let model = HwModel(MODEL_CGB)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    mem.obj_pal[63] = 1
+    mem.bg_pal[63] = 2
+    ppu_tick(mut p, mut bus, mem, 80, mut fb)
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF68, 0xBF)
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF6A, 0xBF)
+    assert ppu_read(p, mem, model, 0xFF69) == 0xFF
+    assert ppu_read(p, mem, model, 0xFF6B) == 0xFF
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF69, 3)
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF6B, 4)
+    assert mem.obj_pal[63] == 1 && mem.bg_pal[63] == 2
+    assert ppu_read(p, mem, model, 0xFF68) == 0xC0
+    assert ppu_read(p, mem, model, 0xFF6A) == 0xC0
+}
+
+test "LCD power cycle clears timing and re-evaluates coincidence on enable" {
+    let model = HwModel(MODEL_CGB)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF41, 0x40)
+    ppu_tick(mut p, mut bus, mem, 550, mut fb)
+    assert p.ly == 1 && p.mode == 3
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF40, 0)
+    assert p.dot == 0 && p.ly == 0 && p.mode == 0 && !p.stat_irq_line
+    assert !p.wy_triggered && p.window_ly == 0 && p.lyc_eq
+    bus.if_reg = 0
+    ppu_tick(mut p, mut bus, mem, 999, mut fb)
+    assert fb.pixels[23039] == 0xFFFFFFFF && p.dot == 0 && bus.if_reg == 0
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF40, 0x91)
+    assert p.lcd_just_enabled && p.mode == 2 && p.ly == 0 && p.dot == 0
+    assert p.stat_irq_line && bus.if_reg == IRQ_STAT
+    mem.vram[0] = 0x80
+    mem.bg_pal[2] = 0
+    mem.bg_pal[3] = 0
+    ppu_tick(mut p, mut bus, mem, 252, mut fb)
+    assert fb.pixels[0] == 0xFFFFFFFF && p.mode == 0
+    ppu_tick(mut p, mut bus, mem, 65412, mut fb)
+    assert p.frame_ready && !p.lcd_just_enabled && p.ly == 144
+    ppu_tick(mut p, mut bus, mem, 4812, mut fb)
+    assert fb.pixels[0] == 0xFF000000
+}
+
+test "an opaque hidden winner blocks fallback but transparent pixels pass through" {
+    let model = HwModel(MODEL_DMG)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    p.lcdc = 0x93
+    p.bgp = 0xE4
+    p.obp0 = 0xE4
+    p.color_mode = ColorMode(COLOR_RAW)
+    mem.oam[0] = 16
+    mem.oam[1] = 8
+    mem.oam[2] = 1
+    mem.oam[3] = 0x80
+    mem.oam[4] = 16
+    mem.oam[5] = 8
+    mem.oam[6] = 2
+    mem.vram[0] = 0xC0
+    mem.vram[17] = 0x80
+    mem.vram[32] = 0xC0
+    mem.vram[33] = 0xC0
+    ppu_tick(mut p, mut bus, mem, 456, mut fb)
+    assert fb.pixels[0] == 0xFFAAAAAA && fb.pixels[1] == 0xFF000000
+}
+
+test "DMG STAT transient spans four dots even across split ticks" {
+    let model = HwModel(MODEL_DMG)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    ppu_tick(mut p, mut bus, mem, 1, mut fb)
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF41, 0)
+    assert (bus.if_reg & IRQ_STAT) != 0
+    bus.if_reg = 0
+    ppu_tick(mut p, mut bus, mem, 3, mut fb)
+    assert p.stat_irq_line && p.stat_write_glitch
+    assert ppu_read(p, mem, model, 0xFF41) == 0x86
+    ppu_tick(mut p, mut bus, mem, 1, mut fb)
+    assert !p.stat_irq_line && !p.stat_write_glitch && bus.if_reg == 0
+}
+
+test "OAM search samples once per pair of dots and does not rescan" {
+    let model = HwModel(MODEL_CGB)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    mem.oam[0] = 16
+    ppu_tick(mut p, mut bus, mem, 1, mut fb)
+    assert p.line_sprite_count == 0
+    ppu_tick(mut p, mut bus, mem, 1, mut fb)
+    assert p.line_sprite_count == 1
+    mem.oam[0] = 0
+    mem.oam[4] = 16
+    ppu_tick(mut p, mut bus, mem, 78, mut fb)
+    assert p.mode == 3 && p.line_sprite_count == 2
+    assert p.line_sprites[0] == 0 && p.line_sprites[1] == 1
+}
+
+test "headless single dots and rendered bulk ticks agree at HBlank" {
+    let model = HwModel(MODEL_CGB)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    p.lcdc = 0xB3
+    p.stat = 0x28
+    p.scx = 3
+    p.wx = 7
+    mem.oam[0] = 16
+    mem.oam[1] = 8
+    let fast = p
+    let other = bus
+    fast.render_enabled = false
+    ppu_tick(mut p, mut bus, mem, 80, mut fb)
+    let len = p.mode3_len
+    ppu_tick(mut p, mut bus, mem, len, mut fb)
+    for _ in 0..(80 + len.to_u64()) { ppu_tick(mut fast, mut other, mem, 1, mut fb) }
+    fast.render_enabled = true
+    assert fast == p && other == bus
+    assert p.mode == 0 && p.window_ly == 1 && bus.hdma_hblank_done
+    bus.hdma_hblank_done = false
+    ppu_tick(mut p, mut bus, mem, 1, mut fb)
+    assert !bus.hdma_hblank_done
+}
+
+test "Chromatic matrices truncate mixed channels before normalization and ignore bit 15" {
+    let lcd = ColorMode(COLOR_CHROMATIC_LCD)
+    let uvc = ColorMode(COLOR_CHROMATIC_UVC)
+    assert rgb555_to_rgba(0x9234, uvc) == 0xFF466F98
+    assert rgb555_to_rgba(0x9234, lcd) == 0xFF286592
+    assert rgb555_to_rgba(0x7C00, lcd) == 0xFF791400
+    assert rgb555_to_rgba(0x4210, uvc) == 0xFF848484
+    assert rgb555_to_rgba(0x4210, lcd) == 0xFF55656D
+}
+
+test "one frame split at CPU boundaries matches a single step per scanline" {
+    let model = HwModel(MODEL_CGB)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    p.render_enabled = false
+    p.stat = 0x78
+    p.lcdc = 0xB7
+    p.wy = 12
+    p.wx = 7
+    p.scx = 7
+    for i in 0..10u64 { mem.oam[i * 4] = 16 }
+    let split = p
+    let other = bus
+    for _ in 0..154u64 {
+        ppu_tick(mut p, mut bus, mem, 456, mut fb)
+        for _ in 0..114u64 { ppu_tick(mut split, mut other, mem, 4, mut fb) }
+        assert split == p && other == bus
+        other.if_reg = 0
+        bus.if_reg = 0
+    }
+    assert p.frame_count == 1 && p.dot == 0 && p.phys_line == 0 && p.mode == 2
+}
+
+test "maximum Mode 3 leaves 87 HBlank dots even with ten hidden sprites" {
+    let model = HwModel(MODEL_CGB)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    p.lcdc = 0xB3
+    p.wx = 7
+    p.scx = 7
+    for i in 0..10u64 { mem.oam[i * 4] = 16 }
+    ppu_tick(mut p, mut bus, mem, 368, mut fb)
+    assert p.mode3_len == 289 && p.mode == 3 && !bus.hdma_hblank_done
+    ppu_tick(mut p, mut bus, mem, 1, mut fb)
+    assert p.mode == 0 && bus.hdma_hblank_done
+    ppu_tick(mut p, mut bus, mem, 87, mut fb)
+    assert p.mode == 2 && p.ly == 1 && !bus.hdma_hblank_done
+}

@@ -8,16 +8,588 @@ pub struct DisasmLine {
     pub text: str
 }
 
+const HEX: str = "0123456789ABCDEF"
+
+priv fn hex2(v: u8) -> str {
+    let hi: u64 = (v >> 4).to_u64()
+    let lo: u64 = (v & 0x0F).to_u64()
+    let s: str = ""
+    s.push(HEX[hi..hi + 1])
+    s.push(HEX[lo..lo + 1])
+    s
+}
+
+priv fn hex4(v: u16) -> str {
+    let hi: u8 = (v >> 8).to_u8()
+    let lo: u8 = (v & 0x00FF).to_u8()
+    let s: str = ""
+    let h = hex2(hi)
+    s.push(h)
+    let l = hex2(lo)
+    s.push(l)
+    s
+}
+
+priv fn make_line(addr: u16, b0: u8, b1: u8, b2: u8, len: u8, text: str) -> DisasmLine {
+    let bytes: [u8; 3] = if len == 1 { [b0, 0, 0] } else if len == 2 { [b0, b1, 0] } else { [b0, b1, b2] }
+    DisasmLine { addr, len, bytes, text: text.clone() }
+}
+
+priv fn reg_name(idx: u8) -> str {
+    if idx == 0 {
+        "B"
+    } else if idx == 1 {
+        "C"
+    } else if idx == 2 {
+        "D"
+    } else if idx == 3 {
+        "E"
+    } else if idx == 4 {
+        "H"
+    } else if idx == 5 {
+        "L"
+    } else if idx == 6 {
+        "(HL)"
+    } else {
+        "A"
+    }
+}
+
+priv fn rr16_name(idx: u8) -> str {
+    if idx == 0 { "BC" } else if idx == 1 { "DE" } else if idx == 2 { "HL" } else { "SP" }
+}
+
+priv fn stack_name(idx: u8) -> str {
+    if idx == 0 { "BC" } else if idx == 1 { "DE" } else if idx == 2 { "HL" } else { "AF" }
+}
+
+priv fn cond_name(cc: u8) -> str {
+    if cc == 0 { "NZ" } else if cc == 1 { "Z" } else if cc == 2 { "NC" } else { "C" }
+}
+
+priv fn alu_name(op: u8) -> str {
+    if op == 0 {
+        "ADD"
+    } else if op == 1 {
+        "ADC"
+    } else if op == 2 {
+        "SUB"
+    } else if op == 3 {
+        "SBC"
+    } else if op == 4 {
+        "AND"
+    } else if op == 5 {
+        "XOR"
+    } else if op == 6 {
+        "OR"
+    } else {
+        "CP"
+    }
+}
+
+priv fn alu_uses_a(op: u8) -> bool {
+    op == 0 || op == 1 || op == 3
+}
+
+priv fn fmt_alu_reg(op: u8, r: u8) -> str {
+    let s: str = ""
+    let mn = alu_name(op)
+    s.push(mn)
+    s.push(" ")
+    if alu_uses_a(op) {
+        s.push("A,")
+    }
+    let rn = reg_name(r)
+    s.push(rn)
+    s
+}
+
+priv fn fmt_alu_imm(op: u8, imm: u8) -> str {
+    let s: str = ""
+    let mn = alu_name(op)
+    s.push(mn)
+    s.push(" ")
+    if alu_uses_a(op) {
+        s.push("A,")
+    }
+    s.push("$")
+    let h = hex2(imm)
+    s.push(h)
+    s
+}
+
+priv fn fmt_rst(vec: u8) -> str {
+    let s: str = "RST $"
+    let h = hex2(vec)
+    s.push(h)
+    s
+}
+
+priv fn fmt_db(b0: u8) -> str {
+    let s: str = "DB $"
+    let h = hex2(b0)
+    s.push(h)
+    s
+}
+
+priv fn fmt_branch(op: str, cc: u8, target: u16, conditional: bool) -> str {
+    let s: str = ""
+    s.push(op)
+    s.push(" ")
+    if conditional {
+        let cn = cond_name(cc)
+        s.push(cn)
+        s.push(",")
+    }
+    s.push("$")
+    let h = hex4(target)
+    s.push(h)
+    s
+}
+
+priv fn fmt_ldh(a8: u8, to_a: bool) -> str {
+    let abs16: u16 = 0xFF00 | a8.to_u16()
+    let h = hex4(abs16)
+    let s: str = ""
+    if to_a {
+        s.push("LDH A,($")
+        s.push(h)
+        s.push(")")
+    } else {
+        s.push("LDH ($")
+        s.push(h)
+        s.push("),A")
+    }
+    s
+}
+
+priv fn fmt_ld_a16(addr16: u16, to_a: bool) -> str {
+    let h = hex4(addr16)
+    let s: str = ""
+    if to_a {
+        s.push("LD A,($")
+        s.push(h)
+        s.push(")")
+    } else {
+        s.push("LD ($")
+        s.push(h)
+        s.push("),A")
+    }
+    s
+}
+
+@overflow(wrap)
+priv fn jr_target(addr: u16, e8: u8) -> u16 {
+    let off: i16 = e8.to_i8().to_i16()
+    addr.wrapping_add(2).wrapping_add(off.to_u16())
+}
+
+@overflow(wrap)
+priv fn fmt_offset(e8: u8) -> str {
+    let v: i16 = e8.to_i8().to_i16()
+    let s: str = ""
+    if v < 0 {
+        s.push("-$")
+        let mag: u8 = (-v).to_u8()
+        let h = hex2(mag)
+        s.push(h)
+    } else {
+        s.push("+$")
+        let h = hex2(v.to_u8())
+        s.push(h)
+    }
+    s
+}
+
+priv fn cb_text(b1: u8) -> str {
+    let op: u8 = (b1 >> 3) & 0x07
+    let r: u8 = b1 & 0x07
+    let s: str = ""
+    if b1 < 0x40 {
+        let rot: str = if op == 0 {
+            "RLC "
+        } else if op == 1 {
+            "RRC "
+        } else if op == 2 {
+            "RL "
+        } else if op == 3 {
+            "RR "
+        } else if op == 4 {
+            "SLA "
+        } else if op == 5 {
+            "SRA "
+        } else if op == 6 {
+            "SWAP "
+        } else {
+            "SRL "
+        }
+        s.push(rot)
+        let rn = reg_name(r)
+        s.push(rn)
+    } else if b1 < 0x80 {
+        s.push("BIT ")
+        s.push_u64(op.to_u64())
+        s.push(",")
+        let rn = reg_name(r)
+        s.push(rn)
+    } else if b1 < 0xC0 {
+        s.push("RES ")
+        s.push_u64(op.to_u64())
+        s.push(",")
+        let rn = reg_name(r)
+        s.push(rn)
+    } else {
+        s.push("SET ")
+        s.push_u64(op.to_u64())
+        s.push(",")
+        let rn = reg_name(r)
+        s.push(rn)
+    }
+    s
+}
+
+priv fn is_illegal(b0: u8) -> bool {
+    b0 == 0xD3 || b0 == 0xDB || b0 == 0xDD || b0 == 0xE3 || b0 == 0xE4 || b0 == 0xEB || b0 == 0xEC || b0 == 0xED || b0 == 0xF4 || b0 == 0xFC || b0 == 0xFD
+}
+
+priv fn ind_pair_name(row: u8) -> str {
+    if row == 0 {
+        "(BC)"
+    } else if row == 1 {
+        "(DE)"
+    } else if row == 2 {
+        "(HL+)"
+    } else {
+        "(HL-)"
+    }
+}
+
+priv fn misc_x0_name(row: u8) -> str {
+    if row == 0 {
+        "RLCA"
+    } else if row == 1 {
+        "RRCA"
+    } else if row == 2 {
+        "RLA"
+    } else if row == 3 {
+        "RRA"
+    } else if row == 4 {
+        "DAA"
+    } else if row == 5 {
+        "CPL"
+    } else if row == 6 {
+        "SCF"
+    } else {
+        "CCF"
+    }
+}
+
+priv fn decode_x0(addr: u16, b0: u8, b1: u8, b2: u8) -> DisasmLine {
+    let row: u8 = b0 >> 3
+    let col: u8 = b0 & 0x07
+    let nib: u8 = b0 & 0x0F
+    let imm16: u16 = b1.to_u16() | (b2.to_u16() << 8)
+    if nib == 1 {
+        let s: str = "LD "
+        let rr = rr16_name(b0 >> 4)
+        s.push(rr)
+        s.push(",$")
+        let h = hex4(imm16)
+        s.push(h)
+        return make_line(addr, b0, b1, b2, 3, s)
+    }
+    if nib == 3 {
+        let s: str = "INC "
+        let rr = rr16_name(b0 >> 4)
+        s.push(rr)
+        return make_line(addr, b0, 0, 0, 1, s)
+    }
+    if nib == 0x0B {
+        let s: str = "DEC "
+        let rr = rr16_name(b0 >> 4)
+        s.push(rr)
+        return make_line(addr, b0, 0, 0, 1, s)
+    }
+    if nib == 9 {
+        let s: str = "ADD HL,"
+        let rr = rr16_name(b0 >> 4)
+        s.push(rr)
+        return make_line(addr, b0, 0, 0, 1, s)
+    }
+    if nib == 2 {
+        let s: str = "LD "
+        let pn = ind_pair_name(b0 >> 4)
+        s.push(pn)
+        s.push(",A")
+        return make_line(addr, b0, 0, 0, 1, s)
+    }
+    if nib == 0x0A {
+        let s: str = "LD A,"
+        let pn = ind_pair_name(b0 >> 4)
+        s.push(pn)
+        return make_line(addr, b0, 0, 0, 1, s)
+    }
+    if col == 4 {
+        let s: str = "INC "
+        let rn = reg_name(row)
+        s.push(rn)
+        return make_line(addr, b0, 0, 0, 1, s)
+    }
+    if col == 5 {
+        let s: str = "DEC "
+        let rn = reg_name(row)
+        s.push(rn)
+        return make_line(addr, b0, 0, 0, 1, s)
+    }
+    if col == 6 {
+        let s: str = "LD "
+        let rn = reg_name(row)
+        s.push(rn)
+        s.push(",$")
+        let h = hex2(b1)
+        s.push(h)
+        return make_line(addr, b0, b1, 0, 2, s)
+    }
+    if col == 0 {
+        if row == 0 {
+            return make_line(addr, b0, 0, 0, 1, "NOP")
+        }
+        if row == 1 {
+            let s: str = "LD ($"
+            let h = hex4(imm16)
+            s.push(h)
+            s.push("),SP")
+            return make_line(addr, b0, b1, b2, 3, s)
+        }
+        if row == 2 {
+            return make_line(addr, b0, b1, 0, 2, "STOP")
+        }
+        if row == 3 {
+            let target = jr_target(addr, b1)
+            let s = fmt_branch("JR", 0, target, false)
+            return make_line(addr, b0, b1, 0, 2, s)
+        }
+        let target = jr_target(addr, b1)
+        let s = fmt_branch("JR", row - 4, target, true)
+        return make_line(addr, b0, b1, 0, 2, s)
+    }
+    let mn = misc_x0_name(row)
+    make_line(addr, b0, 0, 0, 1, mn)
+}
+
+priv fn decode_x3(addr: u16, b0: u8, b1: u8, b2: u8) -> DisasmLine {
+    if is_illegal(b0) {
+        let s = fmt_db(b0)
+        return make_line(addr, b0, 0, 0, 1, s)
+    }
+    let col: u8 = b0 & 0x0F
+    let row: u8 = (b0 >> 4) - 12
+    let imm16: u16 = b1.to_u16() | (b2.to_u16() << 8)
+    if col == 0 {
+        if row == 2 {
+            let s = fmt_ldh(b1, false)
+            return make_line(addr, b0, b1, 0, 2, s)
+        }
+        if row == 3 {
+            let s = fmt_ldh(b1, true)
+            return make_line(addr, b0, b1, 0, 2, s)
+        }
+        let s: str = "RET "
+        let cn = cond_name(row * 2)
+        s.push(cn)
+        return make_line(addr, b0, 0, 0, 1, s)
+    }
+    if col == 1 {
+        let s: str = "POP "
+        let rn = stack_name(row)
+        s.push(rn)
+        return make_line(addr, b0, 0, 0, 1, s)
+    }
+    if col == 2 {
+        if row == 2 {
+            return make_line(addr, b0, 0, 0, 1, "LD ($$FF00+C),A")
+        }
+        if row == 3 {
+            return make_line(addr, b0, 0, 0, 1, "LD A,($$FF00+C)")
+        }
+        let s = fmt_branch("JP", row * 2, imm16, true)
+        return make_line(addr, b0, b1, b2, 3, s)
+    }
+    if col == 3 {
+        if row == 3 {
+            return make_line(addr, b0, 0, 0, 1, "DI")
+        }
+        let s = fmt_branch("JP", 0, imm16, false)
+        return make_line(addr, b0, b1, b2, 3, s)
+    }
+    if col == 4 {
+        let s = fmt_branch("CALL", row * 2, imm16, true)
+        return make_line(addr, b0, b1, b2, 3, s)
+    }
+    if col == 5 {
+        let s: str = "PUSH "
+        let rn = stack_name(row)
+        s.push(rn)
+        return make_line(addr, b0, 0, 0, 1, s)
+    }
+    if col == 6 {
+        let s = fmt_alu_imm(row * 2, b1)
+        return make_line(addr, b0, b1, 0, 2, s)
+    }
+    if col == 7 {
+        let s = fmt_rst(row * 16)
+        return make_line(addr, b0, 0, 0, 1, s)
+    }
+    if col == 8 {
+        if row == 2 {
+            let s: str = "ADD SP,"
+            let off = fmt_offset(b1)
+            s.push(off)
+            return make_line(addr, b0, b1, 0, 2, s)
+        }
+        if row == 3 {
+            let s: str = "LD HL,SP"
+            let off = fmt_offset(b1)
+            s.push(",")
+            s.push(off)
+            return make_line(addr, b0, b1, 0, 2, s)
+        }
+        let s: str = "RET "
+        let cn = cond_name(row * 2 + 1)
+        s.push(cn)
+        return make_line(addr, b0, 0, 0, 1, s)
+    }
+    if col == 9 {
+        if row == 0 {
+            return make_line(addr, b0, 0, 0, 1, "RET")
+        }
+        if row == 1 {
+            return make_line(addr, b0, 0, 0, 1, "RETI")
+        }
+        if row == 2 {
+            return make_line(addr, b0, 0, 0, 1, "JP (HL)")
+        }
+        return make_line(addr, b0, 0, 0, 1, "LD SP,HL")
+    }
+    if col == 0x0A {
+        if row == 0 || row == 1 {
+            let s = fmt_branch("JP", row * 2 + 1, imm16, true)
+            return make_line(addr, b0, b1, b2, 3, s)
+        }
+        let s = fmt_ld_a16(imm16, row == 3)
+        return make_line(addr, b0, b1, b2, 3, s)
+    }
+    if col == 0x0B {
+        return make_line(addr, b0, 0, 0, 1, "EI")
+    }
+    if col == 0x0C {
+        let s = fmt_branch("CALL", row * 2 + 1, imm16, true)
+        return make_line(addr, b0, b1, b2, 3, s)
+    }
+    if col == 0x0D {
+        let s = fmt_branch("CALL", 0, imm16, false)
+        return make_line(addr, b0, b1, b2, 3, s)
+    }
+    if col == 0x0E {
+        let s = fmt_alu_imm(row * 2 + 1, b1)
+        return make_line(addr, b0, b1, 0, 2, s)
+    }
+    let s = fmt_rst(row * 16 + 8)
+    make_line(addr, b0, 0, 0, 1, s)
+}
+
+priv fn disasm_decode(addr: u16, b0: u8, b1: u8, b2: u8) -> DisasmLine {
+    if b0 == 0xCB {
+        let s = cb_text(b1)
+        return make_line(addr, b0, b1, 0, 2, s)
+    }
+    if b0 < 0x40 {
+        return decode_x0(addr, b0, b1, b2)
+    }
+    if b0 < 0x80 {
+        if b0 == 0x76 {
+            return make_line(addr, b0, 0, 0, 1, "HALT")
+        }
+        let dst: u8 = (b0 >> 3) & 0x07
+        let src: u8 = b0 & 0x07
+        let s: str = "LD "
+        let dn = reg_name(dst)
+        s.push(dn)
+        s.push(",")
+        let sn = reg_name(src)
+        s.push(sn)
+        return make_line(addr, b0, 0, 0, 1, s)
+    }
+    if b0 < 0xC0 {
+        let op: u8 = (b0 >> 3) & 0x07
+        let r: u8 = b0 & 0x07
+        let s = fmt_alu_reg(op, r)
+        return make_line(addr, b0, 0, 0, 1, s)
+    }
+    decode_x3(addr, b0, b1, b2)
+}
+
 /// Disassemble one instruction at `addr` using non-intrusive `bus_peek`.
 pub fn disasm_at(gb: Gb, rom: [u8], addr: u16) -> DisasmLine {
     let b0 = bus_peek(gb, rom, addr)
-    DisasmLine { addr, len: 1, bytes: [b0, 0, 0], text: "NOP" }
+    let b1 = bus_peek(gb, rom, addr.wrapping_add(1))
+    let b2 = bus_peek(gb, rom, addr.wrapping_add(2))
+    disasm_decode(addr, b0, b1, b2)
 }
 
-/// Debugger breakpoint & memory watchpoint manager.
+/// Disassemble exactly `count` consecutive instructions starting at `start_addr`.
+pub fn disasm_window(gb: Gb, rom: [u8], start_addr: u16, count: u64) -> Vec<DisasmLine> {
+    let out = Vec.with_capacity<DisasmLine>(count)
+    let addr: u16 = start_addr
+    let i: u64 = 0
+    while i < count {
+        let line = disasm_at(gb, rom, addr)
+        addr = addr.wrapping_add(line.len.to_u16())
+        out.push(line)
+        i += 1
+    }
+    out
+}
+
+/// Format the CPU register state for debugger/TUI display.
+pub fn format_cpu_regs(cpu: CpuState) -> str {
+    let s: str = "AF="
+    let af: u16 = (cpu.a.to_u16() << 8) | cpu.f.to_u16()
+    let h = hex4(af)
+    s.push(h)
+    s.push(" BC=")
+    let bc: u16 = (cpu.b.to_u16() << 8) | cpu.c.to_u16()
+    let h1 = hex4(bc)
+    s.push(h1)
+    s.push(" DE=")
+    let de: u16 = (cpu.d.to_u16() << 8) | cpu.e.to_u16()
+    let h2 = hex4(de)
+    s.push(h2)
+    s.push(" HL=")
+    let hl: u16 = (cpu.h.to_u16() << 8) | cpu.l.to_u16()
+    let h3 = hex4(hl)
+    s.push(h3)
+    s.push(" SP=")
+    let h4 = hex4(cpu.sp)
+    s.push(h4)
+    s.push(" PC=")
+    let h5 = hex4(cpu.pc)
+    s.push(h5)
+    s.push(" [")
+    if (cpu.f & FLAG_Z) != 0 { s.push("Z") } else { s.push("-") }
+    if (cpu.f & FLAG_N) != 0 { s.push("N") } else { s.push("-") }
+    if (cpu.f & FLAG_H) != 0 { s.push("H") } else { s.push("-") }
+    if (cpu.f & FLAG_C) != 0 { s.push("C") } else { s.push("-") }
+    s.push("]")
+    s
+}
+
+/// Maximum number of stored PC breakpoints.
 pub const MAX_BREAKPOINTS: u64 = 32
+/// Maximum number of stored memory watchpoints.
 pub const MAX_WATCHPOINTS: u64 = 16
 
+/// One memory watchpoint: an address plus the access types that trigger it.
 @derive(Copy, Eq)
 pub struct Watchpoint {
     pub addr: u16
@@ -26,6 +598,30 @@ pub struct Watchpoint {
     pub on_write: bool
 }
 
+/// Watchpoint access flags passed to `DebugState.add_watchpoint`.
+/// Grouped in a struct because public functions take at most one bare `bool`.
+@derive(Copy, Eq)
+pub struct WatchFlags {
+    pub on_read: bool
+    pub on_write: bool
+}
+
+/// Flags that trigger on reads only.
+pub fn WatchFlags.read() -> WatchFlags {
+    WatchFlags { on_read: true, on_write: false }
+}
+
+/// Flags that trigger on writes only.
+pub fn WatchFlags.write() -> WatchFlags {
+    WatchFlags { on_read: false, on_write: true }
+}
+
+/// Flags that trigger on both reads and writes.
+pub fn WatchFlags.both() -> WatchFlags {
+    WatchFlags { on_read: true, on_write: true }
+}
+
+/// Debugger breakpoint & memory watchpoint manager.
 pub struct DebugState {
     pub breakpoints: [u16; 32]
     pub bp_count: u8
@@ -36,6 +632,7 @@ pub struct DebugState {
     pub hit_addr: u16
 }
 
+/// Empty debugger state with no breakpoints, watchpoints, or hits.
 pub fn DebugState.new() -> DebugState {
     DebugState {
         breakpoints: [0u16; 32],
@@ -46,4 +643,164 @@ pub fn DebugState.new() -> DebugState {
         hit_wp: false,
         hit_addr: 0,
     }
+}
+
+
+/// Add a breakpoint at `pc`; true if present (duplicate is idempotent, false when full).
+pub fn DebugState.add_breakpoint(mut d: DebugState, pc: u16) -> bool {
+    let n = d.bp_count.to_u64()
+    let i: u64 = 0
+    while i < n {
+        if d.breakpoints[i] == pc {
+            return true
+        }
+        i = i + 1
+    }
+    if n >= MAX_BREAKPOINTS {
+        return false
+    }
+    d.breakpoints[n] = pc
+    d.bp_count = d.bp_count + 1
+    true
+}
+
+/// Remove the breakpoint at `pc`; true if one was removed.
+pub fn DebugState.remove_breakpoint(mut d: DebugState, pc: u16) -> bool {
+    let n = d.bp_count.to_u64()
+    let found: u64 = n
+    let i: u64 = 0
+    while i < n {
+        if d.breakpoints[i] == pc && found == n {
+            found = i
+        }
+        i = i + 1
+    }
+    if found == n {
+        return false
+    }
+    let j = found
+    while j + 1 < n {
+        d.breakpoints[j] = d.breakpoints[j + 1]
+        j = j + 1
+    }
+    d.breakpoints[n - 1] = 0
+    d.bp_count = d.bp_count - 1
+    true
+}
+
+/// True when a breakpoint is set at `pc`.
+pub fn DebugState.has_breakpoint(d: DebugState, pc: u16) -> bool {
+    let n = d.bp_count.to_u64()
+    let i: u64 = 0
+    while i < n {
+        if d.breakpoints[i] == pc {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// Remove all breakpoints.
+pub fn DebugState.clear_breakpoints(mut d: DebugState) {
+    d.bp_count = 0
+}
+
+/// Check `pc` against breakpoints; on a hit set `hit_bp` and `hit_addr`.
+pub fn DebugState.check_breakpoint(mut d: DebugState, pc: u16) -> bool {
+    let n = d.bp_count.to_u64()
+    let i: u64 = 0
+    while i < n {
+        if d.breakpoints[i] == pc {
+            d.hit_bp = true
+            d.hit_addr = pc
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// Add or update a watchpoint at `addr`; true if stored (false when full).
+pub fn DebugState.add_watchpoint(mut d: DebugState, addr: u16, flags: WatchFlags) -> bool {
+    let n = d.wp_count.to_u64()
+    let i: u64 = 0
+    while i < n {
+        if d.watchpoints[i].addr == addr {
+            d.watchpoints[i].enabled = true
+            d.watchpoints[i].on_read = flags.on_read
+            d.watchpoints[i].on_write = flags.on_write
+            return true
+        }
+        i = i + 1
+    }
+    if n >= MAX_WATCHPOINTS {
+        return false
+    }
+    d.watchpoints[n] = Watchpoint { addr: addr, enabled: true, on_read: flags.on_read, on_write: flags.on_write }
+    d.wp_count = d.wp_count + 1
+    true
+}
+
+/// Remove the watchpoint at `addr`; true if one was removed.
+pub fn DebugState.remove_watchpoint(mut d: DebugState, addr: u16) -> bool {
+    let n = d.wp_count.to_u64()
+    let found: u64 = n
+    let i: u64 = 0
+    while i < n {
+        if d.watchpoints[i].addr == addr && found == n {
+            found = i
+        }
+        i = i + 1
+    }
+    if found == n {
+        return false
+    }
+    let j = found
+    while j + 1 < n {
+        d.watchpoints[j] = d.watchpoints[j + 1]
+        j = j + 1
+    }
+    d.watchpoints[n - 1] = Watchpoint { addr: 0, enabled: false, on_read: false, on_write: false }
+    d.wp_count = d.wp_count - 1
+    true
+}
+
+/// Check a memory read of `addr`; on a read watchpoint hit set `hit_wp` and `hit_addr`.
+pub fn DebugState.check_read(mut d: DebugState, addr: u16) -> bool {
+    let n = d.wp_count.to_u64()
+    let i: u64 = 0
+    while i < n {
+        let wp = d.watchpoints[i]
+        if wp.enabled && wp.addr == addr && wp.on_read {
+            d.hit_wp = true
+            d.hit_addr = addr
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// Check a memory write of `addr`; on a write watchpoint hit set `hit_wp` and `hit_addr`.
+pub fn DebugState.check_write(mut d: DebugState, addr: u16) -> bool {
+    let n = d.wp_count.to_u64()
+    let i: u64 = 0
+    while i < n {
+        let wp = d.watchpoints[i]
+        if wp.enabled && wp.addr == addr && wp.on_write {
+            d.hit_wp = true
+            d.hit_addr = addr
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// Clear `hit_bp`, `hit_wp`, and `hit_addr`.
+pub fn DebugState.clear_hits(mut d: DebugState) {
+    d.hit_bp = false
+    d.hit_wp = false
+    d.hit_addr = 0
 }

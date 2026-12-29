@@ -1,0 +1,659 @@
+namespace gb_verify
+
+// Property and exhaustive conformance checks for gb_core.cpu_step.
+// Every test here drives the public cpu_step entry point with a real Gb, ROM,
+// FrameSink and AudioSink. Hardware traps are taken from research/hw_traps:
+// DAA, 8-bit ALU flags, signed SP additions, IRQ entry priority/stacking,
+// HALT/HALT-bug, EI delay, EI;DI, EI;EI, RETI, and EI;HALT.
+// These are expected to fail against the cpu_step stub (red-first proof suite).
+
+priv const FZ: u8 = 0x80u8
+priv const FN: u8 = 0x40u8
+priv const FH: u8 = 0x20u8
+priv const FC: u8 = 0x10u8
+
+priv fn flags(z: bool, n: bool, h: bool, c: bool) -> u8 {
+    let f: u8 = 0u8
+    if z { f = f | FZ }
+    if n { f = f | FN }
+    if h { f = f | FH }
+    if c { f = f | FC }
+    f
+}
+
+priv fn quiet_gb(mut gb: gb_core.Gb) {
+    gb.regs.bus.ie_reg = 0u8
+    gb.regs.bus.if_reg = 0u8
+    gb.regs.ppu.lcdc = 0u8
+    gb.regs.ppu.stat = 0u8
+    gb.regs.timer.tac = 0u8
+    gb.regs.cpu.ime = false
+    gb.regs.cpu.ei_delay = 0u8
+    gb.regs.cpu.halted = false
+    gb.regs.cpu.halt_bug = false
+    gb.regs.cpu.stopped = false
+}
+
+priv fn new_gb() -> gb_core.Gb {
+    gb_core.Gb.new_raw(gb_core.HwModel(gb_core.MODEL_DMG))
+}
+
+priv fn lowest_irq_bit(mask: u8) -> u8 {
+    let bit: u8 = 0u8
+    while bit < 5u8 {
+        if (mask & (1u8 << bit)) != 0u8 { return bit }
+        bit = bit + 1u8
+    }
+    5u8
+}
+
+// SM83 DAA over original A and N/H/C. Z is overwritten from the result.
+priv fn daa_expected(a: u8, f_in: u8) -> (u8, u8) {
+    let n: bool = (f_in & FN) != 0u8
+    let h: bool = (f_in & FH) != 0u8
+    let c: bool = (f_in & FC) != 0u8
+    let a32: u32 = a.to_u32()
+    let adj: u8 = 0u8
+    let result: u8 = 0u8
+    let c_out: bool = c
+    if !n {
+        let hi: bool = c || (a32 > 0x99u32)
+        let lo: bool = h || ((a32 & 0x0Fu32) > 0x09u32)
+        if hi { adj = adj | 0x60u8 }
+        if lo { adj = adj | 0x06u8 }
+        c_out = hi
+        result = (a32 + adj.to_u32()).to_u8()
+    } else {
+        if c { adj = adj | 0x60u8 }
+        if h { adj = adj | 0x06u8 }
+        c_out = c
+        result = (a32 + 0x100u32 - adj.to_u32()).to_u8()
+    }
+    (result, flags(result == 0u8, n, false, c_out))
+}
+
+// ALU kinds 0..7: ADD, ADC, SUB, SBC, AND, XOR, OR, CP.
+priv fn alu_expected(kind: u8, a: u8, v: u8, carry_in: bool) -> (u8, u8) {
+    let a32: u32 = a.to_u32()
+    let v32: u32 = v.to_u32()
+    let cin: u32 = if carry_in { 1u32 } else { 0u32 }
+    let alo: u32 = a32 & 0x0Fu32
+    let vlo: u32 = v32 & 0x0Fu32
+    if kind == 0u8 {
+        let sum: u32 = a32 + v32
+        let res: u8 = sum.to_u8()
+        (res, flags(res == 0u8, false, (alo + vlo) > 0x0Fu32, sum > 0xFFu32))
+    } else if kind == 1u8 {
+        let sum: u32 = a32 + v32 + cin
+        let res: u8 = sum.to_u8()
+        (res, flags(res == 0u8, false, (alo + vlo + cin) > 0x0Fu32, sum > 0xFFu32))
+    } else if kind == 2u8 {
+        let res: u8 = (a32 + 0x100u32 - v32).to_u8()
+        (res, flags(res == 0u8, true, alo < vlo, a32 < v32))
+    } else if kind == 3u8 {
+        let res: u8 = (a32 + 0x100u32 - v32 - cin).to_u8()
+        (res, flags(res == 0u8, true, alo < (vlo + cin), a32 < (v32 + cin)))
+    } else if kind == 4u8 {
+        let res: u8 = a & v
+        (res, flags(res == 0u8, false, true, false))
+    } else if kind == 5u8 {
+        let res: u8 = a ^ v
+        (res, flags(res == 0u8, false, false, false))
+    } else if kind == 6u8 {
+        let res: u8 = a | v
+        (res, flags(res == 0u8, false, false, false))
+    } else {
+        let res: u8 = (a32 + 0x100u32 - v32).to_u8()
+        (a, flags(res == 0u8, true, alo < vlo, a32 < v32))
+    }
+}
+
+priv fn inc_dec_expected(dec: bool, old: u8, f_in: u8) -> (u8, u8) {
+    let carry: bool = (f_in & FC) != 0u8
+    let old32: u32 = old.to_u32()
+    let res: u8 = if dec {
+        ((old32 + 0x100u32 - 1u32) & 0xFFu32).to_u8()
+    } else {
+        ((old32 + 1u32) & 0xFFu32).to_u8()
+    }
+    let h: bool = if dec {
+        (old & 0x0Fu8) == 0u8
+    } else {
+        (old & 0x0Fu8) == 0x0Fu8
+    }
+    (res, flags(res == 0u8, dec, h, carry))
+}
+
+// ADD SP,e8 / LD HL,SP+e8: signed result, unsigned low-byte H/C, Z=N=0.
+priv fn sp_offset_expected(sp: u16, offset: u8) -> (u16, u8) {
+    let sp_i: i32 = sp.to_i32()
+    let off_i: i32 = if offset < 0x80u8 { offset.to_i32() } else { offset.to_i32() - 256i32 }
+    let sum_i: i32 = sp_i + off_i
+    let value: u16 = sum_i.to_u16()
+    let sp32: u32 = sp.to_u32()
+    let off32: u32 = offset.to_u32()
+    let h: bool = ((sp32 & 0x0Fu32) + (off32 & 0x0Fu32)) > 0x0Fu32
+    let c: bool = ((sp32 & 0xFFu32) + off32) > 0xFFu32
+    (value, flags(false, false, h, c))
+}
+
+priv fn daa_case(a: u8, f_in: u8) -> bool {
+    let gb = new_gb()
+    quiet_gb(mut gb)
+    let fb = gb_core.FrameSink.new()
+    let audio = gb_core.AudioSink.new()
+    let rom = [0u8; 32768]
+    rom[0x100] = 0x27u8
+    gb.regs.cpu.a = a
+    gb.regs.cpu.f = f_in & 0xF0u8
+    gb.regs.cpu.pc = 0x100u16
+    let cycles = gb_core.cpu_step(mut gb, rom, mut fb, mut audio)
+    let (exp_a, exp_f) = daa_expected(a, f_in & 0xF0u8)
+    cycles == 1u32 && gb.regs.cpu.pc == 0x101u16 && gb.regs.cpu.a == exp_a && gb.regs.cpu.f == exp_f
+}
+
+priv fn alu_case(kind: u8, a: u8, operand: u8, f_in: u8) -> bool {
+    let gb = new_gb()
+    quiet_gb(mut gb)
+    let fb = gb_core.FrameSink.new()
+    let audio = gb_core.AudioSink.new()
+    let rom = [0u8; 32768]
+    rom[0x100] = 0x80u8 + (kind << 3)
+    gb.regs.cpu.a = a
+    gb.regs.cpu.b = operand
+    gb.regs.cpu.f = f_in & 0xF0u8
+    gb.regs.cpu.pc = 0x100u16
+    let cycles = gb_core.cpu_step(mut gb, rom, mut fb, mut audio)
+    let (exp_a, exp_f) = alu_expected(kind, a, operand, (f_in & FC) != 0u8)
+    cycles == 1u32
+        && gb.regs.cpu.pc == 0x101u16
+        && gb.regs.cpu.a == exp_a
+        && gb.regs.cpu.f == exp_f
+        && gb.regs.cpu.b == operand
+}
+
+priv fn inc_dec_case(dec: bool, old: u8, f_in: u8) -> bool {
+    let gb = new_gb()
+    quiet_gb(mut gb)
+    let fb = gb_core.FrameSink.new()
+    let audio = gb_core.AudioSink.new()
+    let rom = [0u8; 32768]
+    rom[0x100] = if dec { 0x3Du8 } else { 0x3Cu8 }
+    gb.regs.cpu.a = old
+    gb.regs.cpu.f = f_in & 0xF0u8
+    gb.regs.cpu.pc = 0x100u16
+    let cycles = gb_core.cpu_step(mut gb, rom, mut fb, mut audio)
+    let (exp_a, exp_f) = inc_dec_expected(dec, old, f_in & 0xF0u8)
+    cycles == 1u32 && gb.regs.cpu.pc == 0x101u16 && gb.regs.cpu.a == exp_a && gb.regs.cpu.f == exp_f
+}
+
+priv fn sp_offset_case(add_sp: bool, sp: u16, offset: u8, f_in: u8) -> bool {
+    let gb = new_gb()
+    quiet_gb(mut gb)
+    let fb = gb_core.FrameSink.new()
+    let audio = gb_core.AudioSink.new()
+    let rom = [0u8; 32768]
+    rom[0x100] = if add_sp { 0xE8u8 } else { 0xF8u8 }
+    rom[0x101] = offset
+    gb.regs.cpu.sp = sp
+    gb.regs.cpu.h = 0x12u8
+    gb.regs.cpu.l = 0x34u8
+    gb.regs.cpu.f = f_in & 0xF0u8
+    gb.regs.cpu.pc = 0x100u16
+    let cycles = gb_core.cpu_step(mut gb, rom, mut fb, mut audio)
+    let (exp_value, exp_f) = sp_offset_expected(sp, offset)
+    let hl_after: u16 = (gb.regs.cpu.h.to_u16() << 8) | gb.regs.cpu.l.to_u16()
+    if add_sp {
+        cycles == 4u32
+            && gb.regs.cpu.pc == 0x102u16
+            && gb.regs.cpu.sp == exp_value
+            && hl_after == 0x1234u16
+            && gb.regs.cpu.f == exp_f
+    } else {
+        cycles == 3u32
+            && gb.regs.cpu.pc == 0x102u16
+            && gb.regs.cpu.sp == sp
+            && hl_after == exp_value
+            && gb.regs.cpu.f == exp_f
+    }
+}
+
+// Choice 0..6: RLCA, RRCA, RLA, RRA, CPL, SCF, CCF.
+priv fn misc_flag_case(choice: u8, a: u8, f_in: u8) -> bool {
+    let opcodes: [u8; 7] = [0x07u8, 0x0Fu8, 0x17u8, 0x1Fu8, 0x2Fu8, 0x37u8, 0x3Fu8]
+    let gb = new_gb()
+    quiet_gb(mut gb)
+    let fb = gb_core.FrameSink.new()
+    let audio = gb_core.AudioSink.new()
+    let rom = [0u8; 32768]
+    rom[0x100] = opcodes[choice.to_u64()]
+    gb.regs.cpu.a = a
+    gb.regs.cpu.f = f_in & 0xF0u8
+    gb.regs.cpu.pc = 0x100u16
+    let cycles = gb_core.cpu_step(mut gb, rom, mut fb, mut audio)
+    let exp_a: u8 = a
+    let exp_f: u8 = f_in & 0xF0u8
+    if choice == 0u8 {
+        let bit: u8 = a >> 7
+        exp_a = (((a.to_u16() << 1) | bit.to_u16()) & 0xFFu16).to_u8()
+        exp_f = flags(false, false, false, bit != 0u8)
+    } else if choice == 1u8 {
+        let bit: u8 = a & 1u8
+        exp_a = (a >> 1) | (bit << 7)
+        exp_f = flags(false, false, false, bit != 0u8)
+    } else if choice == 2u8 {
+        let bit: u8 = a >> 7
+        let cin: u16 = if (f_in & FC) != 0u8 { 1u16 } else { 0u16 }
+        exp_a = (((a.to_u16() << 1) | cin) & 0xFFu16).to_u8()
+        exp_f = flags(false, false, false, bit != 0u8)
+    } else if choice == 3u8 {
+        let bit: u8 = a & 1u8
+        let cin: u8 = if (f_in & FC) != 0u8 { 0x80u8 } else { 0u8 }
+        exp_a = (a >> 1) | cin
+        exp_f = flags(false, false, false, bit != 0u8)
+    } else if choice == 4u8 {
+        exp_a = a ^ 0xFFu8
+        exp_f = flags((f_in & FZ) != 0u8, true, true, (f_in & FC) != 0u8)
+    } else if choice == 5u8 {
+        exp_a = a
+        exp_f = flags((f_in & FZ) != 0u8, false, false, true)
+    } else {
+        exp_a = a
+        exp_f = flags((f_in & FZ) != 0u8, false, false, (f_in & FC) == 0u8)
+    }
+    cycles == 1u32 && gb.regs.cpu.pc == 0x101u16 && gb.regs.cpu.a == exp_a && gb.regs.cpu.f == exp_f
+}
+
+// Interrupt entry: pending = IE & IF & 0x1F. Lowest set bit k wins, vector
+// 0x40 + 8k, push PCH then PCL, clear only IF.k, clear IME, 5 M cycles.
+priv fn irq_case(ie_mask: u8, if_mask: u8) -> bool {
+    let pending: u8 = ie_mask & if_mask & 0x1Fu8
+    let gb = new_gb()
+    quiet_gb(mut gb)
+    let fb = gb_core.FrameSink.new()
+    let audio = gb_core.AudioSink.new()
+    let rom = [0u8; 32768]
+    rom[0x100] = 0x00u8
+    gb.regs.bus.ie_reg = ie_mask
+    gb.regs.bus.if_reg = if_mask
+    gb.regs.cpu.ime = true
+    gb.regs.cpu.sp = 0xC002u16
+    if pending != 0u8 {
+        gb.regs.cpu.pc = 0x9876u16
+        let cycles = gb_core.cpu_step(mut gb, rom, mut fb, mut audio)
+        let k: u8 = lowest_irq_bit(pending)
+        let vector: u16 = 0x40u16 + (k.to_u16() * 8u16)
+        let selected: u8 = 1u8 << k
+        let expect_if: u8 = (if_mask & (0xFFu8 ^ selected)) & 0x1Fu8
+        cycles == 5u32
+            && gb.regs.cpu.pc == vector
+            && !gb.regs.cpu.ime
+            && gb.regs.cpu.sp == 0xC000u16
+            && gb.regs.bus.ie_reg == ie_mask
+            && (gb.regs.bus.if_reg & 0x1Fu8) == expect_if
+            && gb.mem.wram[0] == 0x76u8
+            && gb.mem.wram[1] == 0x98u8
+    } else {
+        gb.regs.cpu.pc = 0x100u16
+        let cycles = gb_core.cpu_step(mut gb, rom, mut fb, mut audio)
+        cycles == 1u32
+            && gb.regs.cpu.pc == 0x101u16
+            && gb.regs.cpu.ime
+            && gb.regs.cpu.sp == 0xC002u16
+            && gb.regs.bus.ie_reg == ie_mask
+            && (gb.regs.bus.if_reg & 0x1Fu8) == (if_mask & 0x1Fu8)
+    }
+}
+
+// HALT without pending sleeps; a later pending source wakes with IME=0
+// without dispatch, stack push, or IF clearing.
+priv fn halt_wake_case(bit_index: u8) -> bool {
+    let bit: u8 = 1u8 << bit_index
+    let gb = new_gb()
+    quiet_gb(mut gb)
+    let fb = gb_core.FrameSink.new()
+    let audio = gb_core.AudioSink.new()
+    let rom = [0u8; 32768]
+    rom[0x100] = 0x76u8
+    rom[0x101] = 0x00u8
+    rom[0x102] = 0x00u8
+    gb.regs.cpu.pc = 0x100u16
+    gb.regs.cpu.sp = 0xC002u16
+    gb.regs.bus.ie_reg = bit
+    gb.regs.bus.if_reg = 0u8
+    let c1 = gb_core.cpu_step(mut gb, rom, mut fb, mut audio)
+    let halted_ok: bool = c1 == 1u32
+        && gb.regs.cpu.halted
+        && !gb.regs.cpu.halt_bug
+        && gb.regs.cpu.pc == 0x101u16
+    let c2 = gb_core.cpu_step(mut gb, rom, mut fb, mut audio)
+    let idle_ok: bool = c2 == 1u32
+        && gb.regs.cpu.halted
+        && gb.regs.cpu.pc == 0x101u16
+    gb.regs.bus.if_reg = bit
+    let c3 = gb_core.cpu_step(mut gb, rom, mut fb, mut audio)
+    let wake_ok: bool = c3 == 1u32
+        && !gb.regs.cpu.halted
+        && !gb.regs.cpu.ime
+        && gb.regs.cpu.sp == 0xC002u16
+        && (gb.regs.bus.if_reg & bit) == bit
+    let wake_pc = gb.regs.cpu.pc
+    let c4 = gb_core.cpu_step(mut gb, rom, mut fb, mut audio)
+    let progress_ok: bool = c4 == 1u32
+        && (wake_pc == 0x101 || wake_pc == 0x102)
+        && gb.regs.cpu.pc == wake_pc + 1
+        && !gb.regs.cpu.halt_bug
+        && (gb.regs.bus.if_reg & bit) == bit
+        && gb.regs.cpu.sp == 0xC002u16
+        && !gb.regs.cpu.ime
+    halted_ok && idle_ok && wake_ok && progress_ok
+}
+
+// HALT with IME=0 and an already pending source arms the HALT bug: the next
+// opcode fetch suppresses its PC increment once. LD A,d8 reads its own opcode.
+priv fn halt_bug_case(bit_index: u8) -> bool {
+    let bit: u8 = 1u8 << bit_index
+    let gb = new_gb()
+    quiet_gb(mut gb)
+    let fb = gb_core.FrameSink.new()
+    let audio = gb_core.AudioSink.new()
+    let rom = [0u8; 32768]
+    rom[0x100] = 0x76u8
+    rom[0x101] = 0x3Eu8
+    rom[0x102] = 0x00u8
+    rom[0x103] = 0x00u8
+    gb.regs.cpu.pc = 0x100u16
+    gb.regs.cpu.a = 0u8
+    gb.regs.cpu.sp = 0xC002u16
+    gb.regs.bus.ie_reg = bit
+    gb.regs.bus.if_reg = bit
+    gb.regs.cpu.ime = false
+    let c1 = gb_core.cpu_step(mut gb, rom, mut fb, mut audio)
+    let first: bool = c1 == 1u32
+        && !gb.regs.cpu.halted
+        && gb.regs.cpu.pc == 0x101u16
+        && !gb.regs.cpu.ime
+    let c2 = gb_core.cpu_step(mut gb, rom, mut fb, mut audio)
+    let consumed = !gb.regs.cpu.halt_bug && gb.regs.cpu.pc == 0x102
+    let c3 = gb_core.cpu_step(mut gb, rom, mut fb, mut audio)
+    let bug: bool = c2 == 2u32 && consumed
+        && c3 == 1u32
+        && gb.regs.cpu.a == 0x3E
+        && gb.regs.cpu.pc == 0x103
+        && (gb.regs.bus.if_reg & bit) == bit
+        && gb.regs.cpu.sp == 0xC002u16
+        && !gb.regs.cpu.ime
+    first && bug
+}
+
+// mode 0: EI;DI cancels. mode 1: EI;EI does not postpone the first enable.
+// mode 2: RETI enables immediately and returns; a pending IRQ vectors next.
+priv fn ei_reti_case(mode: u8) -> bool {
+    let gb = new_gb()
+    quiet_gb(mut gb)
+    let fb = gb_core.FrameSink.new()
+    let audio = gb_core.AudioSink.new()
+    let rom = [0u8; 32768]
+    gb.regs.bus.ie_reg = 0x01u8
+    gb.regs.bus.if_reg = 0x01u8
+    gb.regs.cpu.ime = false
+    gb.regs.cpu.sp = 0xC002u16
+    if mode == 0u8 {
+        rom[0x100] = 0xFBu8
+        rom[0x101] = 0xF3u8
+        rom[0x102] = 0x00u8
+        rom[0x103] = 0x00u8
+        gb.regs.cpu.pc = 0x100u16
+        let c1 = gb_core.cpu_step(mut gb, rom, mut fb, mut audio)
+        let after_ei: bool = c1 == 1u32
+            && gb.regs.cpu.pc == 0x101u16
+            && !gb.regs.cpu.ime
+            && gb.regs.cpu.sp == 0xC002u16
+        let c2 = gb_core.cpu_step(mut gb, rom, mut fb, mut audio)
+        let after_di: bool = c2 == 1u32
+            && gb.regs.cpu.pc == 0x102u16
+            && !gb.regs.cpu.ime
+            && gb.regs.cpu.ei_delay == 0u8
+            && gb.regs.cpu.sp == 0xC002u16
+            && (gb.regs.bus.if_reg & 0x01u8) == 0x01u8
+        let c3 = gb_core.cpu_step(mut gb, rom, mut fb, mut audio)
+        let after_nop: bool = c3 == 1u32
+            && gb.regs.cpu.pc == 0x103u16
+            && !gb.regs.cpu.ime
+            && gb.regs.cpu.sp == 0xC002u16
+        after_ei && after_di && after_nop
+    } else if mode == 1u8 {
+        rom[0x100] = 0xFBu8
+        rom[0x101] = 0xFBu8
+        rom[0x102] = 0x00u8
+        gb.regs.cpu.pc = 0x100u16
+        let _ = gb_core.cpu_step(mut gb, rom, mut fb, mut audio)
+        let c2 = gb_core.cpu_step(mut gb, rom, mut fb, mut audio)
+        let matured: bool = c2 == 1u32
+            && gb.regs.cpu.pc == 0x102u16
+            && gb.regs.cpu.ime
+            && gb.regs.cpu.sp == 0xC002u16
+        let c3 = gb_core.cpu_step(mut gb, rom, mut fb, mut audio)
+        let dispatched: bool = c3 == 5u32
+            && gb.regs.cpu.pc == 0x40u16
+            && !gb.regs.cpu.ime
+            && gb.regs.cpu.sp == 0xC000u16
+            && gb.mem.wram[0] == 0x02u8
+            && gb.mem.wram[1] == 0x01u8
+        matured && dispatched
+    } else {
+        rom[0x100] = 0xD9u8
+        gb.regs.cpu.pc = 0x100u16
+        gb.regs.cpu.sp = 0xC000u16
+        gb.mem.wram[0] = 0x34u8
+        gb.mem.wram[1] = 0x12u8
+        let c1 = gb_core.cpu_step(mut gb, rom, mut fb, mut audio)
+        let returned: bool = c1 == 4u32
+            && gb.regs.cpu.pc == 0x1234u16
+            && gb.regs.cpu.sp == 0xC002u16
+            && gb.regs.cpu.ime
+        let c2 = gb_core.cpu_step(mut gb, rom, mut fb, mut audio)
+        let dispatched: bool = c2 == 5u32
+            && gb.regs.cpu.pc == 0x40u16
+            && !gb.regs.cpu.ime
+            && gb.regs.cpu.sp == 0xC000u16
+            && gb.mem.wram[0] == 0x34u8
+            && gb.mem.wram[1] == 0x12u8
+        returned && dispatched
+    }
+}
+
+// EI;HALT with an already pending source and initially IME=0: HALT arms the
+// bug while EI matures; the IRQ entry consumes the bug and pushes the HALT
+// address, so RETI returns to HALT.
+priv fn ei_halt_case(bit_index: u8) -> bool {
+    let bit: u8 = 1u8 << bit_index
+    let target_vector: u16 = 0x40u16 + (bit_index.to_u16() * 8u16)
+    let gb = new_gb()
+    quiet_gb(mut gb)
+    let fb = gb_core.FrameSink.new()
+    let audio = gb_core.AudioSink.new()
+    let rom = [0u8; 32768]
+    rom[0x100] = 0xFBu8
+    rom[0x101] = 0x76u8
+    rom[0x102] = 0x00u8
+    rom[0x103] = 0x00u8
+    gb.regs.cpu.pc = 0x100u16
+    gb.regs.cpu.sp = 0xC002u16
+    gb.regs.cpu.ime = false
+    gb.regs.bus.ie_reg = bit
+    gb.regs.bus.if_reg = bit
+    let c1 = gb_core.cpu_step(mut gb, rom, mut fb, mut audio)
+    let after_ei: bool = c1 == 1u32
+        && gb.regs.cpu.pc == 0x101u16
+        && !gb.regs.cpu.ime
+        && gb.regs.cpu.sp == 0xC002u16
+    let c2 = gb_core.cpu_step(mut gb, rom, mut fb, mut audio)
+    let matured = c2 == 1 && gb.regs.cpu.ime && !gb.regs.cpu.halted
+    let c3 = gb_core.cpu_step(mut gb, rom, mut fb, mut audio)
+    let dispatched = c3 == 5 && gb.regs.cpu.pc == target_vector && !gb.regs.cpu.ime
+        && gb.regs.cpu.sp == 0xC000 && !gb.regs.cpu.halt_bug
+    after_ei
+        && matured && dispatched
+        && gb.mem.wram[0] == 0x01u8
+        && gb.mem.wram[1] == 0x01u8
+        && (gb.regs.bus.if_reg & bit) == 0u8
+}
+
+@tag("hardware")
+test "hardware_daa_all_2048_anhc_combinations" {
+    let gb = new_gb()
+    quiet_gb(mut gb)
+    let fb = gb_core.FrameSink.new()
+    let audio = gb_core.AudioSink.new()
+    let rom = [0u8; 32768]
+    rom[0x100] = 0x27u8
+    for i in 0u64..2048u64 {
+        let a: u8 = (i & 0xFFu64).to_u8()
+        let nhc: u8 = (i >> 8).to_u8()
+        let f_in: u8 = nhc << 4
+        gb.regs.cpu.a = a
+        gb.regs.cpu.f = f_in
+        gb.regs.cpu.pc = 0x100u16
+        gb.regs.cpu.ime = false
+        gb.regs.cpu.ei_delay = 0u8
+        gb.regs.cpu.halted = false
+        gb.regs.cpu.halt_bug = false
+        gb.regs.cpu.stopped = false
+        let cycles = gb_core.cpu_step(mut gb, rom, mut fb, mut audio)
+        let (exp_a, exp_f) = daa_expected(a, f_in)
+        assert cycles == 1u32
+        assert gb.regs.cpu.pc == 0x101u16
+        assert gb.regs.cpu.a == exp_a
+        assert gb.regs.cpu.f == exp_f
+    }
+}
+
+@tag("hardware")
+test "hardware_daa_property_matches_sm83_oracle" {
+    verify.property(verify.TrialOptions { name: "hardware_daa_oracle", seed: 0xDAA1u64, trials: 96u64, shrink_replays: 512u64 }) { mut t =>
+        let a: u8 = t.uint_span(0u64, 255u64).to_u8()
+        let f_in: u8 = t.uint_span(0u64, 15u64).to_u8() << 4
+        daa_case(a, f_in)
+    }
+}
+
+@tag("hardware")
+test "hardware_alu_8bit_flags_property" {
+    verify.property(verify.TrialOptions { name: "hardware_alu_flags", seed: 0xA1F5u64, trials: 96u64, shrink_replays: 512u64 }) { mut t =>
+        let kind: u8 = t.uint_span(0u64, 7u64).to_u8()
+        let a: u8 = t.uint_span(0u64, 255u64).to_u8()
+        let operand: u8 = t.uint_span(0u64, 255u64).to_u8()
+        let f_in: u8 = t.uint_span(0u64, 15u64).to_u8() << 4
+        alu_case(kind, a, operand, f_in)
+    }
+}
+
+@tag("hardware")
+test "hardware_inc_dec_flags_preserve_carry_property" {
+    verify.property(verify.TrialOptions { name: "hardware_inc_dec_flags", seed: 0x1C5Du64, trials: 64u64, shrink_replays: 256u64 }) { mut t =>
+        let dec: bool = t.bool()
+        let old: u8 = t.uint_span(0u64, 255u64).to_u8()
+        let f_in: u8 = t.uint_span(0u64, 15u64).to_u8() << 4
+        inc_dec_case(dec, old, f_in)
+    }
+}
+
+@tag("hardware")
+test "hardware_signed_sp_offset_flags_property" {
+    verify.property(verify.TrialOptions { name: "hardware_sp_offset_flags", seed: 0xE8F8u64, trials: 64u64, shrink_replays: 256u64 }) { mut t =>
+        let add_sp: bool = t.bool()
+        let sp: u16 = t.uint_span(0u64, 0xFFFFu64).to_u16()
+        let offset: u8 = t.uint_span(0u64, 255u64).to_u8()
+        let f_in: u8 = t.uint_span(0u64, 15u64).to_u8() << 4
+        sp_offset_case(add_sp, sp, offset, f_in)
+    }
+}
+
+@tag("hardware")
+test "hardware_misc_accumulator_flags_property" {
+    verify.property(verify.TrialOptions { name: "hardware_misc_flags", seed: 0x07F0u64, trials: 64u64, shrink_replays: 256u64 }) { mut t =>
+        let choice: u8 = t.uint_span(0u64, 6u64).to_u8()
+        let a: u8 = t.uint_span(0u64, 255u64).to_u8()
+        let f_in: u8 = t.uint_span(0u64, 15u64).to_u8() << 4
+        misc_flag_case(choice, a, f_in)
+    }
+}
+
+@tag("hardware")
+test "hardware_irq_entry_priority_vector_stack_property" {
+    verify.property(verify.TrialOptions { name: "hardware_irq_entry", seed: 0x1A01u64, trials: 64u64, shrink_replays: 256u64 }) { mut t =>
+        let if_mask: u8 = t.uint_span(0u64, 31u64).to_u8()
+        let ie_mask: u8 = t.uint_span(0u64, 31u64).to_u8()
+        irq_case(ie_mask, if_mask)
+    }
+}
+
+@tag("hardware")
+test "hardware_halt_wake_without_dispatch_property" {
+    verify.property(verify.TrialOptions { name: "hardware_halt_wake", seed: 0x76A0u64, trials: 32u64, shrink_replays: 128u64 }) { mut t =>
+        let bit_index: u8 = t.uint_span(0u64, 4u64).to_u8()
+        halt_wake_case(bit_index)
+    }
+}
+
+@tag("hardware")
+test "hardware_halt_bug_suppresses_one_fetch_increment_property" {
+    verify.property(verify.TrialOptions { name: "hardware_halt_bug", seed: 0x76B0u64, trials: 32u64, shrink_replays: 128u64 }) { mut t =>
+        let bit_index: u8 = t.uint_span(0u64, 4u64).to_u8()
+        halt_bug_case(bit_index)
+    }
+}
+
+@tag("hardware")
+test "hardware_ei_di_and_reti_semantics_property" {
+    verify.property(verify.TrialOptions { name: "hardware_ei_reti", seed: 0xFBF3u64, trials: 32u64, shrink_replays: 128u64 }) { mut t =>
+        let mode: u8 = t.pick(3u64).to_u8()
+        ei_reti_case(mode)
+    }
+}
+
+@tag("hardware")
+test "hardware_ei_halt_pending_pushes_halt_address" {
+    verify.property(verify.TrialOptions { name: "hardware_ei_halt", seed: 0xF176u64, trials: 32u64, shrink_replays: 128u64 }) { mut t =>
+        let bit_index: u8 = t.uint_span(0u64, 4u64).to_u8()
+        ei_halt_case(bit_index)
+    }
+}
+
+@tag("hardware")
+test "hardware_cpu_step_arbitrary_bytes_no_panic_property" {
+    verify.property(verify.TrialOptions { name: "hardware_arbitrary_bytes", seed: 0xB17E5u64, trials: 48u64, shrink_replays: 128u64 }) { mut t =>
+        let code: Vec<u8> = t.bytes(24u64)
+        let gb = new_gb()
+        quiet_gb(mut gb)
+        let fb = gb_core.FrameSink.new()
+        let audio = gb_core.AudioSink.new()
+        let rom = [0u8; 32768]
+        let i: u64 = 0u64
+        while i < code.len() && i < 64u64 {
+            let dst: u64 = 0x100u64 + i
+            rom[dst] = code[i]
+            i = i + 1u64
+        }
+        gb.regs.cpu.a = t.uint_span(0u64, 255u64).to_u8()
+        gb.regs.cpu.f = t.uint_span(0u64, 15u64).to_u8() << 4
+        gb.regs.cpu.b = t.uint_span(0u64, 255u64).to_u8()
+        gb.regs.cpu.c = t.uint_span(0u64, 255u64).to_u8()
+        gb.regs.cpu.d = t.uint_span(0u64, 255u64).to_u8()
+        gb.regs.cpu.e = t.uint_span(0u64, 255u64).to_u8()
+        gb.regs.cpu.h = t.uint_span(0u64, 255u64).to_u8()
+        gb.regs.cpu.l = t.uint_span(0u64, 255u64).to_u8()
+        gb.regs.cpu.sp = t.uint_span(0u64, 0xFFFFu64).to_u16()
+        gb.regs.cpu.pc = 0x100u16
+        gb.regs.bus.ie_reg = t.uint_span(0u64, 31u64).to_u8()
+        gb.regs.bus.if_reg = t.uint_span(0u64, 31u64).to_u8()
+        gb.regs.cpu.ime = t.bool()
+        let step_i: u8 = 0u8
+        while step_i < 8u8 {
+            let _ = gb_core.cpu_step(mut gb, rom, mut fb, mut audio)
+            step_i = step_i + 1u8
+        }
+        gb.regs.cpu.total_m_cycles > 0u64
+    }
+}

@@ -1,0 +1,935 @@
+namespace gb_verify
+
+// Property and hardware-conformance tests for the gb_core cartridge mapper.
+//
+// Hardware traps referenced from the shared board key `research/hw_traps`
+// (cart traps 27-30) and Pan Docs MBC1/MBC2/MBC3/MBC5:
+//   27 MBC1 lo=5 bits (0->1 BEFORE physical masking), hi=2 bits;
+//      mode0 ROM0/RAM=0, mode1 ROM0=hi<<5, RAM=hi subject to wiring;
+//      MBC1M shift 4, mask lo to 4 AFTER full five-bit zero test.
+//   28 MBC2 A8=0 RAM enable low nibble A; A8=1 ROM low4 0->1;
+//      RAM index addr & 1FF mirrored A000-BFFF, low nibble stored.
+//   29 MBC3 ROM 7 bits 0->1; RTCRAM enable low nibble A; 4000-5FFF
+//      selects RAM 0..3 or RTC 08..0C; exact 00->01 latch snapshots live RTC.
+//   30 MBC5 low8 at 2000-2FFF, bit8 at 3000-3FFF, bank zero valid;
+//      RAM bank low4, rumble carts bit3 is motor not RAM.
+
+priv const ROM_BANK_BYTES: u64 = 0x4000
+
+/// Low byte marker written at the start and end of each ROM bank.
+priv fn bank_lo(bank: u64) -> u8 {
+    (bank & 0xFF).to_u8()
+}
+
+/// High byte marker written next to the low byte; distinguishes MBC5 bank 0
+/// from bank 0x100 in the same 512-bank ROM.
+priv fn bank_hi(bank: u64) -> u8 {
+    ((bank >> 8) & 0xFF).to_u8()
+}
+
+priv fn set_logo(mut rom: std.bytes.Bytes, base: u64) {
+    let logo: [u8; 48] = [
+        0xCE, 0xED, 0x66, 0x66, 0xCC, 0x0D, 0x00, 0x0B,
+        0x03, 0x73, 0x00, 0x83, 0x00, 0x0C, 0x00, 0x0D,
+        0x00, 0x08, 0x11, 0x1F, 0x88, 0x89, 0x00, 0x0E,
+        0xDC, 0xCC, 0x6E, 0xE6, 0xDD, 0xDD, 0xD9, 0x99,
+        0xBB, 0xBB, 0x67, 0x63, 0x6E, 0x0E, 0xEC, 0xCC,
+        0xDD, 0xDC, 0x99, 0x9F, 0xBB, 0xB9, 0x33, 0x3E,
+    ]
+    let i: u64 = 0
+    while i < 48 {
+        rom.set(base + i, logo[i])
+        i = i + 1
+    }
+}
+
+/// Build a sparse ROM with a valid Nintendo logo and unique bank markers at
+/// offsets 0, 1, 0x3FFE and 0x3FFF. All other bytes are zero.
+priv fn make_rom(cart_type: u8, rom_code: u8, ram_code: u8, size: u64) -> std.bytes.Bytes {
+    let rom = std.bytes.Bytes.zeroed(size)
+    rom.set(0x147, cart_type)
+    rom.set(0x148, rom_code)
+    rom.set(0x149, ram_code)
+    set_logo(mut rom, 0x104)
+    let banks = size / ROM_BANK_BYTES
+    let b: u64 = 0
+    while b < banks {
+        let start = b * ROM_BANK_BYTES
+        rom.set(start, bank_lo(b))
+        rom.set(start + 2, 0x5A)
+        rom.set(start + 1, bank_hi(b))
+        rom.set(start + ROM_BANK_BYTES - 2, bank_hi(b))
+        rom.set(start + ROM_BANK_BYTES - 1, bank_lo(b))
+        b = b + 1
+    }
+    rom
+}
+
+/// MBC1M multicarts are identified by a second Nintendo header in bank $10.
+priv fn copy_bank10_header(mut rom: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < 0x50 {
+        let b = rom.byte(0x100 + i)
+        rom.set(0x40000 + 0x100 + i, b)
+        i = i + 1
+    }
+}
+
+priv fn make_mbc1m_rom() -> std.bytes.Bytes {
+    let rom = make_rom(0x03, 0x05, 0x02, 0x100000)
+    copy_bank10_header(mut rom)
+    rom
+}
+
+/// Mooneye-style no-RAM MBC1 multicart header used to check detection.
+priv fn make_mbc1m_detection_rom() -> std.bytes.Bytes {
+    let rom = make_rom(0x01, 0x05, 0x00, 0x100000)
+    copy_bank10_header(mut rom)
+    rom
+}
+
+/// Explicitly exercise the MBC1M wiring variant after header detection.
+priv fn init_mbc1m(rom: [u8]) -> gb_core.MbcState {
+    let mbc = gb_core.mbc_init(rom)
+    mbc.is_mbc1m = true
+    if mbc.mbc_type == gb_core.MBC_ROM_ONLY {
+        mbc.mbc_type = gb_core.MBC_MBC1
+    }
+    mbc
+}
+
+priv fn check_rom_byte(rom: [u8], mbc: gb_core.MbcState, addr: u16, want: u8) needs { std.test.Asserts } {
+    if addr == 0 || addr == 0x4000 { assert gb_core.mbc_read_rom(mbc, rom, addr + 2) == 0x5A }
+    let got = gb_core.mbc_read_rom(mbc, rom, addr)
+    assert got == want
+}
+
+priv fn check_sram_byte(mem: gb_core.GbMem, mbc: gb_core.MbcState, addr: u16, want: u8) needs { std.test.Asserts } {
+    let got = gb_core.mbc_read_sram(mbc, mem, addr)
+    assert got == want
+}
+
+// ---------------------------------------------------------------------------
+// Randomized safety properties (pass against the stubs; invariant for any
+// correct mapper and for a stub that never traps or leaks RAM).
+// ---------------------------------------------------------------------------
+
+test "property_rom_only_no_oob_and_bank0_isolation" {
+    let rom = make_rom(0x00, 0x00, 0x00, 0x8000)
+    verify.property(seed: 0x101, trials: 64) { mut t =>
+        let mbc = gb_core.mbc_init(rom.view_of())
+        let mem = gb_core.GbMem.new()
+        let ops = t.uint_span(16, 48)
+        let ok = true
+        let i: u64 = 0
+        while i < ops {
+            let kind = t.pick(6)
+            if kind == 0 {
+                let a = t.uint_span(0, 0x1FFF).to_u16()
+                let v = t.draw<u8>()
+                gb_core.mbc_write_rom(mut mbc, rom.view_of(), a, v)
+            } else if kind == 1 {
+                let a = t.uint_span(0x2000, 0x7FFF).to_u16()
+                let v = t.draw<u8>()
+                gb_core.mbc_write_rom(mut mbc, rom.view_of(), a, v)
+            } else if kind == 2 {
+                let a = t.uint_span(0, 0x7FFF).to_u16()
+                let got = gb_core.mbc_read_rom(mbc, rom.view_of(), a)
+                if got != rom.byte(a.to_u64()) { ok = false }
+            } else if kind == 3 {
+                let a = t.uint_span(0xA000, 0xBFFF).to_u16()
+                let got = gb_core.mbc_read_sram(mbc, mem, a)
+                if got != 0xFF { ok = false }
+            } else if kind == 4 {
+                let a = t.uint_span(0xA000, 0xBFFF).to_u16()
+                let v = t.draw<u8>()
+                let before = mbc
+                let before_sram = mem.sram
+                gb_core.mbc_write_sram(mut mbc, mut mem, a, v)
+                if !(mbc == before) { ok = false }
+                if !same_bytes(mem.sram, before_sram) { ok = false }
+            } else {
+                let cycles = t.uint_span(0, 5_000_000).to_u32()
+                gb_core.mbc_tick_rtc(mut mbc, cycles)
+            }
+            i = i + 1
+        }
+        ok
+    }
+}
+
+test "property_mbc1_bank0_and_ram_disabled_isolation" {
+    let rom = make_rom(0x03, 0x04, 0x03, 0x80000)
+    verify.property(seed: 0x201, trials: 64) { mut t =>
+        let mbc = gb_core.mbc_init(rom.view_of())
+        let mem = gb_core.GbMem.new()
+        let ops = t.uint_span(24, 64)
+        let ok = true
+        let i: u64 = 0
+        while i < ops {
+            let kind = t.pick(9)
+            if kind == 0 {
+                let a = t.uint_span(0, 0x1FFF).to_u16()
+                let v = t.draw<u8>()
+                gb_core.mbc_write_rom(mut mbc, rom.view_of(), a, v)
+            } else if kind == 1 {
+                let a = t.uint_span(0x2000, 0x3FFF).to_u16()
+                let v = t.draw<u8>()
+                gb_core.mbc_write_rom(mut mbc, rom.view_of(), a, v)
+            } else if kind == 2 {
+                let a = t.uint_span(0x4000, 0x5FFF).to_u16()
+                let v = t.draw<u8>()
+                gb_core.mbc_write_rom(mut mbc, rom.view_of(), a, v)
+            } else if kind == 3 {
+                let a = t.uint_span(0x6000, 0x7FFF).to_u16()
+                let v = t.draw<u8>()
+                gb_core.mbc_write_rom(mut mbc, rom.view_of(), a, v)
+            } else if kind == 4 {
+                let a = t.uint_span(0, 0x7FFF).to_u16()
+                let got = gb_core.mbc_read_rom(mbc, rom.view_of(), a)
+                if a < 0x4000 && mbc.banking_mode == 0 {
+                    if got != rom.byte(a.to_u64()) { ok = false }
+                }
+            } else if kind == 5 {
+                let a = t.uint_span(0xA000, 0xBFFF).to_u16()
+                let got = gb_core.mbc_read_sram(mbc, mem, a)
+                if !mbc.ram_enabled && got != 0xFF { ok = false }
+            } else if kind == 6 {
+                let a = t.uint_span(0xA000, 0xBFFF).to_u16()
+                let v = t.draw<u8>()
+                let before = mbc
+                let before_sram = mem.sram
+                gb_core.mbc_write_sram(mut mbc, mut mem, a, v)
+                if !before.ram_enabled {
+                    if !(mbc == before) { ok = false }
+                    if !same_bytes(mem.sram, before_sram) { ok = false }
+                }
+            } else if kind == 7 {
+                let a = t.uint_span(0, 0x7FFF).to_u16()
+                let got = gb_core.mbc_read_rom(mbc, rom.view_of(), a)
+                if a < 0x4000 && mbc.banking_mode == 0 {
+                    if got != rom.byte(a.to_u64()) { ok = false }
+                }
+            } else {
+                let cycles = t.uint_span(0, 5_000_000).to_u32()
+                gb_core.mbc_tick_rtc(mut mbc, cycles)
+            }
+            i = i + 1
+        }
+        ok
+    }
+}
+
+test "property_mbc1m_bank0_and_ram_disabled_isolation" {
+    let rom = make_mbc1m_rom()
+    verify.property(seed: 0x301, trials: 64) { mut t =>
+        let mbc = init_mbc1m(rom.view_of())
+        let mem = gb_core.GbMem.new()
+        let ops = t.uint_span(24, 64)
+        let ok = true
+        let i: u64 = 0
+        while i < ops {
+            let kind = t.pick(9)
+            if kind == 0 {
+                let a = t.uint_span(0, 0x1FFF).to_u16()
+                let v = t.draw<u8>()
+                gb_core.mbc_write_rom(mut mbc, rom.view_of(), a, v)
+            } else if kind == 1 {
+                let a = t.uint_span(0x2000, 0x3FFF).to_u16()
+                let v = t.draw<u8>()
+                gb_core.mbc_write_rom(mut mbc, rom.view_of(), a, v)
+            } else if kind == 2 {
+                let a = t.uint_span(0x4000, 0x5FFF).to_u16()
+                let v = t.draw<u8>()
+                gb_core.mbc_write_rom(mut mbc, rom.view_of(), a, v)
+            } else if kind == 3 {
+                let a = t.uint_span(0x6000, 0x7FFF).to_u16()
+                let v = t.draw<u8>()
+                gb_core.mbc_write_rom(mut mbc, rom.view_of(), a, v)
+            } else if kind == 4 {
+                let a = t.uint_span(0, 0x7FFF).to_u16()
+                let got = gb_core.mbc_read_rom(mbc, rom.view_of(), a)
+                if a < 0x4000 && mbc.banking_mode == 0 {
+                    if got != rom.byte(a.to_u64()) { ok = false }
+                }
+            } else if kind == 5 {
+                let a = t.uint_span(0xA000, 0xBFFF).to_u16()
+                let got = gb_core.mbc_read_sram(mbc, mem, a)
+                if !mbc.ram_enabled && got != 0xFF { ok = false }
+            } else if kind == 6 {
+                let a = t.uint_span(0xA000, 0xBFFF).to_u16()
+                let v = t.draw<u8>()
+                let before = mbc
+                let before_sram = mem.sram
+                gb_core.mbc_write_sram(mut mbc, mut mem, a, v)
+                if !before.ram_enabled {
+                    if !(mbc == before) { ok = false }
+                    if !same_bytes(mem.sram, before_sram) { ok = false }
+                }
+            } else if kind == 7 {
+                let a = t.uint_span(0, 0x7FFF).to_u16()
+                let got = gb_core.mbc_read_rom(mbc, rom.view_of(), a)
+                if a < 0x4000 && mbc.banking_mode == 0 {
+                    if got != rom.byte(a.to_u64()) { ok = false }
+                }
+            } else {
+                let cycles = t.uint_span(0, 5_000_000).to_u32()
+                gb_core.mbc_tick_rtc(mut mbc, cycles)
+            }
+            i = i + 1
+        }
+        ok
+    }
+}
+
+test "property_mbc2_bank0_and_ram_disabled_isolation" {
+    // 64 KiB = 4 banks; the 4-bit register can request banks 4..15, forcing
+    // physical masking so random reads cannot index past the ROM.
+    let rom = make_rom(0x06, 0x01, 0x00, 0x10000)
+    verify.property(seed: 0x401, trials: 64) { mut t =>
+        let mbc = gb_core.mbc_init(rom.view_of())
+        let mem = gb_core.GbMem.new()
+        let ops = t.uint_span(24, 64)
+        let ok = true
+        let i: u64 = 0
+        while i < ops {
+            let kind = t.pick(8)
+            if kind == 0 {
+                let a = t.uint_span(0, 0x3FFF).to_u16()
+                let v = t.draw<u8>()
+                gb_core.mbc_write_rom(mut mbc, rom.view_of(), a, v)
+            } else if kind == 1 {
+                let a = t.uint_span(0x4000, 0x7FFF).to_u16()
+                let v = t.draw<u8>()
+                gb_core.mbc_write_rom(mut mbc, rom.view_of(), a, v)
+            } else if kind == 2 {
+                let a = t.uint_span(0, 0x7FFF).to_u16()
+                let got = gb_core.mbc_read_rom(mbc, rom.view_of(), a)
+                if a < 0x4000 {
+                    if got != rom.byte(a.to_u64()) { ok = false }
+                }
+            } else if kind == 3 {
+                let a = t.uint_span(0xA000, 0xBFFF).to_u16()
+                let got = gb_core.mbc_read_sram(mbc, mem, a)
+                if !mbc.ram_enabled && got != 0xFF { ok = false }
+            } else if kind == 4 {
+                let a = t.uint_span(0xA000, 0xBFFF).to_u16()
+                let v = t.draw<u8>()
+                let before = mbc
+                let before_sram = mem.sram
+                gb_core.mbc_write_sram(mut mbc, mut mem, a, v)
+                if !before.ram_enabled {
+                    if !(mbc == before) { ok = false }
+                    if !same_bytes(mem.sram, before_sram) { ok = false }
+                }
+            } else if kind == 5 {
+                let a = t.uint_span(0xA000, 0xBFFF).to_u16()
+                let v = t.draw<u8>()
+                let before = mbc
+                let before_sram = mem.sram
+                gb_core.mbc_write_sram(mut mbc, mut mem, a, v)
+                if !before.ram_enabled {
+                    if !(mbc == before) { ok = false }
+                    if !same_bytes(mem.sram, before_sram) { ok = false }
+                }
+            } else if kind == 6 {
+                let a = t.uint_span(0, 0x7FFF).to_u16()
+                let _got = gb_core.mbc_read_rom(mbc, rom.view_of(), a)
+            } else {
+                let cycles = t.uint_span(0, 5_000_000).to_u32()
+                gb_core.mbc_tick_rtc(mut mbc, cycles)
+            }
+            i = i + 1
+        }
+        ok
+    }
+}
+
+test "property_mbc3_bank0_ram_disabled_and_rtc_latch_isolation" {
+    let rom = make_rom(0x10, 0x04, 0x03, 0x80000)
+    verify.property(seed: 0x501, trials: 64) { mut t =>
+        let mbc = gb_core.mbc_init(rom.view_of())
+        let mem = gb_core.GbMem.new()
+        let ops = t.uint_span(24, 64)
+        let ok = true
+        let latch_prev: u8 = 0xFF
+        let i: u64 = 0
+        while i < ops {
+            let s0 = mbc.rtc_latched_sec
+            let m0 = mbc.rtc_latched_min
+            let h0 = mbc.rtc_latched_hour
+            let d0 = mbc.rtc_latched_day_lo
+            let x0 = mbc.rtc_latched_day_hi
+            let latch_event = false
+            let kind = t.pick(10)
+            if kind == 0 {
+                let a = t.uint_span(0, 0x1FFF).to_u16()
+                let v = t.draw<u8>()
+                gb_core.mbc_write_rom(mut mbc, rom.view_of(), a, v)
+            } else if kind == 1 {
+                let a = t.uint_span(0x2000, 0x3FFF).to_u16()
+                let v = t.draw<u8>()
+                gb_core.mbc_write_rom(mut mbc, rom.view_of(), a, v)
+            } else if kind == 2 {
+                let a = t.uint_span(0x4000, 0x5FFF).to_u16()
+                let v = t.draw<u8>()
+                gb_core.mbc_write_rom(mut mbc, rom.view_of(), a, v)
+            } else if kind == 3 {
+                let a = t.uint_span(0x6000, 0x7FFF).to_u16()
+                let pick = t.pick(5)
+                let v: u8 = if pick == 0 { 0x00 } else if pick <= 2 { 0x01 } else if pick == 3 { 0x02 } else { 0xFF }
+                if latch_prev == 0x00 && v == 0x01 {
+                    latch_event = true
+                }
+                latch_prev = v
+                gb_core.mbc_write_rom(mut mbc, rom.view_of(), a, v)
+            } else if kind == 4 {
+                let a = t.uint_span(0, 0x7FFF).to_u16()
+                let got = gb_core.mbc_read_rom(mbc, rom.view_of(), a)
+                if a < 0x4000 {
+                    if got != rom.byte(a.to_u64()) { ok = false }
+                }
+            } else if kind == 5 {
+                let a = t.uint_span(0xA000, 0xBFFF).to_u16()
+                let got = gb_core.mbc_read_sram(mbc, mem, a)
+                if !mbc.ram_enabled && got != 0xFF { ok = false }
+            } else if kind == 6 {
+                let a = t.uint_span(0xA000, 0xBFFF).to_u16()
+                let v = t.draw<u8>()
+                let before = mbc
+                let before_sram = mem.sram
+                gb_core.mbc_write_sram(mut mbc, mut mem, a, v)
+                if !before.ram_enabled {
+                    if !(mbc == before) { ok = false }
+                    if !same_bytes(mem.sram, before_sram) { ok = false }
+                }
+            } else if kind == 7 {
+                let a = t.uint_span(0, 0x7FFF).to_u16()
+                let got = gb_core.mbc_read_rom(mbc, rom.view_of(), a)
+                if a < 0x4000 {
+                    if got != rom.byte(a.to_u64()) { ok = false }
+                }
+            } else if kind == 8 {
+                let cycles = t.uint_span(0, 5_000_000).to_u32()
+                gb_core.mbc_tick_rtc(mut mbc, cycles)
+            } else {
+                let a = t.uint_span(0x4000, 0x5FFF).to_u16()
+                let v = t.draw<u8>()
+                gb_core.mbc_write_rom(mut mbc, rom.view_of(), a, v)
+            }
+            if latch_event {
+                if mbc.rtc_latched_sec != mbc.rtc_sec { ok = false }
+                if mbc.rtc_latched_min != mbc.rtc_min { ok = false }
+                if mbc.rtc_latched_hour != mbc.rtc_hour { ok = false }
+                if mbc.rtc_latched_day_lo != mbc.rtc_day_lo { ok = false }
+                if mbc.rtc_latched_day_hi != mbc.rtc_day_hi { ok = false }
+            } else {
+                if mbc.rtc_latched_sec != s0 { ok = false }
+                if mbc.rtc_latched_min != m0 { ok = false }
+                if mbc.rtc_latched_hour != h0 { ok = false }
+                if mbc.rtc_latched_day_lo != d0 { ok = false }
+                if mbc.rtc_latched_day_hi != x0 { ok = false }
+            }
+            i = i + 1
+        }
+        ok
+    }
+}
+
+test "property_mbc5_bank0_and_ram_disabled_isolation" {
+    let rom = make_rom(0x1B, 0x04, 0x03, 0x80000)
+    verify.property(seed: 0x601, trials: 64) { mut t =>
+        let mbc = gb_core.mbc_init(rom.view_of())
+        let mem = gb_core.GbMem.new()
+        let ops = t.uint_span(24, 64)
+        let ok = true
+        let i: u64 = 0
+        while i < ops {
+            let kind = t.pick(9)
+            if kind == 0 {
+                let a = t.uint_span(0, 0x1FFF).to_u16()
+                let v = t.draw<u8>()
+                gb_core.mbc_write_rom(mut mbc, rom.view_of(), a, v)
+            } else if kind == 1 {
+                let a = t.uint_span(0x2000, 0x2FFF).to_u16()
+                let v = t.draw<u8>()
+                gb_core.mbc_write_rom(mut mbc, rom.view_of(), a, v)
+            } else if kind == 2 {
+                let a = t.uint_span(0x3000, 0x3FFF).to_u16()
+                let v = t.draw<u8>()
+                gb_core.mbc_write_rom(mut mbc, rom.view_of(), a, v)
+            } else if kind == 3 {
+                let a = t.uint_span(0x4000, 0x5FFF).to_u16()
+                let v = t.draw<u8>()
+                gb_core.mbc_write_rom(mut mbc, rom.view_of(), a, v)
+            } else if kind == 4 {
+                let a = t.uint_span(0x6000, 0x7FFF).to_u16()
+                let v = t.draw<u8>()
+                gb_core.mbc_write_rom(mut mbc, rom.view_of(), a, v)
+            } else if kind == 5 {
+                let a = t.uint_span(0, 0x7FFF).to_u16()
+                let got = gb_core.mbc_read_rom(mbc, rom.view_of(), a)
+                if a < 0x4000 {
+                    if got != rom.byte(a.to_u64()) { ok = false }
+                }
+            } else if kind == 6 {
+                let a = t.uint_span(0xA000, 0xBFFF).to_u16()
+                let got = gb_core.mbc_read_sram(mbc, mem, a)
+                if !mbc.ram_enabled && got != 0xFF { ok = false }
+            } else if kind == 7 {
+                let a = t.uint_span(0xA000, 0xBFFF).to_u16()
+                let v = t.draw<u8>()
+                let before = mbc
+                let before_sram = mem.sram
+                gb_core.mbc_write_sram(mut mbc, mut mem, a, v)
+                if !before.ram_enabled {
+                    if !(mbc == before) { ok = false }
+                    if !same_bytes(mem.sram, before_sram) { ok = false }
+                }
+            } else {
+                let cycles = t.uint_span(0, 5_000_000).to_u32()
+                gb_core.mbc_tick_rtc(mut mbc, cycles)
+            }
+            i = i + 1
+        }
+        ok
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hardware conformance tests. These encode real mapper behaviour from the
+// board hw_traps and Pan Docs, so they are expected RED against the stubbed
+// core/mbc.blood and turn GREEN when the MBC implementation lands.
+// ---------------------------------------------------------------------------
+
+@tag("hardware")
+test "hardware_rom_only_ignores_mapper_writes_and_has_no_ram" {
+    let rom = make_rom(0x00, 0x00, 0x00, 0x8000)
+    let mbc = gb_core.mbc_init(rom.view_of())
+    let mem = gb_core.GbMem.new()
+    assert mbc.mbc_type == gb_core.MBC_ROM_ONLY
+    assert !mbc.has_ram
+    assert mbc.ram_bank_count == 0
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x0000, 0x0A)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x2000, 0x05)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x4000, 0x03)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x6000, 0x01)
+    check_rom_byte(rom.view_of(), mbc, 0x0000, bank_lo(0))
+    check_rom_byte(rom.view_of(), mbc, 0x0001, bank_hi(0))
+    check_rom_byte(rom.view_of(), mbc, 0x3FFF, bank_lo(0))
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(1))
+    check_rom_byte(rom.view_of(), mbc, 0x4001, bank_hi(1))
+    check_rom_byte(rom.view_of(), mbc, 0x7FFF, bank_lo(1))
+    check_sram_byte(mem, mbc, 0xA000, 0xFF)
+    gb_core.mbc_write_sram(mut mbc, mut mem, 0xA000, 0x55)
+    check_sram_byte(mem, mbc, 0xA000, 0xFF)
+}
+
+@tag("hardware")
+test "hardware_mbc1_bank_register_five_bit_zero_translation" {
+    // 128 KiB = 8 banks, so the five-bit register's upper bits are physically
+    // masked. Translation checks the full five-bit value BEFORE masking.
+    let rom = make_rom(0x03, 0x02, 0x02, 0x20000)
+    let mbc = gb_core.mbc_init(rom.view_of())
+    assert mbc.mbc_type == gb_core.MBC_MBC1
+    assert mbc.rom_bank_count == 8
+    assert mbc.has_ram
+    // Power-up low register is 0, treated as bank 1.
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(1))
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x2000, 0x00)
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(1))
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x2000, 0x05)
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(5))
+    check_rom_byte(rom.view_of(), mbc, 0x7FFF, bank_lo(5))
+    // Higher bits discarded: 0xE5 -> 0x05, 0xFF -> 0x1F -> physical 7.
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x2000, 0xE5)
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(5))
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x2000, 0xFF)
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(7))
+    // 0x10 is non-zero at five bits, so no 0->1 translation; mask 3 bits = 0.
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x2000, 0x10)
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(0))
+    // 0x08 is non-zero, mask 3 bits = 0 too.
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x2000, 0x08)
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(0))
+    // 0x11 masks to 1, no translation.
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x2000, 0x11)
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(1))
+}
+
+@tag("hardware")
+test "hardware_mbc1_mode_switches_ram_bank_and_enable" {
+    // 512 KiB + 32 KiB RAM: the 2-bit register drives RAM banking, not ROM.
+    let rom = make_rom(0x03, 0x04, 0x03, 0x80000)
+    let mbc = gb_core.mbc_init(rom.view_of())
+    let mem = gb_core.GbMem.new()
+    assert mbc.mbc_type == gb_core.MBC_MBC1
+    assert mbc.rom_bank_count == 32
+    assert mbc.ram_bank_count == 4
+    assert mbc.has_ram
+    // RAM disabled by default: reads 0xFF, writes ignored.
+    check_sram_byte(mem, mbc, 0xA010, 0xFF)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x0000, 0x0A)
+    // Mode 0 locks RAM to bank 0 even with hi register set.
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x4000, 0x02)
+    gb_core.mbc_write_sram(mut mbc, mut mem, 0xA010, 0x11)
+    // Mode 1 lets the hi register select RAM bank 0..3.
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x6000, 0x01)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x4000, 0x02)
+    gb_core.mbc_write_sram(mut mbc, mut mem, 0xA010, 0x22)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x4000, 0x03)
+    gb_core.mbc_write_sram(mut mbc, mut mem, 0xA010, 0x33)
+    check_sram_byte(mem, mbc, 0xA010, 0x33)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x4000, 0x02)
+    check_sram_byte(mem, mbc, 0xA010, 0x22)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x4000, 0x00)
+    check_sram_byte(mem, mbc, 0xA010, 0x11)
+    // Mode 1 also keeps ROM0 at bank 0 on a 512 KiB MBC1 (hi not wired to ROM).
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x4000, 0x02)
+    check_rom_byte(rom.view_of(), mbc, 0x0000, bank_lo(0))
+    // Mode 0 locks RAM back to bank 0 even while hi=2.
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x6000, 0x00)
+    check_sram_byte(mem, mbc, 0xA010, 0x11)
+    // Disable drops reads and writes; enable checks low nibble == 0xA.
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x0000, 0x00)
+    check_sram_byte(mem, mbc, 0xA010, 0xFF)
+    gb_core.mbc_write_sram(mut mbc, mut mem, 0xA010, 0x99)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x0000, 0xFA)
+    check_sram_byte(mem, mbc, 0xA010, 0x11)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x0000, 0x0B)
+    check_sram_byte(mem, mbc, 0xA010, 0xFF)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x0000, 0x0A)
+    check_sram_byte(mem, mbc, 0xA010, 0x11)
+}
+
+@tag("hardware")
+test "hardware_mbc1_large_rom_upper_bits_and_mode1_bank20" {
+    // 2 MiB = 128 banks. hi=1..3 extends ROMX in both modes and remaps ROM0
+    // in mode 1, exposing banks 0x20/0x40/0x60 only through 0000-3FFF.
+    let rom = make_rom(0x03, 0x06, 0x02, 0x200000)
+    let mbc = gb_core.mbc_init(rom.view_of())
+    assert mbc.mbc_type == gb_core.MBC_MBC1
+    assert mbc.rom_bank_count == 128
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x6000, 0x00)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x4000, 0x01)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x2000, 0x01)
+    check_rom_byte(rom.view_of(), mbc, 0x0000, bank_lo(0))
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(0x21))
+    check_rom_byte(rom.view_of(), mbc, 0x4001, bank_hi(0x21))
+    // low=0 translates to 1 before combining with hi, so bank 0x20 is not
+    // reachable in ROMX.
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x2000, 0x00)
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(0x21))
+    // Mode 1 exposes bank 0x20 at 0000-3FFF.
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x6000, 0x01)
+    check_rom_byte(rom.view_of(), mbc, 0x0000, bank_lo(0x20))
+    check_rom_byte(rom.view_of(), mbc, 0x0001, bank_hi(0x20))
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x4000, 0x02)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x2000, 0x02)
+    check_rom_byte(rom.view_of(), mbc, 0x0000, bank_lo(0x40))
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(0x42))
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x4000, 0x03)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x2000, 0x1F)
+    check_rom_byte(rom.view_of(), mbc, 0x0000, bank_lo(0x60))
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(0x7F))
+    // Mode 0 locks ROM0 back to bank 0; ROMX retains hi=3, low=0x1F.
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x6000, 0x00)
+    check_rom_byte(rom.view_of(), mbc, 0x0000, bank_lo(0))
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(0x7F))
+}
+
+@tag("hardware")
+test "hardware_mbc1m_detects_bank10_header" {
+    // Pan Docs: MBC1M carts are identified by a Nintendo copyright header in
+    // bank $10 (mooneye multicart_rom_8Mb.gb has type 0x01 / 1 MiB / no RAM).
+    let rom = make_mbc1m_detection_rom()
+    let mbc = gb_core.mbc_init(rom.view_of())
+    assert mbc.mbc_type == gb_core.MBC_MBC1
+    assert mbc.is_mbc1m
+    assert mbc.rom_bank_count == 64
+}
+
+@tag("hardware")
+test "hardware_mbc1m_four_bit_banking_and_ram_enable" {
+    let rom = make_mbc1m_rom()
+    let mbc = init_mbc1m(rom.view_of())
+    let mem = gb_core.GbMem.new()
+    assert mbc.mbc_type == gb_core.MBC_MBC1
+    assert mbc.rom_bank_count == 64
+    assert mbc.has_ram
+    // Full five-bit zero test happens before masking low to four bits.
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x2000, 0x00)
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(1))
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x2000, 0x0F)
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(15))
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x2000, 0x1F)
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(15))
+    // 0x10 is non-zero at five bits (no translation), then bit 4 is ignored
+    // for banking -> bank 0 in ROMX.
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x2000, 0x10)
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(0))
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x2000, 0x11)
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(1))
+    // hi register drives bank bits 4-5.
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x6000, 0x00)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x4000, 0x01)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x2000, 0x01)
+    check_rom_byte(rom.view_of(), mbc, 0x0000, bank_lo(0))
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(0x11))
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x6000, 0x01)
+    check_rom_byte(rom.view_of(), mbc, 0x0000, bank_lo(0x10))
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x4000, 0x02)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x2000, 0x02)
+    check_rom_byte(rom.view_of(), mbc, 0x0000, bank_lo(0x20))
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(0x22))
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x4000, 0x03)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x2000, 0x0F)
+    check_rom_byte(rom.view_of(), mbc, 0x0000, bank_lo(0x30))
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(0x3F))
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x6000, 0x00)
+    check_rom_byte(rom.view_of(), mbc, 0x0000, bank_lo(0))
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(0x3F))
+    // RAM enable/disable isolation on MBC1M.
+    check_sram_byte(mem, mbc, 0xA000, 0xFF)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x0000, 0x0A)
+    gb_core.mbc_write_sram(mut mbc, mut mem, 0xA000, 0x5A)
+    check_sram_byte(mem, mbc, 0xA000, 0x5A)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x0000, 0x00)
+    check_sram_byte(mem, mbc, 0xA000, 0xFF)
+    gb_core.mbc_write_sram(mut mbc, mut mem, 0xA000, 0xA5)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x0000, 0x0A)
+    check_sram_byte(mem, mbc, 0xA000, 0x5A)
+}
+
+@tag("hardware")
+test "hardware_mbc2_register_decode_nibble_ram_mirror" {
+    let rom = make_rom(0x06, 0x03, 0x00, 0x40000)
+    let mbc = gb_core.mbc_init(rom.view_of())
+    let mem = gb_core.GbMem.new()
+    assert mbc.mbc_type == gb_core.MBC_MBC2
+    assert mbc.rom_bank_count == 16
+    // Disabled by default; writes while disabled are ignored.
+    check_sram_byte(mem, mbc, 0xA000, 0xFF)
+    gb_core.mbc_write_sram(mut mbc, mut mem, 0xA000, 0x05)
+    // A8=0 enables RAM when low nibble is A. A8=1 at 0x0100 sets ROM bank.
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x0100, 0x05)
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(5))
+    check_sram_byte(mem, mbc, 0xA000, 0xFF)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x0000, 0x0A)
+    check_sram_byte(mem, mbc, 0xA000, 0xF0)
+    // Low nibble stored; upper nibble convention F0|value.
+    gb_core.mbc_write_sram(mut mbc, mut mem, 0xA000, 0x0F)
+    check_sram_byte(mem, mbc, 0xA000, 0xFF)
+    gb_core.mbc_write_sram(mut mbc, mut mem, 0xA0FF, 0x05)
+    check_sram_byte(mem, mbc, 0xA0FF, 0xF5)
+    // 9-bit mirroring across A000-BFFF.
+    check_sram_byte(mem, mbc, 0xA2FF, 0xF5)
+    check_sram_byte(mem, mbc, 0xA1FF, 0xF0)
+    gb_core.mbc_write_sram(mut mbc, mut mem, 0xA123, 0x03)
+    check_sram_byte(mem, mbc, 0xA123, 0xF3)
+    check_sram_byte(mem, mbc, 0xA323, 0xF3)
+    check_sram_byte(mem, mbc, 0xAF23, 0xF3)
+    check_sram_byte(mem, mbc, 0xA200, 0xFF)
+    // A8=0 write 0x00 disables RAM without changing ROM bank.
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x0200, 0x00)
+    check_sram_byte(mem, mbc, 0xA000, 0xFF)
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(5))
+    // A8=1 write 0x0A sets ROM bank 10 and must not enable RAM.
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x0300, 0x0A)
+    check_sram_byte(mem, mbc, 0xA000, 0xFF)
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(10))
+    // Low nibble 0 translates to bank 1; higher bits discarded.
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x2100, 0x00)
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(1))
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x2100, 0x10)
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(1))
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x2100, 0x1F)
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(15))
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x0000, 0x0A)
+    check_sram_byte(mem, mbc, 0xA000, 0xFF)
+    check_rom_byte(rom.view_of(), mbc, 0x0000, bank_lo(0))
+}
+
+@tag("hardware")
+test "hardware_mbc3_rom_bank_ram_bank_and_enable" {
+    // 2 MiB = 128 banks to exercise all seven ROM bank bits; 32 KiB RAM.
+    let rom = make_rom(0x10, 0x06, 0x03, 0x200000)
+    let mbc = gb_core.mbc_init(rom.view_of())
+    let mem = gb_core.GbMem.new()
+    assert mbc.mbc_type == gb_core.MBC_MBC3
+    assert mbc.rom_bank_count == 128
+    assert mbc.ram_bank_count == 4
+    assert mbc.has_ram
+    assert mbc.has_rtc
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x2000, 0x05)
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(5))
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x2000, 0x40)
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(0x40))
+    check_rom_byte(rom.view_of(), mbc, 0x4001, bank_hi(0x40))
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x2000, 0x7F)
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(0x7F))
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x2000, 0xFF)
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(0x7F))
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x2000, 0x00)
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(1))
+    check_rom_byte(rom.view_of(), mbc, 0x0000, bank_lo(0))
+    // RAM disabled by default; RTC select is also gated by RAM enable.
+    check_sram_byte(mem, mbc, 0xA000, 0xFF)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x4000, 0x08)
+    check_sram_byte(mem, mbc, 0xA000, 0xFF)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x0000, 0x0A)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x4000, 0x00)
+    gb_core.mbc_write_sram(mut mbc, mut mem, 0xA010, 0x55)
+    check_sram_byte(mem, mbc, 0xA010, 0x55)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x4000, 0x01)
+    gb_core.mbc_write_sram(mut mbc, mut mem, 0xA010, 0x66)
+    check_sram_byte(mem, mbc, 0xA010, 0x66)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x4000, 0x00)
+    check_sram_byte(mem, mbc, 0xA010, 0x55)
+    // Disable hides existing RAM and ignores writes.
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x0000, 0x00)
+    check_sram_byte(mem, mbc, 0xA010, 0xFF)
+    gb_core.mbc_write_sram(mut mbc, mut mem, 0xA010, 0x77)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x0000, 0x0A)
+    check_sram_byte(mem, mbc, 0xA010, 0x55)
+}
+
+@tag("hardware")
+test "hardware_mbc3_rtc_latch_freeze_and_halt" {
+    let rom = make_rom(0x10, 0x06, 0x03, 0x200000)
+    let mbc = gb_core.mbc_init(rom.view_of())
+    let mem = gb_core.GbMem.new()
+    assert mbc.mbc_type == gb_core.MBC_MBC3
+    assert mbc.has_rtc
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x0000, 0x0A)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x4000, 0x08)
+    // Latch initial time 0.
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x6000, 0x00)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x6000, 0x01)
+    check_sram_byte(mem, mbc, 0xA000, 0)
+    // One second advances live time but not the latched registers.
+    gb_core.mbc_tick_rtc(mut mbc, 4_194_304)
+    check_sram_byte(mem, mbc, 0xA000, 0)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x6000, 0x00)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x6000, 0x01)
+    check_sram_byte(mem, mbc, 0xA000, 1)
+    // Tick between the two latch writes to distinguish the triggering edge.
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x6000, 0x00)
+    gb_core.mbc_tick_rtc(mut mbc, 4_194_304)
+    check_sram_byte(mem, mbc, 0xA000, 1)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x6000, 0x01)
+    check_sram_byte(mem, mbc, 0xA000, 2)
+    // Accessible at any address in A000-BFFF, and all registers mux.
+    check_sram_byte(mem, mbc, 0xBFFF, 2)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x4000, 0x09)
+    check_sram_byte(mem, mbc, 0xA000, 0)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x4000, 0x0A)
+    check_sram_byte(mem, mbc, 0xA000, 0)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x4000, 0x0B)
+    check_sram_byte(mem, mbc, 0xA000, 0)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x4000, 0x0C)
+    check_sram_byte(mem, mbc, 0xA000, 0)
+    // Only an exact 00->01 sequence latches: advance live to 3 and try
+    // 02->01 and lone 01 first.
+    gb_core.mbc_tick_rtc(mut mbc, 4_194_304)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x6000, 0x02)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x6000, 0x01)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x4000, 0x08)
+    check_sram_byte(mem, mbc, 0xA000, 2)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x6000, 0x01)
+    check_sram_byte(mem, mbc, 0xA000, 2)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x6000, 0x00)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x6000, 0x01)
+    check_sram_byte(mem, mbc, 0xA000, 3)
+    // Halt stops the clock: set DH.6 then tick four seconds.
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x4000, 0x0C)
+    gb_core.mbc_write_sram(mut mbc, mut mem, 0xA000, 0x40)
+    gb_core.mbc_tick_rtc(mut mbc, 16_777_216)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x6000, 0x00)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x6000, 0x01)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x4000, 0x08)
+    check_sram_byte(mem, mbc, 0xA000, 3)
+}
+
+@tag("hardware")
+test "hardware_mbc5_bank_zero_and_nine_bit_banking" {
+    // 8 MiB = 512 banks, 128 KiB RAM = 16 banks.
+    let rom = make_rom(0x1B, 0x08, 0x04, 0x800000)
+    let mbc = gb_core.mbc_init(rom.view_of())
+    let mem = gb_core.GbMem.new()
+    assert mbc.mbc_type == gb_core.MBC_MBC5
+    assert mbc.rom_bank_count == 512
+    assert mbc.ram_bank_count == 16
+    assert mbc.has_ram
+    // MBC5 bank 0 at 4000-7FFF is real bank 0, not bank 1.
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x3000, 0x00)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x2000, 0x00)
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(0))
+    check_rom_byte(rom.view_of(), mbc, 0x4001, bank_hi(0))
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x2000, 0x05)
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(5))
+    // Ninth bit extends the bank number to 0x100..0x1FF.
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x3000, 0x01)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x2000, 0x00)
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(0x100))
+    check_rom_byte(rom.view_of(), mbc, 0x4001, bank_hi(0x100))
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x2000, 0x2A)
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(0x12A))
+    check_rom_byte(rom.view_of(), mbc, 0x4001, bank_hi(0x12A))
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x2000, 0xFF)
+    check_rom_byte(rom.view_of(), mbc, 0x4000, bank_lo(0x1FF))
+    check_rom_byte(rom.view_of(), mbc, 0x4001, bank_hi(0x1FF))
+    // ROM0 stays bank 0 regardless of ROM bank register.
+    check_rom_byte(rom.view_of(), mbc, 0x0000, bank_lo(0))
+    check_rom_byte(rom.view_of(), mbc, 0x0001, bank_hi(0))
+    // RAM 16 banks and low-nibble enable.
+    check_sram_byte(mem, mbc, 0xA010, 0xFF)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x0000, 0x0A)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x4000, 0x00)
+    gb_core.mbc_write_sram(mut mbc, mut mem, 0xA010, 0x10)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x4000, 0x07)
+    gb_core.mbc_write_sram(mut mbc, mut mem, 0xA010, 0x71)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x4000, 0x0F)
+    gb_core.mbc_write_sram(mut mbc, mut mem, 0xA010, 0xF1)
+    check_sram_byte(mem, mbc, 0xA010, 0xF1)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x4000, 0x07)
+    check_sram_byte(mem, mbc, 0xA010, 0x71)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x4000, 0x00)
+    check_sram_byte(mem, mbc, 0xA010, 0x10)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x0000, 0x00)
+    check_sram_byte(mem, mbc, 0xA010, 0xFF)
+    gb_core.mbc_write_sram(mut mbc, mut mem, 0xA010, 0x99)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x0000, 0xFA)
+    check_sram_byte(mem, mbc, 0xA010, 0x10)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x0000, 0x0B)
+    check_sram_byte(mem, mbc, 0xA010, 0xFF)
+}
+
+@tag("hardware")
+test "hardware_mbc5_rumble_bit_is_not_ram_bank" {
+    // 64 KiB RAM = 8 banks; bit 3 drives the motor and must not select bank 8.
+    let rom = make_rom(0x1D, 0x04, 0x05, 0x80000)
+    let mbc = gb_core.mbc_init(rom.view_of())
+    let mem = gb_core.GbMem.new()
+    assert mbc.mbc_type == gb_core.MBC_MBC5
+    assert mbc.has_rumble
+    assert mbc.ram_bank_count == 8
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x0000, 0x0A)
+    // Bit 3 is the rumble motor; RAM bank uses low 3 bits on this cart.
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x4000, 0x08)
+    assert mbc.rumble_on
+    gb_core.mbc_write_sram(mut mbc, mut mem, 0xA010, 0x10)
+    // 0x08 with motor on still aliases RAM bank 0.
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x4000, 0x00)
+    assert !mbc.rumble_on
+    check_sram_byte(mem, mbc, 0xA010, 0x10)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x4000, 0x0F)
+    assert mbc.rumble_on
+    gb_core.mbc_write_sram(mut mbc, mut mem, 0xA010, 0x77)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x4000, 0x07)
+    assert !mbc.rumble_on
+    check_sram_byte(mem, mbc, 0xA010, 0x77)
+    gb_core.mbc_write_rom(mut mbc, rom.view_of(), 0x4000, 0x00)
+    assert !mbc.rumble_on
+    check_sram_byte(mem, mbc, 0xA010, 0x10)
+}

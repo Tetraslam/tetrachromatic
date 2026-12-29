@@ -1,0 +1,791 @@
+/// Standalone formal model and Tape properties for the Game Boy / Game Boy Color timer
+/// (research/hw_traps timer traps 8..11).
+///
+/// The machine is modelled at CPU M-cycle boundaries with the four internal T-cycles expanded
+/// inside every action.  The counter is the hardware system counter quotient modulo a power of
+/// two that preserves every TAC tap (bits 9, 3, 5, 7) and M-cycle alignment.  Each action is one
+/// M-cycle: four timer T-ticks happen first, then that M-cycle's CPU bus write (if any) is
+/// applied.  That ordering reproduces the Pan Docs cycle-A (overflow) and cycle-B (reload)
+/// windows:
+/// - overflow during cycle A leaves TIMA=$00 and a 4-T reload countdown;
+/// - a TIMA write in cycle A cancels the pending reload and the new IF.2 request;
+/// - a TIMA write in cycle B is overwritten by the reload;
+/// - a TMA write in cycle B changes both TMA and TIMA;
+/// - DIV and TAC writes never cancel the pending reload, but DIV/TAC writes can emit a falling
+///   edge tick themselves.
+///
+/// Two hardware behaviours are intentionally selected where silicon is revision-dependent:
+/// DMG TAC writes compare old/new enabled mux (so 1 -> 0 including disable ticks), while CGB TAC
+/// writes only tick when both old and new clocks are enabled (disable alone does not tick; the
+/// rare simultaneous enable+source-change quirk is modelled as no tick, matching the common CGB
+/// behaviour noted in the trap sheet).
+namespace gb_verify
+
+/// One M-cycle boundary snapshot of the timer.
+/// `tac` stores only the implemented low three bits; reads return `0xF8 | tac`.
+/// `pending` is the number of T-cycles until the reload/IF.2 event (0..=4); while it is nonzero
+/// TIMA is forced to $00.
+@derive(Copy, Eq, Hash)
+pub struct TimerNode {
+    pub counter: u16,
+    pub tima: u8,
+    pub tma: u8,
+    pub tac: u8,
+    pub pending: u8,
+    pub irq: bool,
+}
+
+/// One CPU M-cycle action. Every action advances the timer by one M-cycle (four T-ticks at normal
+/// speed), then applies the bus write for that cycle.
+@derive(Copy, Eq, Hash)
+pub enum TimerAct {
+    /// Plain M-cycle with no timer register write.
+    Tick,
+    /// Write FF04 (DIV): zero the whole system counter; detect a timer falling edge.
+    WriteDiv,
+    /// Write FF07 (TAC): low two bits select the counter bit, bit 2 enables the timer.
+    WriteTac { val: u8 },
+    /// Write FF05 (TIMA): cancels a cycle-A pending reload, loses in cycle B.
+    WriteTima { val: u8 },
+    /// Write FF06 (TMA): cycle-B reload copies this value into TIMA too.
+    WriteTma { val: u8 },
+    /// Abstract software clear of IF.2 so previously-set-IF states stay reachable.
+    ClearIrq,
+}
+
+/// Model configuration fixing the hardware revision, counter quotient, TAC action domain, and which
+/// write actions are enabled for an exhaustive exploration.
+@derive(Copy)
+pub struct TimerModel {
+    pub hw: u8,
+    pub counter_mask: u16,
+    pub fixed_tac: u8,
+    pub allow_tac_writes: bool,
+    pub tac_domain: u8,
+    pub allow_tima_writes: bool,
+    pub allow_tma_writes: bool,
+    pub allow_clear_irq: bool,
+    pub init_tma: u8,
+}
+
+/// Allowed TIMA write values in the exhaustive model (the Tape property draws arbitrary bytes).
+priv const TIMA_WRITE_0: u8 = 0x00u8
+priv const TIMA_WRITE_1: u8 = 0x01u8
+priv const TIMA_WRITE_FE: u8 = 0xFEu8
+priv const TIMA_WRITE_FF: u8 = 0xFFu8
+
+/// Allowed TMA write values in the exhaustive model.
+priv const TMA_WRITE_0: u8 = 0x00u8
+priv const TMA_WRITE_80: u8 = 0x80u8
+priv const TMA_WRITE_FF: u8 = 0xFFu8
+
+pub const ADDR_DIV: u16 = 0xFF04u16
+pub const ADDR_TIMA: u16 = 0xFF05u16
+pub const ADDR_TMA: u16 = 0xFF06u16
+pub const ADDR_TAC: u16 = 0xFF07u16
+
+/// TAC clock-select bit position in the internal system counter: 00->bit9, 01->bit3, 10->bit5,
+/// 11->bit7.
+priv fn tac_tap(sel: u8) -> u8 {
+    match (sel & 3u8) {
+        0u8 => 9u8,
+        1u8 => 3u8,
+        2u8 => 5u8,
+        _ => 7u8,
+    }
+}
+
+/// The selected internal counter bit for TAC's clock select.
+priv fn selected_bit(counter: u16, tac: u8) -> bool {
+    let pos: u8 = tac_tap(tac)
+    ((counter >> pos) & 1u16) != 0u16
+}
+
+/// Output of the TAC enable AND clock-select mux.
+priv fn timer_mux(counter: u16, tac: u8) -> bool {
+    (tac & 4u8) != 0u8 && selected_bit(counter, tac)
+}
+
+/// Stored TAC is always only its low three implemented bits.
+priv fn tac_low(val: u8) -> u8 {
+    val & 7u8
+}
+
+/// Externally visible FF07 read value: upper bits read as 1.
+priv fn timer_tac_read(node: TimerNode) -> u8 {
+    0xF8u8 | tac_low(node.tac)
+}
+
+/// Read a timer register the way the bus sees it.
+priv fn timer_node_read(node: TimerNode, addr: u16) -> u8 {
+    match (addr) {
+        ADDR_DIV => (node.counter >> 8).to_u8(),
+        ADDR_TIMA => node.tima,
+        ADDR_TMA => node.tma,
+        ADDR_TAC => timer_tac_read(node),
+        _ => 0xFFu8,
+    }
+}
+
+/// Increment TIMA on a timer tick edge; FF -> 00 starts the 4-T reload countdown; IF.2 is unchanged until reload.
+priv fn timer_increment_tima(mut node: TimerNode) {
+    if node.tima == 0xFFu8 {
+        node.tima = 0x00u8
+        node.pending = 4u8
+    } else {
+        node.tima = node.tima.wrapping_add(1u8)
+    }
+}
+
+/// Whether the four T-ticks of one normal-speed M-cycle contain a falling edge for `tac`.
+priv fn tick_falls_in_m(counter: u16, tac: u8) -> bool {
+    let found: bool = false
+    let c: u16 = counter
+    for _i: u8 in 0..4u8 {
+        let n: u16 = c.wrapping_add(1u16)
+        if timer_mux(c, tac) && !timer_mux(n, tac) { found = true }
+        c = n
+    }
+    found
+}
+
+/// One timer T-cycle: decrement an already pending reload first (so overflow at T0 sets pending=4
+/// and the fourth following T reloads), then advance the system counter and detect a falling edge
+/// of the TAC mux. While a reload is pending TIMA stays 00.
+priv fn timer_tick_t(mut node: TimerNode, m: TimerModel, mut reloaded: bool) -> bool {
+    if node.pending > 0u8 {
+        node.pending = node.pending.wrapping_sub(1u8)
+        if node.pending == 0u8 {
+            node.tima = node.tma
+            node.irq = true
+            reloaded = true
+        }
+    }
+    let old_counter: u16 = node.counter
+    let new_counter: u16 = old_counter.wrapping_add(1u16) & m.counter_mask
+    let old_mux: bool = timer_mux(old_counter, node.tac)
+    let new_mux: bool = timer_mux(new_counter, node.tac)
+    node.counter = new_counter
+    if old_mux && !new_mux && node.pending == 0u8 {
+        timer_increment_tima(mut node)
+    }
+    reloaded
+}
+
+/// Apply one complete M-cycle action: four T-ticks, then the cycle's bus write (if any).
+priv fn timer_apply(m: TimerModel, start: TimerNode, a: TimerAct) -> TimerNode {
+    let node: TimerNode = start
+    // Double speed changes dots per M-cycle, never CPU T-cycles per M-cycle.
+    let ticks: u8 = 4
+    let reloaded: bool = false
+    for _i: u8 in 0..ticks {
+        reloaded = timer_tick_t(mut node, m, mut reloaded)
+    }
+    match (a) {
+        TimerAct.Tick => (),
+        TimerAct.ClearIrq => {
+            node.irq = false
+        },
+        TimerAct.WriteTima { val } => {
+            if reloaded {
+                // Cycle B: the reload wins for the whole M-cycle; the CPU write is overwritten.
+            } else if node.pending > 0u8 {
+                // Cycle A: writing TIMA acts as if the overflow had not happened: cancel reload
+                // and the new IF.2 request, but leave any previously set IF.2 alone.
+                node.pending = 0u8
+                node.tima = val
+            } else {
+                // A manual write never schedules an overflow by itself.
+                node.tima = val
+            }
+        },
+        TimerAct.WriteTma { val } => {
+            if reloaded {
+                // Cycle B: TMA and TIMA update together while the load signal is active.
+                node.tma = val
+                node.tima = val
+            } else {
+                node.tma = val
+            }
+        },
+        TimerAct.WriteDiv => {
+            let old_mux: bool = timer_mux(node.counter, node.tac)
+            node.counter = 0u16
+            if old_mux && node.pending == 0u8 {
+                timer_increment_tima(mut node)
+            }
+        },
+        TimerAct.WriteTac { val } => {
+            let old_tac: u8 = node.tac
+            let old_counter: u16 = node.counter
+            let new_tac: u8 = tac_low(val)
+            let old_enabled: bool = (old_tac & 4u8) != 0u8
+            let new_enabled: bool = (new_tac & 4u8) != 0u8
+            let old_bit: bool = selected_bit(old_counter, old_tac)
+            let new_bit: bool = selected_bit(old_counter, new_tac)
+            let fall: bool = if m.hw == gb_core.MODEL_DMG {
+                // DMG compares old and new enabled mux: disabling at bit 1 still ticks once.
+                old_enabled && old_bit && !(new_enabled && new_bit)
+            } else {
+                // CGB only ticks on an enabled high -> low frequency switch; disable alone does
+                // not tick and old-disabled enable changes do not tick in this model.
+                old_enabled && new_enabled && old_bit && !new_bit
+            }
+            node.tac = new_tac
+            if fall && node.pending == 0u8 {
+                timer_increment_tima(mut node)
+            }
+        },
+    }
+    node
+}
+
+/// Whether the action is part of a model's finite action alphabet.
+priv fn timer_action_legal(m: TimerModel, a: TimerAct) -> bool {
+    match (a) {
+        TimerAct.Tick | TimerAct.WriteDiv => true,
+        TimerAct.WriteTac { val } => {
+            m.allow_tac_writes && val < 8u8 && ((m.tac_domain >> val) & 1u8) != 0u8
+        },
+        TimerAct.WriteTima { val } => {
+            m.allow_tima_writes
+                && (val == TIMA_WRITE_0 || val == TIMA_WRITE_1 || val == TIMA_WRITE_FE || val == TIMA_WRITE_FF)
+        },
+        TimerAct.WriteTma { val } => {
+            m.allow_tma_writes && (val == TMA_WRITE_0 || val == TMA_WRITE_80 || val == TMA_WRITE_FF)
+        },
+        TimerAct.ClearIrq => m.allow_clear_irq,
+    }
+}
+
+/// Safety invariants checked at every explored state.
+priv fn timer_check(m: TimerModel, node: TimerNode, mut broken: Vec<verify.FailureId>) {
+    // Audit outgoing edges independently of the per-T mux implementation.
+    // Each explored counter is 4T-aligned, so a fall can only be on tick four.
+    let periods: [u16; 4] = [1024, 16, 64, 256]
+    let period = periods[(node.tac & 3).to_u64()]
+    let fall = (node.tac & 4) != 0 && node.counter % period == period - 4
+    let base = if node.pending != 0 { node.tma } else { node.tima }
+    let overflow = fall && base == 255
+    let tick = timer_apply(m, node, .Tick)
+    let want = if fall { base.wrapping_add(1) } else { base }
+    if tick.tima != want || tick.irq != (node.irq || node.pending != 0) || tick.pending != (if overflow { 4u8 } else { 0u8 }) {
+        broken.push(verify.FailureId.invariant("tick", .Custom("edge-or-reload-mismatch")))
+    }
+    if timer_apply(m, node, .WriteDiv).counter != 0 {
+        broken.push(verify.FailureId.invariant("div", .Custom("reset-missed")))
+    }
+    if m.allow_tima_writes {
+        let write = timer_apply(m, node, .WriteTima { val: 0 })
+        if write.irq != (node.irq || node.pending != 0) || (node.pending == 0 && (write.tima != 0 || write.pending != 0)) || (node.pending != 0 && write.tima != tick.tima) {
+            broken.push(verify.FailureId.invariant("tima", .Custom("write-cancellation-or-irq")))
+        }
+    }
+    if m.allow_tma_writes && node.pending != 0 {
+        let write = timer_apply(m, node, .WriteTma { val: 0x80 })
+        if write.tima != 0x80 || write.tma != 0x80 || !write.irq {
+            broken.push(verify.FailureId.invariant("tma", .Custom("reload-override-missed")))
+        }
+    }
+    if node.counter > m.counter_mask {
+        broken.push(verify.FailureId.invariant("div", .Custom("counter-outside-quotient")))
+    }
+    if (node.counter & 3u16) != 0u16 {
+        broken.push(verify.FailureId.invariant("div", .Custom("m-cycle-unaligned")))
+    }
+    if (node.tac & 0xF8u8) != 0u8 {
+        broken.push(verify.FailureId.invariant("tac", .Custom("upper-bits-not-ignored")))
+    }
+    if node.pending > 4u8 {
+        broken.push(verify.FailureId.invariant("tima", .Custom("reload-delay-exceeds-4t")))
+    }
+    if node.pending > 0u8 && node.tima != 0u8 {
+        broken.push(verify.FailureId.invariant("tima", .Custom("pending-not-zero")))
+    }
+    if !m.allow_tma_writes && node.tma != m.init_tma {
+        broken.push(verify.FailureId.invariant("tma", .Custom("fixed-tma-changed")))
+    }
+    if !m.allow_tac_writes && node.tac != m.fixed_tac {
+        broken.push(verify.FailureId.invariant("tac", .Custom("fixed-tac-changed")))
+    }
+}
+
+impl verify.Named<TimerAct> for TimerModel {
+    fn action_name(_m: Self, a: TimerAct) -> str {
+        match (a) {
+            TimerAct.Tick => "tick",
+            TimerAct.WriteDiv => "div",
+            TimerAct.WriteTac { val } => "tac ${val}",
+            TimerAct.WriteTima { val } => "tima ${val}",
+            TimerAct.WriteTma { val } => "tma ${val}",
+            TimerAct.ClearIrq => "if2",
+        }
+    }
+}
+
+impl verify.Model<TimerNode, TimerAct> for TimerModel {
+    fn init(m: Self, mut out: Vec<TimerNode>) {
+        out.push(TimerNode {
+            counter: 0u16,
+            tima: 0x00u8,
+            tma: m.init_tma,
+            tac: m.fixed_tac,
+            pending: 0u8,
+            irq: false,
+        })
+    }
+
+    fn actions(m: Self, _s: TimerNode, mut out: Vec<TimerAct>) {
+        out.push(TimerAct.Tick)
+        out.push(TimerAct.WriteDiv)
+        if m.allow_tac_writes {
+            for v: u8 in 0..8u8 {
+                if ((m.tac_domain >> v) & 1u8) != 0u8 {
+                    out.push(TimerAct.WriteTac { val: v })
+                }
+            }
+        }
+        if m.allow_tima_writes {
+            out.push(TimerAct.WriteTima { val: TIMA_WRITE_0 })
+            out.push(TimerAct.WriteTima { val: TIMA_WRITE_1 })
+            out.push(TimerAct.WriteTima { val: TIMA_WRITE_FE })
+            out.push(TimerAct.WriteTima { val: TIMA_WRITE_FF })
+        }
+        if m.allow_tma_writes {
+            out.push(TimerAct.WriteTma { val: TMA_WRITE_0 })
+            out.push(TimerAct.WriteTma { val: TMA_WRITE_80 })
+            out.push(TimerAct.WriteTma { val: TMA_WRITE_FF })
+        }
+        if m.allow_clear_irq {
+            out.push(TimerAct.ClearIrq)
+        }
+    }
+
+    fn step(m: Self, s: TimerNode, a: TimerAct) -> Option<TimerNode> {
+        if !timer_action_legal(m, a) {
+            Option.None
+        } else {
+            Option.Some { value: timer_apply(m, s, a) }
+        }
+    }
+
+    fn check(m: Self, s: TimerNode, mut broken: Vec<verify.FailureId>) {
+        timer_check(m, s, mut broken)
+    }
+}
+
+/// Fast fixed-TAC model: TAC=05 enables select 01 (bit 3 of the system counter, one falling edge
+/// every 16 T = 4 M-cycles). Counter quotient mod 16 preserves the periodic edge exactly.
+priv fn dmg_fast_model() -> TimerModel {
+    TimerModel {
+        hw: gb_core.MODEL_DMG,
+        counter_mask: 0x000Fu16,
+        fixed_tac: 0x05u8,
+        allow_tac_writes: false,
+        tac_domain: 0x00u8,
+        allow_tima_writes: true,
+        allow_tma_writes: true,
+        allow_clear_irq: true,
+        init_tma: 0x23u8,
+    }
+}
+
+priv fn cgb_fast_model() -> TimerModel {
+    TimerModel {
+        hw: gb_core.MODEL_CGB,
+        counter_mask: 0x000Fu16,
+        fixed_tac: 0x05u8,
+        allow_tac_writes: false,
+        tac_domain: 0x00u8,
+        allow_tima_writes: true,
+        allow_tma_writes: true,
+        allow_clear_irq: true,
+        init_tma: 0x23u8,
+    }
+}
+
+/// TAC-write model covering old/new selectable bit comparisons on taps 3 and 5.
+/// Allowed TAC low3 values: 01 disabled, 05 enabled bit3, 06 enabled bit5.
+priv fn tac_write_model(hw: u8) -> TimerModel {
+    TimerModel {
+        hw: hw,
+        counter_mask: 0x003Fu16,
+        fixed_tac: 0x05u8,
+        allow_tac_writes: true,
+        tac_domain: 0x62u8,
+        allow_tima_writes: false,
+        allow_tma_writes: false,
+        allow_clear_irq: true,
+        init_tma: 0x23u8,
+    }
+}
+
+/// Full-width probe model for direct transition assertions and Tape sequences.
+priv fn probe_model(hw: u8) -> TimerModel {
+    TimerModel {
+        hw: hw,
+        counter_mask: 0xFFFFu16,
+        fixed_tac: 0x05u8,
+        allow_tac_writes: true,
+        tac_domain: 0xFFu8,
+        allow_tima_writes: true,
+        allow_tma_writes: true,
+        allow_clear_irq: true,
+        init_tma: 0x23u8,
+    }
+}
+
+priv fn node(counter: u16, tima: u8, tma: u8, tac: u8, pending: u8, irq: bool) -> TimerNode {
+    TimerNode { counter: counter, tima: tima, tma: tma, tac: tac, pending: pending, irq: irq }
+}
+
+priv fn invariants_hold(m: TimerModel, s: TimerNode) -> bool {
+    let broken: Vec<verify.FailureId> = []
+    verify.Model.check(m, s, mut broken)
+    broken.len() == 0u64
+}
+
+/// Draw a random action with arbitrary byte payloads from a Tape (covers all 256 values of
+/// TIMA/TMA/TAC writes, unlike the exhaustive model's representative write alphabet).
+priv fn draw_any_action(mut t: std.Tape) -> TimerAct {
+    match (t.pick(6u64)) {
+        0u64 => TimerAct.Tick,
+        1u64 => TimerAct.WriteDiv,
+        2u64 => TimerAct.WriteTac { val: t.draw<u8>() },
+        3u64 => TimerAct.WriteTima { val: t.draw<u8>() },
+        4u64 => TimerAct.WriteTma { val: t.draw<u8>() },
+        _ => TimerAct.ClearIrq,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exhaustive formal proofs (verify.spec(...).explore(...) asserts .Proved)
+// ---------------------------------------------------------------------------
+
+test "dmg formal timer model is exhaustively proved" {
+    let spec = verify.spec<TimerModel, TimerNode, TimerAct>(dmg_fast_model())
+    let space = spec.explore(.{ name: "timer_dmg_fast", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() > 4000u64
+    assert space.generated_edges() > space.states_len()
+}
+
+test "cgb formal timer model is exhaustively proved" {
+    let spec = verify.spec<TimerModel, TimerNode, TimerAct>(cgb_fast_model())
+    let space = spec.explore(.{ name: "timer_cgb_fast", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() > 4000u64
+    assert space.generated_edges() > space.states_len()
+}
+
+test "dmg formal TAC write falling-edge model is exhaustively proved" {
+    let spec = verify.spec<TimerModel, TimerNode, TimerAct>(tac_write_model(gb_core.MODEL_DMG))
+    let space = spec.explore(.{ name: "timer_dmg_tac_write", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() > 20000u64
+    assert space.generated_edges() > space.states_len()
+}
+
+test "cgb formal TAC write falling-edge model is exhaustively proved" {
+    let spec = verify.spec<TimerModel, TimerNode, TimerAct>(tac_write_model(gb_core.MODEL_CGB))
+    let space = spec.explore(.{ name: "timer_cgb_tac_write", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() > 20000u64
+    assert space.generated_edges() > space.states_len()
+}
+
+// ---------------------------------------------------------------------------
+// Direct trap assertions
+// ---------------------------------------------------------------------------
+
+test "falling edge only increments on enabled selected-bit 1 to 0" {
+    let dmg = probe_model(gb_core.MODEL_DMG)
+    // TAC=05 selects bit3; counter 12..15 -> 16 falls (bit3 1->0), increments once.
+    let falling = timer_apply(dmg, node(12u16, 0u8, 0x23u8, 0x05u8, 0u8, false), TimerAct.Tick)
+    assert falling.counter == 16u16 && falling.tima == 1u8 && falling.pending == 0u8
+    // Counter 4..7 -> 8 rises (bit3 0->1), no increment.
+    let rising = timer_apply(dmg, node(4u16, 0u8, 0x23u8, 0x05u8, 0u8, false), TimerAct.Tick)
+    assert rising.counter == 8u16 && rising.tima == 0u8
+    // Disabled timer ignores the same falling edge.
+    let disabled = timer_apply(dmg, node(12u16, 0u8, 0x23u8, 0x01u8, 0u8, false), TimerAct.Tick)
+    assert disabled.counter == 16u16 && disabled.tima == 0u8
+    // DIV reading exposes the high byte of the counter.
+    assert timer_node_read(node(0xABFCu16, 0u8, 0u8, 0u8, 0u8, false), ADDR_DIV) == 0xABu8
+    // Every TAC clock select maps to its documented counter tap [bit9, bit3, bit5, bit7].
+    let starts: [u16; 4] = [1020u16, 12u16, 60u16, 252u16]
+    let tacs: [u8; 4] = [0x04u8, 0x05u8, 0x06u8, 0x07u8]
+    for i: u64 in 0..4u64 {
+        let s = node(starts[i], 0u8, 0x23u8, tacs[i], 0u8, false)
+        let t = timer_apply(dmg, s, TimerAct.Tick)
+        assert t.counter == starts[i].wrapping_add(4u16) && t.tima == 1u8
+        let off = timer_apply(dmg, node(starts[i], 0u8, 0x23u8, tacs[i] & 3u8, 0u8, false), TimerAct.Tick)
+        assert off.tima == 0u8
+    }
+}
+
+test "DIV write zeroes the whole counter and may emit a falling-edge tick" {
+    let dmg = probe_model(gb_core.MODEL_DMG)
+    // Start at counter 8: ticks reach 12 (old bit3=1, no fall while stepping), then DIV resets
+    // to 0, detecting 1 -> 0 and ticking TIMA once.
+    let ticked = timer_apply(dmg, node(8u16, 0u8, 0x23u8, 0x05u8, 0u8, false), TimerAct.WriteDiv)
+    assert ticked.counter == 0u16 && ticked.tima == 1u8 && ticked.pending == 0u8
+    assert timer_node_read(ticked, ADDR_DIV) == 0u8
+    // Disabled timer: DIV resets counter but no tick.
+    let quiet = timer_apply(dmg, node(0xABFCu16, 0x5Au8, 0x23u8, 0x01u8, 0u8, false), TimerAct.WriteDiv)
+    assert quiet.counter == 0u16 && quiet.tima == 0x5Au8
+    // DIV write does not directly schedule an overflow even when TIMA is FF and old bit is 0.
+    let high = timer_apply(dmg, node(0x12F0u16, 0xFFu8, 0x23u8, 0x01u8, 0u8, false), TimerAct.WriteDiv)
+    assert high.counter == 0u16 && high.tima == 0xFFu8 && high.pending == 0u8 && !high.irq
+}
+
+test "DMG TAC write ticks when old mux 1 becomes new mux 0 including disable" {
+    let dmg = probe_model(gb_core.MODEL_DMG)
+    // Counter 4 ticks to 8 (bit3=1, bit5=0). Old enabled bit3 -> disabled: DMG ticks once.
+    let disable = timer_apply(dmg, node(4u16, 0u8, 0x23u8, 0x05u8, 0u8, false), TimerAct.WriteTac { val: 0x01u8 })
+    assert disable.tac == 0x01u8 && disable.tima == 1u8 && disable.counter == 8u16
+    // Enabled frequency switch bit3=1 -> bit5=0: both DMG and CGB tick once.
+    let switch_cgb = timer_apply(probe_model(gb_core.MODEL_CGB), node(4u16, 0u8, 0x23u8, 0x05u8, 0u8, false), TimerAct.WriteTac { val: 0x06u8 })
+    assert switch_cgb.tac == 0x06u8 && switch_cgb.tima == 1u8
+    let switch_dmg = timer_apply(dmg, node(4u16, 0u8, 0x23u8, 0x05u8, 0u8, false), TimerAct.WriteTac { val: 0x06u8 })
+    assert switch_dmg.tima == 1u8
+    // Upper TAC bits ignored on write; readback has bits 7..3 set.
+    let upper = timer_apply(dmg, node(4u16, 0u8, 0x23u8, 0x01u8, 0u8, false), TimerAct.WriteTac { val: 0xFDu8 })
+    assert upper.tac == 0x05u8 && timer_node_read(upper, ADDR_TAC) == 0xFDu8
+}
+
+test "CGB TAC write ticks on enabled frequency switch but not on disable" {
+    let cgb = probe_model(gb_core.MODEL_CGB)
+    let disable = timer_apply(cgb, node(4u16, 0u8, 0x23u8, 0x05u8, 0u8, false), TimerAct.WriteTac { val: 0x01u8 })
+    assert disable.tac == 0x01u8 && disable.tima == 0u8 && disable.counter == 8u16
+    // Counter 28 ticks to 32 (bit5=1, bit3=0): 06 -> 05 is enabled high -> low, ticks.
+    let fall = timer_apply(cgb, node(28u16, 0u8, 0x23u8, 0x06u8, 0u8, false), TimerAct.WriteTac { val: 0x05u8 })
+    assert fall.tac == 0x05u8 && fall.tima == 1u8 && fall.counter == 32u16
+    // Both chosen bits high after the ticks: no falling edge.
+    let quiet = timer_apply(cgb, node(36u16, 0u8, 0x23u8, 0x05u8, 0u8, false), TimerAct.WriteTac { val: 0x06u8 })
+    // counter 36 -> 40 has bit3=1 (40&8) and bit5=1 (40&32), so no fall.
+    assert quiet.tac == 0x06u8 && quiet.tima == 0u8
+}
+
+test "TIMA overflow leaves 00 for one M-cycle then reloads TMA and IF.2 together" {
+    let dmg = probe_model(gb_core.MODEL_DMG)
+    // Overflow falls on the 4th T of this M-cycle -> pending=4 at the M boundary.
+    let cycle_a = timer_apply(dmg, node(12u16, 0xFFu8, 0x23u8, 0x05u8, 0u8, false), TimerAct.Tick)
+    assert cycle_a.counter == 16u16 && cycle_a.tima == 0u8 && cycle_a.pending == 4u8 && !cycle_a.irq
+    // The next M-cycle (cycle B) is 4 T later: TIMA reloads TMA and IF.2 asserts together.
+    let cycle_b = timer_apply(dmg, cycle_a, TimerAct.Tick)
+    assert cycle_b.tima == 0x23u8 && cycle_b.pending == 0u8 && cycle_b.irq
+    // A plain TIMA write of 00 never schedules an overflow.
+    let write_zero = timer_apply(dmg, node(4u16, 0u8, 0x23u8, 0x05u8, 0u8, false), TimerAct.WriteTima { val: 0x00u8 })
+    assert write_zero.tima == 0u8 && write_zero.pending == 0u8 && !write_zero.irq
+    // Writing FF itself also does not overflow; only a later falling edge does.
+    let write_ff = timer_apply(dmg, node(4u16, 0u8, 0x23u8, 0x05u8, 0u8, false), TimerAct.WriteTima { val: 0xFFu8 })
+    assert write_ff.tima == 0xFFu8 && write_ff.pending == 0u8 && !write_ff.irq
+    let after_edge = timer_apply(dmg, write_ff, TimerAct.Tick)
+    // counter 8 -> 12 has no bit3 fall, still FF/pending0; next M-cycle 12 -> 16 overflows.
+    assert after_edge.tima == 0xFFu8 && after_edge.pending == 0u8
+    assert timer_node_read(node(0x100u16, 0xFFu8, 0x23u8, 0x05u8, 0u8, false), ADDR_TIMA) == 0xFFu8
+}
+
+test "cycle A TIMA write cancels reload and new IRQ without clearing previously set IF" {
+    let dmg = probe_model(gb_core.MODEL_DMG)
+    // Overflow occurs at the 4th T of this M-cycle, then the same cycle's TIMA write cancels it.
+    let canceled = timer_apply(dmg, node(12u16, 0xFFu8, 0x23u8, 0x05u8, 0u8, false), TimerAct.WriteTima { val: 0x42u8 })
+    assert canceled.tima == 0x42u8 && canceled.pending == 0u8 && !canceled.irq
+    // TIMA=00 write in cycle A cancels and never schedules a spurious reload.
+    let zero = timer_apply(dmg, node(12u16, 0xFFu8, 0x23u8, 0x05u8, 0u8, true), TimerAct.WriteTima { val: 0x00u8 })
+    assert zero.tima == 0u8 && zero.pending == 0u8 && zero.irq
+    // Previously set IF.2 stays set when a later overflow reload is canceled.
+    let prior = timer_apply(dmg, node(12u16, 0xFFu8, 0x23u8, 0x05u8, 0u8, true), TimerAct.WriteTima { val: 0x42u8 })
+    assert prior.tima == 0x42u8 && prior.pending == 0u8 && prior.irq
+    // Cycle B TIMA write loses to the reload and the reload's IF.2 stays asserted.
+    let cycle_a = timer_apply(dmg, node(12u16, 0xFFu8, 0x23u8, 0x05u8, 0u8, false), TimerAct.Tick)
+    let lose = timer_apply(dmg, cycle_a, TimerAct.WriteTima { val: 0x42u8 })
+    assert lose.tima == 0x23u8 && lose.pending == 0u8 && lose.irq
+}
+
+test "cycle B TMA write changes both TMA and TIMA; DIV and TAC never cancel pending" {
+    let dmg = probe_model(gb_core.MODEL_DMG)
+    let cycle_a = timer_apply(dmg, node(12u16, 0xFFu8, 0x23u8, 0x05u8, 0u8, false), TimerAct.Tick)
+    let tma_both = timer_apply(dmg, cycle_a, TimerAct.WriteTma { val: 0x99u8 })
+    assert tma_both.tma == 0x99u8 && tma_both.tima == 0x99u8 && tma_both.irq
+    // Cycle A TMA write changes only TMA; next cycle reload uses the new TMA.
+    let tma_a = timer_apply(dmg, node(12u16, 0xFFu8, 0x23u8, 0x05u8, 0u8, false), TimerAct.WriteTma { val: 0x99u8 })
+    assert tma_a.tma == 0x99u8 && tma_a.tima == 0u8 && tma_a.pending == 4u8 && !tma_a.irq
+    let reload_new = timer_apply(dmg, tma_a, TimerAct.Tick)
+    assert reload_new.tima == 0x99u8 && reload_new.irq
+    // Overflow during DIV write cycle A: DIV does not cancel the pending reload.
+    let div_a = timer_apply(dmg, node(12u16, 0xFFu8, 0x23u8, 0x05u8, 0u8, false), TimerAct.WriteDiv)
+    assert div_a.counter == 0u16 && div_a.tima == 0u8 && div_a.pending == 4u8 && !div_a.irq
+    let div_reload = timer_apply(dmg, div_a, TimerAct.Tick)
+    assert div_reload.tima == 0x23u8 && div_reload.irq
+    // Overflow during TAC write cycle A: TAC does not cancel the pending reload.
+    let tac_a = timer_apply(dmg, node(12u16, 0xFFu8, 0x23u8, 0x05u8, 0u8, false), TimerAct.WriteTac { val: 0x01u8 })
+    assert tac_a.tima == 0u8 && tac_a.pending == 4u8 && !tac_a.irq && tac_a.tac == 0x01u8
+    let tac_reload = timer_apply(dmg, tac_a, TimerAct.Tick)
+    assert tac_reload.tima == 0x23u8 && tac_reload.irq
+}
+
+test "model check rejects broken invariants (mutation gate sanity)" {
+    let m = dmg_fast_model()
+    assert invariants_hold(m, node(0u16, 0u8, 0x23u8, 0x05u8, 0u8, false))
+    // Unaligned M-cycle counter, pending with nonzero TIMA, and out-of-range delay are rejected.
+    assert !invariants_hold(m, node(1u16, 0u8, 0x23u8, 0x05u8, 0u8, false))
+    assert !invariants_hold(m, node(0u16, 0x01u8, 0x23u8, 0x05u8, 1u8, false))
+    assert !invariants_hold(m, node(0u16, 0u8, 0x23u8, 0x05u8, 5u8, false))
+    assert !invariants_hold(m, node(0u16, 0u8, 0x23u8, 0x01u8, 0u8, false))
+}
+
+// ---------------------------------------------------------------------------
+// Randomized Tape sequences (verify.property over std.Tape)
+// ---------------------------------------------------------------------------
+
+test "random timer action sequences preserve all model invariants" {
+    verify.property(name: "timer_random_sequences", seed: 0x51A7_1234u64, trials: 256u64, shrink_replays: 512u64) { mut t =>
+        let hw: u8 = if t.bool() { gb_core.MODEL_CGB } else { gb_core.MODEL_DMG }
+        let m = probe_model(hw)
+        let start_tac: u8 = t.draw<u8>() & 7u8
+        let start_pending: u8 = t.uint_span(0u64, 4u64).to_u8()
+        let start_tima: u8 = if start_pending > 0u8 { 0u8 } else { t.draw<u8>() }
+        let start: TimerNode = TimerNode {
+            counter: t.draw<u16>() & 0xFFFCu16,
+            tima: start_tima,
+            tma: t.draw<u8>(),
+            tac: start_tac,
+            pending: start_pending,
+            irq: t.bool(),
+        }
+        let steps: u64 = t.uint_span(0u64, 48u64)
+        loop (i: u64 = 0u64, cur: TimerNode = start) {
+            if i >= steps {
+                break true
+            }
+            let a: TimerAct = draw_any_action(mut t)
+            let next: TimerNode = timer_apply(m, cur, a)
+            // State invariants from the formal model.
+            if !invariants_hold(m, next) { break false }
+            if next.tac > 7u8 { break false }
+            if (next.counter & 3u16) != 0u16 { break false }
+            if next.pending > 4u8 { break false }
+            if next.pending > 0u8 && next.tima != 0u8 { break false }
+            // DIV read is always counter >> 8.
+            if timer_node_read(next, ADDR_DIV) != (next.counter >> 8).to_u8() { break false }
+            // A DIV write always leaves the counter zero.
+            if a is TimerAct.WriteDiv {
+                if next.counter != 0u16 { break false }
+            }
+            // A TIMA write from an idle state always resolves an overflow-pending interval
+            // (either cancels the new reload or loses to it, both leaving pending==0).
+            if a is TimerAct.WriteTima {
+                if cur.pending == 0u8 && next.pending != 0u8 { break false }
+            }
+            // IF.2 is never cleared implicitly by timer register writes; only ClearIrq clears it.
+            if cur.irq && !(a is TimerAct.ClearIrq) && !next.irq { break false }
+            // TAC writes always store only the low three bits.
+            if a is TimerAct.WriteTac {
+                if (next.tac & 0xF8u8) != 0u8 { break false }
+            }
+            continue(i + 1u64, next)
+        }
+    }
+}
+
+test "random DIV/TMA/TIMA writes match trap relations on a full-width counter" {
+    verify.property(name: "timer_random_writes", seed: 0x7E4A_9001u64, trials: 256u64, shrink_replays: 512u64) { mut t =>
+        let hw: u8 = if t.bool() { gb_core.MODEL_CGB } else { gb_core.MODEL_DMG }
+        let m = probe_model(hw)
+        let s0 = TimerNode {
+            counter: t.draw<u16>() & 0xFFFCu16,
+            tima: t.draw<u8>(),
+            tma: t.draw<u8>(),
+            tac: t.draw<u8>() & 7u8,
+            pending: 0u8,
+            irq: t.bool(),
+        }
+        let val: u8 = t.draw<u8>()
+        let after_tick = timer_apply(m, s0, TimerAct.Tick)
+        let after_div = timer_apply(m, s0, TimerAct.WriteDiv)
+        let after_tima = timer_apply(m, s0, TimerAct.WriteTima { val: val })
+        let after_tma = timer_apply(m, s0, TimerAct.WriteTma { val: val })
+        let after_tac = timer_apply(m, s0, TimerAct.WriteTac { val: val })
+        let after_clear = timer_apply(m, s0, TimerAct.ClearIrq)
+        // DIV resets the whole counter to zero and readback is zero.
+        after_div.counter == 0u16
+            && timer_node_read(after_div, ADDR_DIV) == 0u8
+            // TIMA/TMA/TAC writes always enforce their stored invariants and never leave an
+            // invalid reload countdown.
+            && after_tima.pending <= 4u8
+            && after_tma.tma == val
+            && after_tma.pending <= 4u8
+            // TAC write stores low bits only.
+            && after_tac.tac == (val & 7u8)
+            // ClearIrq clears IF.2 without disturbing timer registers relative to a plain tick.
+            && !after_clear.irq
+            && after_clear.tima == after_tick.tima
+            && after_clear.counter == after_tick.counter
+            && after_clear.tac == after_tick.tac
+            && after_clear.pending == after_tick.pending
+            && after_clear.tma == after_tick.tma
+    }
+}
+
+test "random TAC write comparisons obey DMG vs CGB falling-edge rules" {
+    verify.property(name: "timer_random_tac_rules", seed: 0x0A11_E5u64, trials: 256u64, shrink_replays: 512u64) { mut t =>
+        let old_tac: u8 = t.draw<u8>() & 7u8
+        let new_tac: u8 = t.draw<u8>() & 7u8
+        let counter: u16 = t.draw<u16>() & 0xFFFCu16
+        let start = TimerNode { counter: counter, tima: 0u8, tma: 0x23u8, tac: old_tac, pending: 0u8, irq: false }
+        let dmg = timer_apply(probe_model(gb_core.MODEL_DMG), start, TimerAct.WriteTac { val: new_tac })
+        let cgb = timer_apply(probe_model(gb_core.MODEL_CGB), start, TimerAct.WriteTac { val: new_tac })
+        // The four ticks of the M-cycle may themselves produce a falling edge under old_tac.
+        let tick_inc: u8 = if tick_falls_in_m(counter, old_tac) { 1u8 } else { 0u8 }
+        // Compute the post-4T-tick counter and expected old/new mux values for the TAC write.
+        let ticked_counter: u16 = counter.wrapping_add(4u16) & 0xFFFFu16
+        let old_mux: bool = timer_mux(ticked_counter, old_tac)
+        let new_mux: bool = timer_mux(ticked_counter, new_tac)
+        let old_enabled: bool = (old_tac & 4u8) != 0u8
+        let new_enabled: bool = (new_tac & 4u8) != 0u8
+        let old_bit: bool = selected_bit(ticked_counter, old_tac)
+        let new_bit: bool = selected_bit(ticked_counter, new_tac)
+        let dmg_write: u8 = if old_mux && !new_mux { 1u8 } else { 0u8 }
+        let cgb_write: u8 = if old_enabled && new_enabled && old_bit && !new_bit { 1u8 } else { 0u8 }
+        dmg.tima == tick_inc.wrapping_add(dmg_write)
+            && cgb.tima == tick_inc.wrapping_add(cgb_write)
+            && dmg.tac == new_tac && cgb.tac == new_tac
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Actual gb_core conformance probe (activates once the timer implementation lands)
+// ---------------------------------------------------------------------------
+
+@tag("hardware")
+test "hardware gb_core timer conformance against the formal model" {
+    let mut_timer: gb_core.TimerState = gb_core.TimerState.post_boot(gb_core.MODEL_DMG)
+    let mut_bus: gb_core.BusState = gb_core.BusState.post_boot(gb_core.MODEL_DMG)
+    // DIV reset, TMA/TIMA/TAC write/readback.
+    gb_core.timer_write(mut mut_timer, mut mut_bus, false, ADDR_DIV, 0x00u8)
+    assert gb_core.timer_read(mut_timer, ADDR_DIV) == 0x00u8
+    gb_core.timer_write(mut mut_timer, mut mut_bus, false, ADDR_TMA, 0x23u8)
+    gb_core.timer_write(mut mut_timer, mut mut_bus, false, ADDR_TIMA, 0x00u8)
+    gb_core.timer_write(mut mut_timer, mut mut_bus, false, ADDR_TAC, 0x05u8)
+    assert gb_core.timer_read(mut_timer, ADDR_TMA) == 0x23u8
+    assert gb_core.timer_read(mut_timer, ADDR_TIMA) == 0x00u8
+    assert gb_core.timer_read(mut_timer, ADDR_TAC) == 0xFDu8
+    // One falling edge every 4 M-cycles on TAC=05: tick four M-cycles and observe TIMA=1.
+    for _i: u8 in 0..4u8 {
+        let _ = gb_core.timer_tick_m_cycle(mut mut_timer, mut mut_bus, false)
+    }
+    assert gb_core.timer_read(mut_timer, ADDR_TIMA) == 0x01u8
+    // Overflow delay: FF -> 00 for one M-cycle, then reload TMA and set IF.2 together.
+    gb_core.timer_write(mut mut_timer, mut mut_bus, false, ADDR_DIV, 0x00u8)
+    gb_core.timer_write(mut mut_timer, mut mut_bus, false, ADDR_TIMA, 0xFFu8)
+    mut_bus.if_reg = 0u8
+    for _i: u8 in 0..4u8 {
+        let _ = gb_core.timer_tick_m_cycle(mut mut_timer, mut mut_bus, false)
+    }
+    assert gb_core.timer_read(mut_timer, ADDR_TIMA) == 0x00u8
+    assert (mut_bus.if_reg & gb_core.IRQ_TIMER) == 0u8
+    let _ = gb_core.timer_tick_m_cycle(mut mut_timer, mut mut_bus, false)
+    assert gb_core.timer_read(mut_timer, ADDR_TIMA) == 0x23u8
+    assert (mut_bus.if_reg & gb_core.IRQ_TIMER) != 0u8
+}

@@ -1,0 +1,627 @@
+namespace gb_verify
+
+/// Independent reference history for RewindBuffer property tests.
+/// Linear chronological snapshots with a retained window [first, len) and a cursor.
+/// Deliberately does not model ring indices (head/slots); the implementation's ring
+/// arithmetic must independently agree with this logical timeline.
+priv struct RefHistory {
+    priv frames: Vec<gb_core.Gb>,
+    priv first: u64,
+    priv cursor: u64,
+    priv cap: u64,
+}
+
+priv fn RefHistory.new(requested_capacity: u64) -> RefHistory {
+    let cap = if requested_capacity == 0u64 { 1u64 } else { requested_capacity }
+    RefHistory { frames: Vec.with_capacity<gb_core.Gb>(cap + 1u64), first: 0u64, cursor: 0u64, cap }
+}
+
+priv fn RefHistory.retained(h: RefHistory) -> u64 {
+    h.frames.len() - h.first
+}
+
+priv fn RefHistory.push(mut h: RefHistory, gb: gb_core.Gb) {
+    if h.frames.len() > 0u64 && h.cursor + 1u64 < h.frames.len() {
+        h.frames.truncate(h.cursor + 1u64)
+    }
+    h.frames.push(gb.clone())
+    h.cursor = h.frames.len() - 1u64
+    if h.frames.len() - h.first > h.cap {
+        h.first = h.frames.len() - h.cap
+    }
+}
+
+priv fn RefHistory.rewind_one(mut h: RefHistory) -> bool {
+    if h.frames.len() == h.first || h.cursor == h.first { return false }
+    h.cursor = h.cursor - 1u64
+    true
+}
+
+priv fn RefHistory.forward_one(mut h: RefHistory) -> bool {
+    if h.frames.len() == h.first || h.cursor + 1u64 >= h.frames.len() { return false }
+    h.cursor = h.cursor + 1u64
+    true
+}
+
+priv fn RefHistory.seek(mut h: RefHistory, idx: u64) -> bool {
+    if idx >= h.frames.len() - h.first { return false }
+    h.cursor = h.first + idx
+    true
+}
+
+/// True when `gb` equals the oracle's current logical frame (or `base` when empty).
+priv fn RefHistory.matches(h: RefHistory, gb: gb_core.Gb, base: gb_core.Gb) -> bool {
+    if h.frames.len() == h.first { return same_gb(gb, base) }
+    same_gb(gb, h.frames[h.cursor])
+}
+
+priv fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn same_apu(a: gb_core.ApuState, b: gb_core.ApuState) -> bool {
+    if a.enabled != b.enabled { return false }
+    if a.nr50 != b.nr50 { return false }
+    if a.nr51 != b.nr51 { return false }
+    if a.frame_seq_step != b.frame_seq_step { return false }
+    if a.prev_div_apu_bit != b.prev_div_apu_bit { return false }
+    if a.ch1_enabled != b.ch1_enabled { return false }
+    if a.ch1_dac != b.ch1_dac { return false }
+    if a.ch1_nr10 != b.ch1_nr10 { return false }
+    if a.ch1_nr11 != b.ch1_nr11 { return false }
+    if a.ch1_nr12 != b.ch1_nr12 { return false }
+    if a.ch1_nr13 != b.ch1_nr13 { return false }
+    if a.ch1_nr14 != b.ch1_nr14 { return false }
+    if a.ch1_length != b.ch1_length { return false }
+    if a.ch1_timer != b.ch1_timer { return false }
+    if a.ch1_duty_pos != b.ch1_duty_pos { return false }
+    if a.ch1_vol != b.ch1_vol { return false }
+    if a.ch1_env_timer != b.ch1_env_timer { return false }
+    if a.ch1_sweep_enabled != b.ch1_sweep_enabled { return false }
+    if a.ch1_sweep_timer != b.ch1_sweep_timer { return false }
+    if a.ch1_sweep_shadow != b.ch1_sweep_shadow { return false }
+    if a.ch1_sweep_neg_used != b.ch1_sweep_neg_used { return false }
+    if a.ch2_enabled != b.ch2_enabled { return false }
+    if a.ch2_dac != b.ch2_dac { return false }
+    if a.ch2_nr21 != b.ch2_nr21 { return false }
+    if a.ch2_nr22 != b.ch2_nr22 { return false }
+    if a.ch2_nr23 != b.ch2_nr23 { return false }
+    if a.ch2_nr24 != b.ch2_nr24 { return false }
+    if a.ch2_length != b.ch2_length { return false }
+    if a.ch2_timer != b.ch2_timer { return false }
+    if a.ch2_duty_pos != b.ch2_duty_pos { return false }
+    if a.ch2_vol != b.ch2_vol { return false }
+    if a.ch2_env_timer != b.ch2_env_timer { return false }
+    if a.ch3_enabled != b.ch3_enabled { return false }
+    if a.ch3_dac != b.ch3_dac { return false }
+    if a.ch3_nr30 != b.ch3_nr30 { return false }
+    if a.ch3_nr31 != b.ch3_nr31 { return false }
+    if a.ch3_nr32 != b.ch3_nr32 { return false }
+    if a.ch3_nr33 != b.ch3_nr33 { return false }
+    if a.ch3_nr34 != b.ch3_nr34 { return false }
+    if a.ch3_length != b.ch3_length { return false }
+    if a.ch3_timer != b.ch3_timer { return false }
+    if a.ch3_pos != b.ch3_pos { return false }
+    if a.ch3_sample_buf != b.ch3_sample_buf { return false }
+    if a.ch3_just_read != b.ch3_just_read { return false }
+    if a.ch3_read_ticks_ago != b.ch3_read_ticks_ago { return false }
+    if a.ch4_enabled != b.ch4_enabled { return false }
+    if a.ch4_dac != b.ch4_dac { return false }
+    if a.ch4_nr41 != b.ch4_nr41 { return false }
+    if a.ch4_nr42 != b.ch4_nr42 { return false }
+    if a.ch4_nr43 != b.ch4_nr43 { return false }
+    if a.ch4_nr44 != b.ch4_nr44 { return false }
+    if a.ch4_length != b.ch4_length { return false }
+    if a.ch4_timer != b.ch4_timer { return false }
+    if a.ch4_lfsr != b.ch4_lfsr { return false }
+    if a.ch4_vol != b.ch4_vol { return false }
+    if a.ch4_env_timer != b.ch4_env_timer { return false }
+    if a.audio_enabled != b.audio_enabled { return false }
+    if a.sample_rate != b.sample_rate { return false }
+    if a.sample_accum != b.sample_accum { return false }
+    if a.hp_cap_l.to_bits() != b.hp_cap_l.to_bits() { return false }
+    if a.hp_cap_r.to_bits() != b.hp_cap_r.to_bits() { return false }
+    if a.ch_mute_mask != b.ch_mute_mask { return false }
+    if a.accum_l.to_bits() != b.accum_l.to_bits() { return false }
+    if a.accum_r.to_bits() != b.accum_r.to_bits() { return false }
+    if a.accum_ticks != b.accum_ticks { return false }
+    true
+}
+
+/// Exact fieldwise comparison of the complete deterministic Gb state.
+priv fn same_gb(a: gb_core.Gb, b: gb_core.Gb) -> bool {
+    if !(a.regs.cpu == b.regs.cpu) { return false }
+    if !(a.regs.timer == b.regs.timer) { return false }
+    if !(a.regs.ppu == b.regs.ppu) { return false }
+    if !(a.regs.mbc == b.regs.mbc) { return false }
+    if !(a.regs.bus == b.regs.bus) { return false }
+    if !same_apu(a.regs.apu, b.regs.apu) { return false }
+    if !same_bytes(a.mem.wram, b.mem.wram) { return false }
+    if !same_bytes(a.mem.vram, b.mem.vram) { return false }
+    if !same_bytes(a.mem.sram, b.mem.sram) { return false }
+    if !same_bytes(a.mem.oam, b.mem.oam) { return false }
+    if !same_bytes(a.mem.hram, b.mem.hram) { return false }
+    if !same_bytes(a.mem.bg_pal, b.mem.bg_pal) { return false }
+    if !same_bytes(a.mem.obj_pal, b.mem.obj_pal) { return false }
+    if !same_bytes(a.mem.wave_ram, b.mem.wave_ram) { return false }
+    if !same_bytes(a.mem.serial_buf, b.mem.serial_buf) { return false }
+    true
+}
+
+@overflow(wrap)
+priv fn mix_seed(a: u64, b: u64) -> u64 {
+    a ^ (b * 0x9e3779b97f4a7c15u64 + 0xbf58476d1ce4e5b9u64)
+}
+
+@overflow(wrap)
+priv fn fill_pattern(mut bytes: [u8], seed: u64) {
+    let x: u64 = seed
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        x = x * 6364136223846793005u64 + 1442695040888963407u64
+        bytes[i] = ((x >> 33) & 255u64).to_u8()
+        i = i + 1u64
+    }
+}
+
+/// Overwrite every Gb register, flag, APU/mapper/bus field, and every memory
+/// region with fresh Tape-derived values, producing deterministic distinct states.
+priv fn mutate_state(mut gb: gb_core.Gb, mut t: std.Tape, seq: u64) {
+    gb.regs.cpu.a = t.draw<u8>()
+    gb.regs.cpu.f = t.draw<u8>()
+    gb.regs.cpu.b = t.draw<u8>()
+    gb.regs.cpu.c = t.draw<u8>()
+    gb.regs.cpu.d = t.draw<u8>()
+    gb.regs.cpu.e = t.draw<u8>()
+    gb.regs.cpu.h = t.draw<u8>()
+    gb.regs.cpu.l = t.draw<u8>()
+    gb.regs.cpu.sp = t.draw<u16>()
+    gb.regs.cpu.pc = t.draw<u16>()
+    gb.regs.cpu.ime = t.draw<bool>()
+    gb.regs.cpu.ei_delay = t.draw<u8>()
+    gb.regs.cpu.halted = t.draw<bool>()
+    gb.regs.cpu.halt_bug = t.draw<bool>()
+    gb.regs.cpu.stopped = t.draw<bool>()
+    gb.regs.cpu.double_speed = t.draw<bool>()
+    gb.regs.cpu.speed_switch_armed = t.draw<bool>()
+    gb.regs.cpu.speed_switch_cycles = t.draw<u16>()
+    gb.regs.cpu.mooneye_hit = t.draw<bool>()
+    gb.regs.cpu.mooneye_pass = t.draw<bool>()
+    gb.regs.cpu.mooneye_fail = t.draw<bool>()
+    gb.regs.cpu.total_m_cycles = t.draw<u64>()
+    gb.regs.cpu.total_t_cycles = t.draw<u64>()
+
+    gb.regs.timer.sys_counter = t.draw<u16>()
+    gb.regs.timer.tima = t.draw<u8>()
+    gb.regs.timer.tma = t.draw<u8>()
+    gb.regs.timer.tac = t.draw<u8>()
+    gb.regs.timer.prev_and_bit = t.draw<bool>()
+    gb.regs.timer.overflow_pending = t.draw<bool>()
+    gb.regs.timer.reload_cycle = t.draw<bool>()
+
+    gb.regs.ppu.lcdc = t.draw<u8>()
+    gb.regs.ppu.stat = t.draw<u8>()
+    gb.regs.ppu.scy = t.draw<u8>()
+    gb.regs.ppu.scx = t.draw<u8>()
+    gb.regs.ppu.ly = gb_core.Scanline(t.draw<u8>() % 154u8)
+    gb.regs.ppu.lyc = t.draw<u8>()
+    gb.regs.ppu.bgp = t.draw<u8>()
+    gb.regs.ppu.obp0 = t.draw<u8>()
+    gb.regs.ppu.obp1 = t.draw<u8>()
+    gb.regs.ppu.wy = t.draw<u8>()
+    gb.regs.ppu.wx = t.draw<u8>()
+    gb.regs.ppu.bcps = t.draw<u8>()
+    gb.regs.ppu.ocps = t.draw<u8>()
+    gb.regs.ppu.opri = t.draw<u8>()
+    gb.regs.ppu.mode = gb_core.PpuMode(t.draw<u8>() % 4u8)
+    gb.regs.ppu.dot = t.draw<u16>()
+    gb.regs.ppu.phys_line = gb_core.Scanline(t.draw<u8>() % 154u8)
+    gb.regs.ppu.stat_irq_line = t.draw<bool>()
+    gb.regs.ppu.stat_write_glitch = t.draw<bool>()
+    gb.regs.ppu.window_ly = t.draw<u8>()
+    gb.regs.ppu.wy_triggered = t.draw<bool>()
+    gb.regs.ppu.lcd_just_enabled = t.draw<bool>()
+    gb.regs.ppu.frame_ready = t.draw<bool>()
+    gb.regs.ppu.frame_count = t.draw<u64>()
+    gb.regs.ppu.mode3_len = t.draw<u16>()
+    let si: u64 = 0u64
+    while si < 10u64 {
+        gb.regs.ppu.line_sprites[si] = t.draw<u8>()
+        si = si + 1u64
+    }
+    gb.regs.ppu.line_sprite_count = gb_core.SpriteCount(t.draw<u8>() % 11u8)
+    gb.regs.ppu.render_enabled = t.draw<bool>()
+    gb.regs.ppu.color_mode = gb_core.ColorMode(t.draw<u8>() % 4u8)
+    gb.regs.ppu.line_rendered = t.draw<bool>()
+    gb.regs.ppu.lyc_eq = t.draw<bool>()
+
+    gb.regs.apu.enabled = t.draw<bool>()
+    gb.regs.apu.nr50 = t.draw<u8>()
+    gb.regs.apu.nr51 = t.draw<u8>()
+    gb.regs.apu.frame_seq_step = gb_core.ApuStep(t.draw<u8>() % 8u8)
+    gb.regs.apu.prev_div_apu_bit = t.draw<bool>()
+    gb.regs.apu.ch1_enabled = t.draw<bool>()
+    gb.regs.apu.ch1_dac = t.draw<bool>()
+    gb.regs.apu.ch1_nr10 = t.draw<u8>()
+    gb.regs.apu.ch1_nr11 = t.draw<u8>()
+    gb.regs.apu.ch1_nr12 = t.draw<u8>()
+    gb.regs.apu.ch1_nr13 = t.draw<u8>()
+    gb.regs.apu.ch1_nr14 = t.draw<u8>()
+    gb.regs.apu.ch1_length = t.draw<u16>()
+    gb.regs.apu.ch1_timer = t.draw<u16>()
+    gb.regs.apu.ch1_duty_pos = t.draw<u8>()
+    gb.regs.apu.ch1_vol = t.draw<u8>()
+    gb.regs.apu.ch1_env_timer = t.draw<u8>()
+    gb.regs.apu.ch1_sweep_enabled = t.draw<bool>()
+    gb.regs.apu.ch1_sweep_timer = t.draw<u8>()
+    gb.regs.apu.ch1_sweep_shadow = t.draw<u16>()
+    gb.regs.apu.ch1_sweep_neg_used = t.draw<bool>()
+    gb.regs.apu.ch2_enabled = t.draw<bool>()
+    gb.regs.apu.ch2_dac = t.draw<bool>()
+    gb.regs.apu.ch2_nr21 = t.draw<u8>()
+    gb.regs.apu.ch2_nr22 = t.draw<u8>()
+    gb.regs.apu.ch2_nr23 = t.draw<u8>()
+    gb.regs.apu.ch2_nr24 = t.draw<u8>()
+    gb.regs.apu.ch2_length = t.draw<u16>()
+    gb.regs.apu.ch2_timer = t.draw<u16>()
+    gb.regs.apu.ch2_duty_pos = t.draw<u8>()
+    gb.regs.apu.ch2_vol = t.draw<u8>()
+    gb.regs.apu.ch2_env_timer = t.draw<u8>()
+    gb.regs.apu.ch3_enabled = t.draw<bool>()
+    gb.regs.apu.ch3_dac = t.draw<bool>()
+    gb.regs.apu.ch3_nr30 = t.draw<u8>()
+    gb.regs.apu.ch3_nr31 = t.draw<u8>()
+    gb.regs.apu.ch3_nr32 = t.draw<u8>()
+    gb.regs.apu.ch3_nr33 = t.draw<u8>()
+    gb.regs.apu.ch3_nr34 = t.draw<u8>()
+    gb.regs.apu.ch3_length = t.draw<u16>()
+    gb.regs.apu.ch3_timer = t.draw<u16>()
+    gb.regs.apu.ch3_pos = t.draw<u8>()
+    gb.regs.apu.ch3_sample_buf = t.draw<u8>()
+    gb.regs.apu.ch3_just_read = t.draw<bool>()
+    gb.regs.apu.ch3_read_ticks_ago = t.draw<u8>()
+    gb.regs.apu.ch4_enabled = t.draw<bool>()
+    gb.regs.apu.ch4_dac = t.draw<bool>()
+    gb.regs.apu.ch4_nr41 = t.draw<u8>()
+    gb.regs.apu.ch4_nr42 = t.draw<u8>()
+    gb.regs.apu.ch4_nr43 = t.draw<u8>()
+    gb.regs.apu.ch4_nr44 = t.draw<u8>()
+    gb.regs.apu.ch4_length = t.draw<u16>()
+    gb.regs.apu.ch4_timer = t.draw<u32>()
+    gb.regs.apu.ch4_lfsr = t.draw<u16>()
+    gb.regs.apu.ch4_vol = t.draw<u8>()
+    gb.regs.apu.ch4_env_timer = t.draw<u8>()
+    gb.regs.apu.audio_enabled = t.draw<bool>()
+    gb.regs.apu.sample_rate = t.draw<u32>()
+    gb.regs.apu.sample_accum = t.draw<u64>()
+    gb.regs.apu.hp_cap_l = std.f32.from_bits(t.draw<u32>())
+    gb.regs.apu.hp_cap_r = std.f32.from_bits(t.draw<u32>())
+    gb.regs.apu.ch_mute_mask = t.draw<u8>()
+    gb.regs.apu.accum_l = std.f32.from_bits(t.draw<u32>())
+    gb.regs.apu.accum_r = std.f32.from_bits(t.draw<u32>())
+    gb.regs.apu.accum_ticks = t.draw<u32>()
+
+    gb.regs.mbc.mbc_type = t.draw<u8>()
+    gb.regs.mbc.has_ram = t.draw<bool>()
+    gb.regs.mbc.has_battery = t.draw<bool>()
+    gb.regs.mbc.has_rtc = t.draw<bool>()
+    gb.regs.mbc.has_rumble = t.draw<bool>()
+    gb.regs.mbc.is_mbc1m = t.draw<bool>()
+    gb.regs.mbc.rom_bank_count = t.draw<u16>()
+    gb.regs.mbc.ram_bank_count = t.draw<u8>()
+    gb.regs.mbc.ram_enabled = t.draw<bool>()
+    gb.regs.mbc.rom_bank_lo = t.draw<u8>()
+    gb.regs.mbc.rom_bank_hi = t.draw<u8>()
+    gb.regs.mbc.ram_bank = gb_core.RamBank4(t.draw<u8>() % 16u8)
+    gb.regs.mbc.banking_mode = t.draw<u8>()
+    gb.regs.mbc.rom_bank_effective = gb_core.RomBank9(t.draw<u16>() % 512u16)
+    gb.regs.mbc.rtc_reg_select = t.draw<u8>()
+    gb.regs.mbc.rtc_latch_prev = t.draw<u8>()
+    gb.regs.mbc.rtc_sec = t.draw<u8>()
+    gb.regs.mbc.rtc_min = t.draw<u8>()
+    gb.regs.mbc.rtc_hour = t.draw<u8>()
+    gb.regs.mbc.rtc_day_lo = t.draw<u8>()
+    gb.regs.mbc.rtc_day_hi = t.draw<u8>()
+    gb.regs.mbc.rtc_latched_sec = t.draw<u8>()
+    gb.regs.mbc.rtc_latched_min = t.draw<u8>()
+    gb.regs.mbc.rtc_latched_hour = t.draw<u8>()
+    gb.regs.mbc.rtc_latched_day_lo = t.draw<u8>()
+    gb.regs.mbc.rtc_latched_day_hi = t.draw<u8>()
+    gb.regs.mbc.rtc_subsec_t_cycles = t.draw<u32>()
+    gb.regs.mbc.rumble_on = t.draw<bool>()
+    gb.regs.mbc.sram_dirty = t.draw<bool>()
+
+    gb.regs.bus.if_reg = t.draw<u8>()
+    gb.regs.bus.ie_reg = t.draw<u8>()
+    gb.regs.bus.joyp_select = t.draw<u8>()
+    gb.regs.bus.buttons = t.draw<u8>()
+    gb.regs.bus.sb = t.draw<u8>()
+    gb.regs.bus.sc = t.draw<u8>()
+    gb.regs.bus.serial_cycles = t.draw<u16>()
+    gb.regs.bus.serial_bits_left = t.draw<u8>()
+    gb.regs.bus.vram_bank = gb_core.VramBank(t.draw<u8>() % 2u8)
+    gb.regs.bus.wram_bank = gb_core.WramBank(t.draw<u8>() % 8u8)
+    gb.regs.bus.oam_dma_active = t.draw<bool>()
+    gb.regs.bus.oam_dma_src = t.draw<u16>()
+    gb.regs.bus.oam_dma_byte = t.draw<u8>()
+    gb.regs.bus.oam_dma_delay = t.draw<u8>()
+    gb.regs.bus.oam_dma_pending = t.draw<bool>()
+    gb.regs.bus.oam_dma_pending_src = t.draw<u16>()
+    gb.regs.bus.oam_dma_pending_delay = t.draw<u8>()
+    gb.regs.bus.hdma_src = t.draw<u16>()
+    gb.regs.bus.hdma_dst = t.draw<u16>()
+    gb.regs.bus.hdma_remaining = t.draw<u8>()
+    gb.regs.bus.hdma_active = t.draw<bool>()
+    gb.regs.bus.hdma_mode = t.draw<u8>()
+    gb.regs.bus.hdma_hblank_done = t.draw<bool>()
+    gb.regs.bus.cgb_rp = t.draw<u8>()
+    gb.regs.bus.cgb_ff72 = t.draw<u8>()
+    gb.regs.bus.cgb_ff73 = t.draw<u8>()
+    gb.regs.bus.cgb_ff74 = t.draw<u8>()
+    gb.regs.bus.cgb_ff75 = t.draw<u8>()
+    gb.regs.bus.model = gb_core.HwModel(t.draw<u8>() % 3u8)
+    gb.regs.bus.blargg_sram_snoop = t.draw<bool>()
+    gb.regs.bus.serial_out_len = t.draw<u16>()
+
+    let sw = mix_seed(t.draw<u64>(), seq)
+    fill_pattern(mut gb.mem.wram, sw)
+    let sv = mix_seed(t.draw<u64>(), seq)
+    fill_pattern(mut gb.mem.vram, sv)
+    let ss = mix_seed(t.draw<u64>(), seq)
+    fill_pattern(mut gb.mem.sram, ss)
+    let so = mix_seed(t.draw<u64>(), seq)
+    fill_pattern(mut gb.mem.oam, so)
+    let sh = mix_seed(t.draw<u64>(), seq)
+    fill_pattern(mut gb.mem.hram, sh)
+    let sbg = mix_seed(t.draw<u64>(), seq)
+    fill_pattern(mut gb.mem.bg_pal, sbg)
+    let sobj = mix_seed(t.draw<u64>(), seq)
+    fill_pattern(mut gb.mem.obj_pal, sobj)
+    let swv = mix_seed(t.draw<u64>(), seq)
+    fill_pattern(mut gb.mem.wave_ram, swv)
+    let sser = mix_seed(t.draw<u64>(), seq)
+    fill_pattern(mut gb.mem.serial_buf, sser)
+}
+
+priv const PERTURB_REGIONS: u64 = 32u64
+
+/// Flip exactly one field or memory boundary for the comparison self-test.
+priv fn perturb_region(mut gb: gb_core.Gb, which: u64) {
+    if which == 0u64 { gb.regs.cpu.a = gb.regs.cpu.a ^ 0xFFu8 }
+    else if which == 1u64 { gb.regs.cpu.total_m_cycles = gb.regs.cpu.total_m_cycles ^ 0xFFFF_FFFF_FFFF_FFFFu64 }
+    else if which == 2u64 { gb.regs.timer.sys_counter = gb.regs.timer.sys_counter ^ 0xFFFFu16 }
+    else if which == 3u64 { gb.regs.ppu.lcdc = gb.regs.ppu.lcdc ^ 0xFFu8 }
+    else if which == 4u64 { gb.regs.ppu.dot = gb.regs.ppu.dot ^ 0xFFFFu16 }
+    else if which == 5u64 { gb.regs.ppu.line_sprites[9] = gb.regs.ppu.line_sprites[9] ^ 1u8 }
+    else if which == 6u64 { gb.regs.apu.enabled = !gb.regs.apu.enabled }
+    else if which == 7u64 { gb.regs.apu.ch4_timer = gb.regs.apu.ch4_timer ^ 1u32 }
+    else if which == 8u64 { gb.regs.apu.hp_cap_l = 1.0 }
+    else if which == 9u64 { gb.regs.apu.accum_r = 1.0 }
+    else if which == 10u64 { gb.regs.apu.accum_ticks = gb.regs.apu.accum_ticks ^ 1u32 }
+    else if which == 11u64 { gb.regs.mbc.rtc_sec = gb.regs.mbc.rtc_sec ^ 0xFFu8 }
+    else if which == 12u64 { gb.regs.bus.if_reg = gb.regs.bus.if_reg ^ 0xFFu8 }
+    else if which == 13u64 { gb.mem.wram[0] = gb.mem.wram[0] ^ 1u8 }
+    else if which == 14u64 { gb.mem.wram[32767] = gb.mem.wram[32767] ^ 1u8 }
+    else if which == 15u64 { gb.mem.vram[0] = gb.mem.vram[0] ^ 1u8 }
+    else if which == 16u64 { gb.mem.vram[16383] = gb.mem.vram[16383] ^ 1u8 }
+    else if which == 17u64 { gb.mem.sram[0] = gb.mem.sram[0] ^ 1u8 }
+    else if which == 18u64 { gb.mem.sram[131071] = gb.mem.sram[131071] ^ 1u8 }
+    else if which == 19u64 { gb.mem.oam[0] = gb.mem.oam[0] ^ 1u8 }
+    else if which == 20u64 { gb.mem.oam[159] = gb.mem.oam[159] ^ 1u8 }
+    else if which == 21u64 { gb.mem.hram[0] = gb.mem.hram[0] ^ 1u8 }
+    else if which == 22u64 { gb.mem.hram[126] = gb.mem.hram[126] ^ 1u8 }
+    else if which == 23u64 { gb.mem.bg_pal[0] = gb.mem.bg_pal[0] ^ 1u8 }
+    else if which == 24u64 { gb.mem.bg_pal[63] = gb.mem.bg_pal[63] ^ 1u8 }
+    else if which == 25u64 { gb.mem.obj_pal[0] = gb.mem.obj_pal[0] ^ 1u8 }
+    else if which == 26u64 { gb.mem.obj_pal[63] = gb.mem.obj_pal[63] ^ 1u8 }
+    else if which == 27u64 { gb.mem.wave_ram[0] = gb.mem.wave_ram[0] ^ 1u8 }
+    else if which == 28u64 { gb.mem.wave_ram[15] = gb.mem.wave_ram[15] ^ 1u8 }
+    else if which == 29u64 { gb.mem.serial_buf[0] = gb.mem.serial_buf[0] ^ 1u8 }
+    else if which == 30u64 { gb.mem.serial_buf[4095] = gb.mem.serial_buf[4095] ^ 1u8 }
+    else { gb.regs.ppu.frame_count = gb.regs.ppu.frame_count ^ 0xFFFF_FFFF_FFFF_FFFFu64 }
+}
+
+/// Step-by-step comparison of gb_core.RewindBuffer against the independent
+/// linear reference history; returns false on any divergence.
+priv fn hardware_rewind_prop(mut t: std.Tape) -> bool {
+    let base = gb_core.Gb.new_raw(gb_core.MODEL_DMG)
+    let requested_cap = t.draw<u8>().to_u64() % 7u64
+    let buf = gb_core.RewindBuffer.new(requested_cap, base)
+    let hist = RefHistory.new(requested_cap)
+    let gb = base.clone()
+
+    if buf.rewind_one(mut gb) || buf.forward_one(mut gb) || buf.seek(0, mut gb) { return false }
+    if !hist.matches(gb, base) { return false }
+
+    // Deterministic prefix: two pushes, then rewind + forward.
+    mutate_state(mut gb, mut t, 0u64)
+    buf.push(gb)
+    hist.push(gb)
+    mutate_state(mut gb, mut t, 1u64)
+    buf.push(gb)
+    hist.push(gb)
+
+    let exp_r1 = hist.rewind_one()
+    let got_r1 = buf.rewind_one(mut gb)
+    if got_r1 != exp_r1 { return false }
+    if !hist.matches(gb, base) { return false }
+
+    let exp_f1 = hist.forward_one()
+    let got_f1 = buf.forward_one(mut gb)
+    if got_f1 != exp_f1 { return false }
+    if !hist.matches(gb, base) { return false }
+
+    let steps = t.uint_span(6u64, 20u64)
+    let step = 0u64
+    while step < steps {
+        let kind = t.pick(10u64)
+        if kind < 3u64 {
+            mutate_state(mut gb, mut t, step + 10u64)
+            buf.push(gb)
+            hist.push(gb)
+        } else if kind < 6u64 {
+            let exp = hist.rewind_one()
+            let got = buf.rewind_one(mut gb)
+            if got != exp { return false }
+            if !hist.matches(gb, base) { return false }
+        } else if kind < 8u64 {
+            let exp = hist.forward_one()
+            let got = buf.forward_one(mut gb)
+            if got != exp { return false }
+            if !hist.matches(gb, base) { return false }
+        } else {
+            let bound = hist.retained() + 2u64
+            let idx = t.pick(bound)
+            let exp = hist.seek(idx)
+            let got = buf.seek(idx, mut gb)
+            if got != exp { return false }
+            if !hist.matches(gb, base) { return false }
+        }
+        step = step + 1u64
+    }
+
+    // Boundary probe: seek(0) must succeed whenever history is non-empty.
+    if hist.retained() > 0u64 {
+        let exp0 = hist.seek(0u64)
+        let got0 = buf.seek(0u64, mut gb)
+        if got0 != exp0 { return false }
+        if !hist.matches(gb, base) { return false }
+    }
+
+    // Exact restoration sweep: newest, then every frame back to oldest,
+    // then forward through every frame again.
+    while hist.cursor + 1u64 < hist.frames.len() {
+        let exp = hist.forward_one()
+        let got = buf.forward_one(mut gb)
+        if !exp || !got { return false }
+        if !hist.matches(gb, base) { return false }
+    }
+    while hist.cursor > hist.first {
+        let exp = hist.rewind_one()
+        let got = buf.rewind_one(mut gb)
+        if !exp || !got { return false }
+        if !hist.matches(gb, base) { return false }
+    }
+    while hist.cursor + 1u64 < hist.frames.len() {
+        let exp = hist.forward_one()
+        let got = buf.forward_one(mut gb)
+        if !exp || !got { return false }
+        if !hist.matches(gb, base) { return false }
+    }
+    true
+}
+
+@tag("hardware")
+test "hardware rewind property: randomized push/rewind/forward/seek matches reference history" {
+    verify.property(
+        verify.TrialOptions { seed: 20261229u64, trials: 32u64, shrink_replays: 64u64, name: "hardware_rewind_prop" },
+        { mut t => hardware_rewind_prop(mut t) },
+    )
+}
+
+@tag("hardware")
+test "hardware rewind conformance: exact restore across ring wrap, seeks, and branch truncation" {
+    let tape = std.tape.fresh(0x5245_5749u64)
+    let base = gb_core.Gb.new_raw(gb_core.MODEL_DMG)
+    let buf = gb_core.RewindBuffer.new(5u64, base)
+    let st = base.clone()
+    let snaps = Vec.with_capacity<gb_core.Gb>(10u64)
+    let i = 0u64
+    while i < 8u64 {
+        mutate_state(mut st, mut tape, i)
+        snaps.push(st.clone())
+        buf.push(st)
+        i = i + 1u64
+    }
+
+    // Capacity 5 after 8 pushes retains logical frames snaps[3..=7]; newest is snaps[7].
+    assert buf.seek(0u64, mut st)
+    assert same_gb(st, snaps[3])
+    assert buf.seek(5u64, mut st) == false
+    assert same_gb(st, snaps[3])
+    assert buf.rewind_one(mut st) == false
+    assert same_gb(st, snaps[3])
+
+    let j = 4u64
+    while j < 8u64 {
+        assert buf.forward_one(mut st)
+        assert same_gb(st, snaps[j])
+        j = j + 1u64
+    }
+    assert buf.forward_one(mut st) == false
+    assert same_gb(st, snaps[7])
+
+    let k = 0u64
+    while k < 5u64 {
+        assert buf.seek(k, mut st)
+        assert same_gb(st, snaps[k + 3u64])
+        k = k + 1u64
+    }
+
+    assert buf.seek(4u64, mut st)
+    assert same_gb(st, snaps[7])
+    let r = 0u64
+    while r < 4u64 {
+        assert buf.rewind_one(mut st)
+        assert same_gb(st, snaps[6u64 - r])
+        r = r + 1u64
+    }
+    assert same_gb(st, snaps[3])
+
+    // Rewind to logical index 1 (snaps[4]) and push a new state: future is truncated.
+    assert buf.seek(1u64, mut st)
+    assert same_gb(st, snaps[4])
+    mutate_state(mut st, mut tape, 42u64)
+    let branch = st.clone()
+    buf.push(st)
+    assert buf.seek(2u64, mut st)
+    assert same_gb(st, branch)
+    assert buf.seek(3u64, mut st) == false
+    assert same_gb(st, branch)
+    assert buf.forward_one(mut st) == false
+    assert same_gb(st, branch)
+    assert buf.seek(0u64, mut st)
+    assert same_gb(st, snaps[3])
+    assert buf.seek(1u64, mut st)
+    assert same_gb(st, snaps[4])
+
+    // capacity 0 normalizes to 1: only the newest frame survives.
+    let buf0 = gb_core.RewindBuffer.new(0u64, base)
+    mutate_state(mut st, mut tape, 77u64)
+    let s77 = st.clone()
+    buf0.push(st)
+    assert buf0.seek(0u64, mut st)
+    assert same_gb(st, s77)
+    assert buf0.rewind_one(mut st) == false
+    assert buf0.forward_one(mut st) == false
+    assert same_gb(st, s77)
+    assert buf0.seek(1u64, mut st) == false
+    assert same_gb(st, s77)
+    mutate_state(mut st, mut tape, 78u64)
+    let s78 = st.clone()
+    buf0.push(st)
+    assert buf0.seek(0u64, mut st)
+    assert same_gb(st, s78)
+    assert buf0.seek(1u64, mut st) == false
+    assert buf0.rewind_one(mut st) == false
+    assert same_gb(st, s78)
+}
+
+test "reference state comparison detects mutation in every Gb region" {
+    let base = gb_core.Gb.new_raw(gb_core.MODEL_DMG)
+    let clone0 = base.clone()
+    assert same_gb(base, clone0)
+    let which = 0u64
+    while which < PERTURB_REGIONS {
+        let other = base.clone()
+        perturb_region(mut other, which)
+        assert !same_gb(base, other)
+        which = which + 1u64
+    }
+}

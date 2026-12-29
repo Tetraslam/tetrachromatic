@@ -1,5 +1,10 @@
 namespace gb_core
 
+/// Frame-accurate time-travel ring buffer over pre-allocated `Gb` snapshots.
+/// Logical frame `i` in `0..count` (0 = oldest) lives in physical slot
+/// `(head + capacity + i - count) % capacity`; `head` is the next write slot and
+/// `cursor` is the logical index currently shown. Pushing while rewound drops
+/// the future branch (`cursor + 1 < count`) before appending.
 pub struct RewindBuffer {
     pub slots: Vec<Gb>
     pub capacity: u64
@@ -8,6 +13,7 @@ pub struct RewindBuffer {
     pub cursor: u64
 }
 
+/// Allocate `capacity` pre-filled snapshot slots (minimum 1) from `template`.
 pub fn RewindBuffer.new(capacity: u64, template: Gb) -> RewindBuffer {
     let cap = if capacity == 0 { 1 } else { capacity }
     let slots = Vec.with_capacity<Gb>(cap)
@@ -17,7 +23,95 @@ pub fn RewindBuffer.new(capacity: u64, template: Gb) -> RewindBuffer {
     RewindBuffer { slots, capacity: cap, head: 0, count: 0, cursor: 0 }
 }
 
-pub fn RewindBuffer.push(mut _r: RewindBuffer, _gb: Gb) {}
-pub fn RewindBuffer.rewind_one(mut _r: RewindBuffer, mut _gb: Gb) -> bool { false }
-pub fn RewindBuffer.forward_one(mut _r: RewindBuffer, mut _gb: Gb) -> bool { false }
-pub fn RewindBuffer.seek(mut _r: RewindBuffer, _idx: u64, mut _gb: Gb) -> bool { false }
+/// Copy `src.regs` and `src.mem` into `dst` in place with zero heap allocation.
+pub fn gb_copy_into(src: Gb, mut dst: Gb) {
+    dst.regs.cpu = src.regs.cpu
+    dst.regs.timer = src.regs.timer
+    dst.regs.ppu = src.regs.ppu
+    dst.regs.apu = src.regs.apu.clone()
+    dst.regs.mbc = src.regs.mbc
+    dst.regs.bus = src.regs.bus
+    dst.mem.wram = src.mem.wram
+    dst.mem.vram = src.mem.vram
+    dst.mem.sram = src.mem.sram
+    dst.mem.oam = src.mem.oam
+    dst.mem.hram = src.mem.hram
+    dst.mem.bg_pal = src.mem.bg_pal
+    dst.mem.obj_pal = src.mem.obj_pal
+    dst.mem.wave_ram = src.mem.wave_ram
+    dst.mem.serial_buf = src.mem.serial_buf
+}
+
+priv fn slot_of(r: RewindBuffer, i: u64) -> u64 {
+    (r.head + r.capacity + i - r.count) % r.capacity
+}
+
+/// Append `gb` as the newest frame in place (zero heap allocation). If the user
+/// rewound (`count > 0 && cursor + 1 < count`), the future branch is discarded
+/// first; then `cursor` moves to the new newest frame.
+pub fn RewindBuffer.push(mut r: RewindBuffer, gb: Gb) {
+    if r.count > 0 && r.cursor + 1 < r.count {
+        let kept = slot_of(r, r.cursor)
+        r.count = r.cursor + 1
+        r.head = (kept + 1) % r.capacity
+    }
+    let idx = r.head
+    let slots = r.slots.view_of_mut()
+    gb_copy_into(gb, mut slots[idx])
+    r.head = (r.head + 1) % r.capacity
+    if r.count < r.capacity {
+        r.count = r.count + 1
+    }
+    r.cursor = r.count - 1
+}
+
+/// Step `cursor` back one frame and restore `gb`; false at the oldest frame.
+pub fn RewindBuffer.rewind_one(mut r: RewindBuffer, mut gb: Gb) -> bool {
+    if r.count == 0 || r.cursor == 0 {
+        return false
+    }
+    r.cursor = r.cursor - 1
+    let phys = slot_of(r, r.cursor)
+    let slots = r.slots.view_of()
+    gb_copy_into(slots[phys], mut gb)
+    true
+}
+
+/// Step `cursor` forward one frame and restore `gb`; false at the newest frame.
+pub fn RewindBuffer.forward_one(mut r: RewindBuffer, mut gb: Gb) -> bool {
+    if r.count == 0 || r.cursor + 1 >= r.count {
+        return false
+    }
+    r.cursor = r.cursor + 1
+    let phys = slot_of(r, r.cursor)
+    let slots = r.slots.view_of()
+    gb_copy_into(slots[phys], mut gb)
+    true
+}
+
+/// O(1) scrub to logical frame `idx` (must be `< count`) and restore `gb`.
+pub fn RewindBuffer.seek(mut r: RewindBuffer, idx: u64, mut gb: Gb) -> bool {
+    if idx >= r.count {
+        return false
+    }
+    r.cursor = idx
+    let phys = slot_of(r, idx)
+    let slots = r.slots.view_of()
+    gb_copy_into(slots[phys], mut gb)
+    true
+}
+
+/// Physical slot index of the oldest retained frame.
+pub fn RewindBuffer.oldest_frame(r: RewindBuffer) -> u64 {
+    (r.head + r.capacity - r.count) % r.capacity
+}
+
+/// Logical index of the current frame (`cursor`).
+pub fn RewindBuffer.current_frame(r: RewindBuffer) -> u64 {
+    r.cursor
+}
+
+/// Number of valid stored frames (`count`, 0..=capacity).
+pub fn RewindBuffer.available_frames(r: RewindBuffer) -> u64 {
+    r.count
+}

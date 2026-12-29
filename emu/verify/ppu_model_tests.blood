@@ -1,0 +1,389 @@
+/// Standalone formal model of DMG/CGB PPU scan timing and STAT interrupt line behavior.
+///
+/// The model combines:
+/// - the STAT interrupt line as the OR of the enabled mode 0/1/2 and LY=LYC sources, with
+///   IF.1 set only on a low-to-high transition of that line and sticky until acknowledged;
+/// - the visible mode timeline 2 -> 3 -> 0 -> 2 across scanlines and the vblank timeline
+///   0 -> 1 -> 2 (visible LY=143 mode 0, vblank LY=144 mode 1, wrap to LY=0 mode 2);
+/// - LY in the hardware scanline range 0..153 (the `gb_core.Scanline` refinement bound);
+/// - LCDC.7 disable resetting LY, phase and mode to line 0 off/idle (LY=0, mode=0).
+///
+/// The state is finite: the PPU timeline has 144 visible lines * 3 phases + 10 vblank lines =
+/// 442 abstract dots at mode-boundary granularity. A representative set of LYC register values
+/// exercises coincidence at frame start, the last visible line, vblank start and frame wrap.
+namespace gb_verify
+
+priv const VISIBLE_LINES: u8 = 144
+priv const MAX_SCANLINE: u8 = 153
+priv const VISIBLE_PHASES: u16 = 432
+priv const PHASE_COUNT: u16 = 442
+
+priv const STAT_MODE0: u8 = 1
+priv const STAT_MODE1: u8 = 2
+priv const STAT_MODE2: u8 = 4
+priv const STAT_LYC: u8 = 8
+
+priv const LYC_VALUES: [u8; 4] = [0u8, 143u8, 144u8, 153u8]
+
+/// One PPU state: LCD switch, abstract timeline position, derived LY/mode, STAT enables and
+/// comparator value, latched STAT assignment, and ghost history for edge/sticky invariants.
+@derive(Eq, Hash, Copy)
+pub struct PpuState {
+    pub lcd_on: bool
+    pub phase: u16
+    pub ly: u8
+    pub mode: u8
+    pub stat_en: u8
+    pub lyc: u8
+    pub line: bool
+    pub if_stat: bool
+    pub prev_line: bool
+    pub prev_if: bool
+    pub ack_last: bool
+}
+
+/// Faults planted only in negative-control tests; `.None` is the proved PPU model.
+@derive(Eq, Copy)
+pub enum PpuFault {
+    None,
+    LevelTrigger,
+    DropStatOr,
+    SkipVisibleMode,
+    LyOverflow,
+    NoLcdReset,
+}
+
+/// The standalone PPU model marker and its optional planted fault.
+@derive(Copy)
+pub struct PpuModel { pub fault: PpuFault }
+
+/// One legal PPU action: advance the timeline, write STAT enables, write LYC, acknowledge IF.1,
+/// or switch the LCD.
+@derive(Eq, Hash, Copy)
+pub enum PpuAction {
+    Tick,
+    WriteStat { enables: u8 },
+    WriteLyc { value: u8 },
+    AckStat,
+    LcdOff,
+    LcdOn,
+}
+
+/// LY corresponding to an abstract timeline phase.
+priv fn phase_ly(phase: u16) -> u8 {
+    if phase < VISIBLE_PHASES {
+        (phase / 3u16).to_u8()
+    } else {
+        (VISIBLE_LINES.to_u16() + (phase - VISIBLE_PHASES)).to_u8()
+    }
+}
+
+/// PPU mode corresponding to an abstract timeline phase.
+priv fn phase_mode(phase: u16) -> u8 {
+    if phase < VISIBLE_PHASES {
+        let slot: u16 = phase % 3u16
+        if slot == 0u16 { 2u8 } else if slot == 1u16 { 3u8 } else { 0u8 }
+    } else {
+        1u8
+    }
+}
+
+/// Combined STAT interrupt line: LCD on and any enabled source matches.
+priv fn ppu_line_expected(s: PpuState) -> bool {
+    if !s.lcd_on { return false }
+    let m0: bool = (s.stat_en & STAT_MODE0) != 0u8 && s.mode == 0u8
+    let m1: bool = (s.stat_en & STAT_MODE1) != 0u8 && s.mode == 1u8
+    let m2: bool = (s.stat_en & STAT_MODE2) != 0u8 && s.mode == 2u8
+    let lyc: bool = (s.stat_en & STAT_LYC) != 0u8 && s.ly == s.lyc
+    m0 || m1 || m2 || lyc
+}
+
+/// Recompute the line, update the IF latch only on a rising edge, and shift the ghost history.
+priv fn ppu_advance(old: PpuState, next: PpuState, acked: bool, fault: PpuFault) -> PpuState {
+    let mode_source: u8 = if next.mode == 3 { 0 } else { 1u8 << next.mode }
+    let coincidence: u8 = if next.ly == next.lyc { 8 } else { 0 }
+    let expected = next.lcd_on && ((mode_source | coincidence) & next.stat_en) != 0
+    let nline: bool = if fault is PpuFault.DropStatOr { false } else { expected }
+    let nif: bool = if acked {
+        false
+    } else if fault is PpuFault.LevelTrigger {
+        old.if_stat || nline
+    } else {
+        old.if_stat || (nline && !old.line)
+    }
+    PpuState {
+        lcd_on: next.lcd_on,
+        phase: next.phase,
+        ly: next.ly,
+        mode: next.mode,
+        stat_en: next.stat_en,
+        lyc: next.lyc,
+        line: nline,
+        if_stat: nif,
+        prev_line: old.line,
+        prev_if: old.if_stat,
+        ack_last: acked,
+    }
+}
+
+priv fn ppu_actions(s: PpuState, mut out: Vec<PpuAction>) {
+    if s.lcd_on {
+        out.push(PpuAction.Tick)
+        out.push(PpuAction.LcdOff)
+    } else {
+        out.push(PpuAction.LcdOn)
+    }
+    for e: u8 in 0u8..16u8 {
+        if e != s.stat_en {
+            out.push(PpuAction.WriteStat { enables: e })
+        }
+    }
+    for v in LYC_VALUES {
+        if v != s.lyc {
+            out.push(PpuAction.WriteLyc { value: v })
+        }
+    }
+    if s.if_stat {
+        out.push(PpuAction.AckStat)
+    }
+}
+
+priv fn ppu_step(m: PpuModel, s: PpuState, a: PpuAction) -> Option<PpuState> {
+    match (a) {
+        PpuAction.Tick => {
+            if !s.lcd_on { return Option.None }
+            let nphase: u16 = if s.phase + 1u16 >= PHASE_COUNT { 0u16 } else { s.phase + 1u16 }
+            // Drive the machine by mode transitions, auditing it separately
+            // against the monotonically advancing phase in ppu_check.
+            let nly = s.ly
+            if s.mode == 0 || s.mode == 1 {
+                nly = if s.ly == 153 && !(m.fault is PpuFault.LyOverflow) { 0 } else { s.ly + 1 }
+            }
+            let real_mode: u8 = if s.mode == 2 { 3 } else if s.mode == 3 { 0 } else if nly >= 144 { 1 } else { 2 }
+            let nmode: u8 = if m.fault is PpuFault.SkipVisibleMode && real_mode == 3u8 {
+                0u8
+            } else {
+                real_mode
+            }
+            let next: PpuState = PpuState {
+                phase: nphase,
+                ly: nly,
+                mode: nmode,
+                ..s
+            }
+            Option.Some { value: ppu_advance(s, next, false, m.fault) }
+        },
+        PpuAction.WriteStat { enables } => {
+            if enables >= 16u8 { return Option.None }
+            let next: PpuState = PpuState { stat_en: enables, ..s }
+            Option.Some { value: ppu_advance(s, next, false, m.fault) }
+        },
+        PpuAction.WriteLyc { value } => {
+            if value > MAX_SCANLINE { return Option.None }
+            let next: PpuState = PpuState { lyc: value, ..s }
+            Option.Some { value: ppu_advance(s, next, false, m.fault) }
+        },
+        PpuAction.AckStat => {
+            if !s.if_stat { return Option.None }
+            Option.Some { value: ppu_advance(s, s, true, m.fault) }
+        },
+        PpuAction.LcdOff => {
+            if !s.lcd_on { return Option.None }
+            let next: PpuState = if m.fault is PpuFault.NoLcdReset {
+                PpuState { lcd_on: false, ..s }
+            } else {
+                PpuState { lcd_on: false, phase: 0u16, ly: 0u8, mode: 0u8, ..s }
+            }
+            Option.Some { value: ppu_advance(s, next, false, m.fault) }
+        },
+        PpuAction.LcdOn => {
+            if s.lcd_on { return Option.None }
+            let next: PpuState = PpuState { lcd_on: true, phase: 0u16, ly: 0u8, mode: 2u8, ..s }
+            Option.Some { value: ppu_advance(s, next, false, m.fault) }
+        },
+    }
+}
+
+priv fn ppu_check(s: PpuState, mut broken: Vec<verify.FailureId>) {
+    if s.ly > MAX_SCANLINE {
+        broken.push(verify.FailureId.invariant("ly_range", verify.FailureKind.Custom("ly-out-of-0-153")))
+    }
+    if s.lyc > MAX_SCANLINE {
+        broken.push(verify.FailureId.invariant("lyc_range", verify.FailureKind.Custom("lyc-out-of-0-153")))
+    }
+    if s.mode > 3u8 {
+        broken.push(verify.FailureId.invariant("mode_range", verify.FailureKind.Custom("mode-out-of-0-3")))
+    }
+    if s.lcd_on {
+        if s.phase >= PHASE_COUNT {
+            broken.push(verify.FailureId.invariant("phase_range", verify.FailureKind.Custom("phase-out-of-range")))
+        } else if s.ly != phase_ly(s.phase) || s.mode != phase_mode(s.phase) {
+            broken.push(verify.FailureId.invariant("timeline", verify.FailureKind.Custom("ly-mode-timeline-mismatch")))
+        }
+        if s.ly < VISIBLE_LINES {
+            if s.mode == 1u8 {
+                broken.push(verify.FailureId.invariant("vblank_mode", verify.FailureKind.Custom("visible-line-mode-1")))
+            }
+        } else if s.mode != 1u8 {
+            broken.push(verify.FailureId.invariant("vblank_mode", verify.FailureKind.Custom("vblank-line-not-mode-1")))
+        }
+    } else if s.phase != 0u16 || s.ly != 0u8 || s.mode != 0u8 {
+        broken.push(verify.FailureId.invariant("lcd_reset", verify.FailureKind.Custom("lcd-off-not-reset")))
+    }
+    if s.line != ppu_line_expected(s) {
+        broken.push(verify.FailureId.invariant("stat_line", verify.FailureKind.Custom("stat-line-or-mismatch")))
+    }
+    if s.line && !s.prev_line && !s.if_stat {
+        broken.push(verify.FailureId.invariant("stat_rise", verify.FailureKind.Custom("rising-edge-missed-if")))
+    }
+    if s.if_stat && !s.prev_if && !(s.line && !s.prev_line) {
+        broken.push(verify.FailureId.invariant("stat_edge", verify.FailureKind.Custom("if-set-without-rising-edge")))
+    }
+    if s.prev_if && !s.if_stat && !s.ack_last {
+        broken.push(verify.FailureId.invariant("stat_sticky", verify.FailureKind.Custom("if-cleared-without-ack")))
+    }
+    if s.ack_last && !(s.prev_if && !s.if_stat && s.line == s.prev_line) {
+        broken.push(verify.FailureId.invariant("stat_ack", verify.FailureKind.Custom("ack-state-inconsistent")))
+    }
+}
+
+impl verify.Named<PpuAction> for PpuModel {
+    fn action_name(_m: Self, a: PpuAction) -> str {
+        match (a) {
+            PpuAction.Tick => "tick",
+            PpuAction.WriteStat { enables } => "write_stat ${enables}",
+            PpuAction.WriteLyc { value } => "write_lyc ${value}",
+            PpuAction.AckStat => "ack_stat",
+            PpuAction.LcdOff => "lcd_off",
+            PpuAction.LcdOn => "lcd_on",
+        }
+    }
+}
+
+impl verify.Model<PpuState, PpuAction> for PpuModel {
+    fn init(_m: Self, mut out: Vec<PpuState>) {
+        out.push(PpuState {
+            lcd_on: false,
+            phase: 0u16,
+            ly: 0u8,
+            mode: 0u8,
+            stat_en: 0u8,
+            lyc: 0u8,
+            line: false,
+            if_stat: false,
+            prev_line: false,
+            prev_if: false,
+            ack_last: false,
+        })
+    }
+
+    fn actions(_m: Self, s: PpuState, mut out: Vec<PpuAction>) {
+        ppu_actions(s, mut out)
+    }
+
+    fn step(m: Self, s: PpuState, a: PpuAction) -> Option<PpuState> {
+        ppu_step(m, s, a)
+    }
+
+    fn check(_m: Self, s: PpuState, mut broken: Vec<verify.FailureId>) {
+        ppu_check(s, mut broken)
+    }
+}
+
+priv fn ppu_seen(space: verify.Space<PpuState, PpuAction, verify.Exact<PpuModel, PpuState>>, ly: u8, mode: u8) -> bool {
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < space.states_len() {
+        match (space.get_cloned(i)) {
+            Option.Some { value } => {
+                if value.lcd_on && value.ly == ly && value.mode == mode {
+                    found = true
+                }
+            },
+            Option.None => (),
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+test "PPU model proves combined STAT edge blocking, mode timelines, LY range and LCD reset" {
+    let sp = verify.spec<PpuModel, PpuState, PpuAction>(PpuModel { fault: PpuFault.None })
+    let found = sp.try_explore(.{ name: "ppu_model", deadlock: true })
+    assert found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } && states > 0u64 && edges > 0u64 && depth > 0u32
+    assert found.space.is_exhausted()
+    assert ppu_seen(found.space, 0u8, 2u8)
+    assert ppu_seen(found.space, 0u8, 3u8)
+    assert ppu_seen(found.space, 0u8, 0u8)
+    assert ppu_seen(found.space, 143u8, 0u8)
+    assert ppu_seen(found.space, 144u8, 1u8)
+    assert ppu_seen(found.space, 153u8, 1u8)
+    let rises: u8 = 0
+    let acknowledged = false
+    let blocked = false
+    for i in 0..found.space.states_len() {
+        if found.space.get_cloned(i) is .Some(s) {
+            if s.line && !s.prev_line && s.if_stat && (s.stat_en == 1 || s.stat_en == 2 || s.stat_en == 4 || s.stat_en == 8) {
+                rises = rises | s.stat_en
+            }
+            if s.line && !s.if_stat && s.ack_last { acknowledged = true }
+            if s.line && s.prev_line && !s.if_stat && !s.prev_if { blocked = true }
+        }
+    }
+    assert rises == 15 && acknowledged && blocked
+    let space = sp.explore(.{ name: "ppu_model_assert", deadlock: true })
+    assert space.is_exhausted()
+}
+
+priv fn ppu_mutant_op(fault: PpuFault) -> str {
+    let proof = verify.spec<PpuModel, PpuState, PpuAction>(PpuModel { fault }).try_explore(.{ name: "ppu_mutant" }).verdict
+    match (proof) {
+        verify.Proof.Violated { id, .. } => id.op,
+        _ => "",
+    }
+}
+
+test "PPU invariants independently reject planted STAT, timeline, LY and LCD-reset faults" {
+    assert ppu_mutant_op(PpuFault.LevelTrigger) == "stat_edge"
+    assert ppu_mutant_op(PpuFault.DropStatOr) == "stat_line"
+    assert ppu_mutant_op(PpuFault.SkipVisibleMode) == "timeline"
+    assert ppu_mutant_op(PpuFault.LyOverflow) == "ly_range"
+    assert ppu_mutant_op(PpuFault.NoLcdReset) == "lcd_reset"
+}
+
+// Hold the beam still and acknowledge IF between writes. CGB avoids the
+// transient all-enables pulse of a DMG STAT write.
+@tag("hardware")
+test "hardware CGB STAT writes only interrupt on a new combined edge" {
+    verify.property(verify.TrialOptions { name: "cgb_stat", trials: 64 }) { mut t =>
+        let p = gb_core.PpuState.post_boot(gb_core.MODEL_CGB)
+        let bus = gb_core.BusState.post_boot(gb_core.MODEL_CGB)
+        let mem = gb_core.GbMem.new()
+        let mode = t.pick(4).to_u8()
+        p.mode = gb_core.PpuMode(mode)
+        let ly: u8 = if mode == 1 { 144 } else { 42 }
+        p.ly = gb_core.Scanline(ly)
+        p.phys_line = p.ly
+        p.stat = 0x80 | mode
+        p.lyc_eq = false
+        let line = false
+        let mask: u8 = 0
+        let lyc: u8 = 0
+        let ok = true
+        for _i in 0..32 {
+            bus.if_reg = 0
+            if t.draw<bool>() {
+                mask = t.draw<u8>() & 0x78
+                gb_core.ppu_write(mut p, mut bus, mut mem, gb_core.MODEL_CGB, 0xFF41, mask)
+            } else {
+                lyc = if t.draw<bool>() { ly } else { 0 }
+                gb_core.ppu_write(mut p, mut bus, mut mem, gb_core.MODEL_CGB, 0xFF45, lyc)
+            }
+            let next = (mode < 3 && (mask & (8u8 << mode)) != 0) || (ly == lyc && (mask & 0x40) != 0)
+            if p.stat_irq_line != next || ((bus.if_reg & gb_core.IRQ_STAT) != 0) != (!line && next) { ok = false }
+            line = next
+        }
+        gb_core.ppu_write(mut p, mut bus, mut mem, gb_core.MODEL_CGB, 0xFF40, 0)
+        ok && p.ly == 0 && p.mode == 0 && !p.stat_irq_line
+    }
+}

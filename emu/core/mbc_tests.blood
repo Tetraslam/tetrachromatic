@@ -1,0 +1,2009 @@
+namespace gb_core
+
+priv fn d1_rom(len: u64) -> Vec<u8> {
+    std.Vec.zeroed_u8(len)
+}
+
+priv fn d1_header_rom(cart: u8, rom_code: u8, ram_code: u8) -> Vec<u8> {
+    let rom = d1_rom(0x150)
+    rom[0x147] = cart
+    rom[0x148] = rom_code
+    rom[0x149] = ram_code
+    rom
+}
+
+priv fn d1_put_title(mut rom: Vec<u8>, title: str) {
+    for i in 0..title.len() {
+        rom[0x134 + i] = title.byte(i)
+    }
+}
+
+priv fn d1_fix_header_checksum(mut rom: Vec<u8>) {
+    let x: u64 = 0
+    for i in 0x134..=0x14C {
+        x = (x + 255 - rom[i].to_u64()) % 256
+    }
+    rom[0x14D] = x.to_u8()
+}
+
+priv fn d1_fix_global_checksum(mut rom: Vec<u8>) {
+    let sum: u64 = 0
+    for i in 0..rom.len() {
+        if i != 0x14E && i != 0x14F {
+            sum = (sum + rom[i].to_u64()) % 65536
+        }
+    }
+    rom[0x14E] = ((sum >> 8) % 256).to_u8()
+    rom[0x14F] = (sum % 256).to_u8()
+}
+
+priv fn d1_fix_checksums(mut rom: Vec<u8>) {
+    d1_fix_header_checksum(mut rom)
+    d1_fix_global_checksum(mut rom)
+}
+
+priv fn d1_fill_logo(mut rom: Vec<u8>) {
+    for i in 0..0x30 {
+        rom[0x104 + i] = ((i % 255) + 1).to_u8()
+    }
+}
+
+test "mbc header parses title and raw fields" {
+    let rom = d1_header_rom(0x03, 0x01, 0x03)
+    d1_put_title(mut rom, "TETRA")
+    rom[0x13A] = 0x5A
+    rom[0x143] = 0xC0
+    d1_fix_checksums(mut rom)
+    let h = parse_header(rom)
+    assert h.title == "TETRA"
+    assert h.cgb_flag == 0xC0
+    assert h.cart_type == 0x03
+    assert h.rom_size_code == 0x01
+    assert h.ram_size_code == 0x03
+    assert h.header_checksum_ok
+    assert h.global_checksum_ok
+}
+
+test "mbc header title spans eleven bytes on cgb and sixteen bytes on dmg" {
+    // CGB (0xC0 / 0x80): 11-byte title at 0x0134..0x013E (does not include 4-byte manufacturer code at 0x013F..0x0142)
+    let rom = d1_rom(0x150)
+    d1_put_title(mut rom, "MBC3RTCTESTRTC3")
+    rom[0x143] = 0x80
+    let h_cgb80 = parse_header(rom)
+    assert h_cgb80.title.len() == 11
+    assert h_cgb80.title == "MBC3RTCTEST"
+    assert h_cgb80.cgb_flag == 0x80
+
+    rom[0x143] = 0xC0
+    let h_cgb = parse_header(rom)
+    assert h_cgb.title.len() == 11
+    assert h_cgb.title == "MBC3RTCTEST"
+    assert h_cgb.cgb_flag == 0xC0
+
+    // DMG (bit 7 clear): 16-byte title at 0x0134..0x0143
+    for i in 0x134..=0x143 {
+        rom[i] = 0x41
+    }
+    let h_dmg = parse_header(rom)
+    assert h_dmg.title.len() == 16
+    assert h_dmg.title == "AAAAAAAAAAAAAAAA"
+
+    // NUL truncation
+    rom[0x136] = 0x00
+    let h2 = parse_header(rom)
+    assert h2.title == "AA"
+    rom[0x134] = 0x00
+    let h3 = parse_header(rom)
+    assert h3.title == ""
+}
+
+test "mbc header checksum valid and independent corruption" {
+    let rom = d1_header_rom(0x01, 0x01, 0x00)
+    d1_put_title(mut rom, "CHECK")
+    d1_fix_checksums(mut rom)
+    let ok = parse_header(rom)
+    assert ok.header_checksum_ok
+    assert ok.global_checksum_ok
+
+    rom[0x134] = 0x58
+    d1_fix_global_checksum(mut rom)
+    let bad_h = parse_header(rom)
+    assert bad_h.header_checksum_ok == false
+    assert bad_h.global_checksum_ok
+
+    rom[0x134] = 0x43
+    d1_fix_checksums(mut rom)
+    rom[0x14F] = rom[0x14F] ^ 0xFF
+    let bad_g = parse_header(rom)
+    assert bad_g.header_checksum_ok
+    assert bad_g.global_checksum_ok == false
+
+    rom[0x14F] = rom[0x14F] ^ 0xFF
+    rom[0x0010] = 0x7F
+    let bad_data = parse_header(rom)
+    assert bad_data.header_checksum_ok
+    assert bad_data.global_checksum_ok == false
+}
+
+test "mbc header checksum length boundaries and empty rom" {
+    let r14d = d1_rom(0x14D)
+    let h14d = parse_header(r14d)
+    assert h14d.header_checksum_ok == false
+    assert h14d.global_checksum_ok == false
+    assert h14d.cart_type == 0x00
+    assert h14d.rom_size_code == 0x00
+    assert h14d.ram_size_code == 0x00
+
+    let r14e = d1_rom(0x14E)
+    d1_fix_header_checksum(mut r14e)
+    let h14e = parse_header(r14e)
+    assert h14e.header_checksum_ok
+    assert h14e.global_checksum_ok == false
+
+    let r14f = d1_rom(0x14F)
+    d1_fix_header_checksum(mut r14f)
+    let h14f = parse_header(r14f)
+    assert h14f.header_checksum_ok
+    assert h14f.global_checksum_ok == false
+
+    let empty: Vec<u8> = []
+    let he = parse_header(empty)
+    assert he.title == ""
+    assert he.cgb_flag == 0x00
+    assert he.cart_type == 0x00
+    assert he.rom_size_code == 0x00
+    assert he.ram_size_code == 0x00
+    assert he.header_checksum_ok == false
+    assert he.global_checksum_ok == false
+}
+
+test "mbc header global checksum is big endian and wraps sixteen bits" {
+    let rom = d1_rom(0x150)
+    for i in 0..0x14E {
+        rom[i] = 0xFF
+    }
+    rom[0x14E] = 0x4C
+    rom[0x14F] = 0xB2
+    let ok = parse_header(rom)
+    assert ok.global_checksum_ok
+    assert ok.header_checksum_ok == false
+    rom[0x14E] = 0xB2
+    rom[0x14F] = 0x4C
+    let swapped = parse_header(rom)
+    assert swapped.global_checksum_ok == false
+}
+
+test "mbc model detect reads cgb flag bit seven" {
+    let rom = d1_rom(0x150)
+    rom[0x143] = 0xC0
+    assert mbc_detect_model(rom) == HwModel(MODEL_CGB)
+    rom[0x143] = 0x80
+    assert mbc_detect_model(rom) == HwModel(MODEL_CGB)
+    rom[0x143] = 0x81
+    assert mbc_detect_model(rom) == HwModel(MODEL_CGB)
+    rom[0x143] = 0x00
+    assert mbc_detect_model(rom) == HwModel(MODEL_DMG)
+    rom[0x143] = 0x40
+    assert mbc_detect_model(rom) == HwModel(MODEL_DMG)
+    rom[0x143] = 0x7F
+    assert mbc_detect_model(rom) == HwModel(MODEL_DMG)
+    rom[0x143] = 0xFF
+    assert mbc_detect_model(rom) == HwModel(MODEL_CGB)
+
+    let short = d1_rom(0x143)
+    assert mbc_detect_model(short) == HwModel(MODEL_DMG)
+    let exact = d1_rom(0x144)
+    exact[0x143] = 0xC0
+    assert mbc_detect_model(exact) == HwModel(MODEL_CGB)
+    let empty: Vec<u8> = []
+    assert mbc_detect_model(empty) == HwModel(MODEL_DMG)
+}
+
+test "mbc init rom only variants" {
+    let r0 = d1_header_rom(0x00, 0x00, 0x00)
+    let m0 = mbc_init(r0)
+    assert m0.mbc_type == MBC_ROM_ONLY
+    assert m0.has_ram == false
+    assert m0.has_battery == false
+    assert m0.rom_bank_count == 2
+    assert m0.ram_bank_count == 0
+    assert m0.ram_enabled == false
+    assert m0.is_mbc1m == false
+
+    let r8 = d1_header_rom(0x08, 0x01, 0x02)
+    let m8 = mbc_init(r8)
+    assert m8.mbc_type == MBC_ROM_ONLY
+    assert m8.has_ram
+    assert m8.has_battery == false
+    assert m8.ram_enabled
+    assert m8.rom_bank_count == 4
+    assert m8.ram_bank_count == 1
+
+    let r9 = d1_header_rom(0x09, 0x02, 0x03)
+    let m9 = mbc_init(r9)
+    assert m9.mbc_type == MBC_ROM_ONLY
+    assert m9.has_ram
+    assert m9.has_battery
+    assert m9.ram_enabled
+    assert m9.rom_bank_count == 8
+    assert m9.ram_bank_count == 1
+}
+
+test "mbc init mbc1 variants and bank counts" {
+    let r1 = d1_header_rom(0x01, 0x00, 0x00)
+    let m1 = mbc_init(r1)
+    assert m1.mbc_type == MBC_MBC1
+    assert m1.has_ram == false
+    assert m1.has_battery == false
+    assert m1.rom_bank_count == 2
+    assert m1.ram_bank_count == 0
+    assert m1.ram_enabled == false
+    assert m1.rom_bank_lo == 1
+    assert m1.rom_bank_hi == 0
+    assert m1.ram_bank == RamBank4(0)
+    assert m1.banking_mode == 0
+    assert m1.rom_bank_effective == RomBank9(1)
+    assert m1.is_mbc1m == false
+
+    let r2 = d1_header_rom(0x02, 0x01, 0x02)
+    let m2 = mbc_init(r2)
+    assert m2.mbc_type == MBC_MBC1
+    assert m2.has_ram
+    assert m2.has_battery == false
+    assert m2.rom_bank_count == 4
+    assert m2.ram_bank_count == 1
+
+    let rom = d1_header_rom(0x03, 0x02, 0x03)
+    let m3 = mbc_init(rom)
+    assert m3.has_ram
+    assert m3.has_battery
+    assert m3.rom_bank_count == 8
+    assert m3.ram_bank_count == 4
+
+    rom[0x149] = 0x04
+    assert mbc_init(rom).ram_bank_count == 4
+    rom[0x149] = 0x05
+    assert mbc_init(rom).ram_bank_count == 4
+    rom[0x149] = 0x01
+    assert mbc_init(rom).ram_bank_count == 1
+    // +RAM cart (0x03/0x02) with ram_size_code == 0 provisions 1 bank (8 KiB) for Blargg halt_bug/interrupt_time
+    rom[0x149] = 0x00
+    assert mbc_init(rom).ram_bank_count == 1
+    assert mbc_init(rom).has_ram
+    // Non-RAM cart (0x01) with ram_size_code == 0 has 0 RAM banks
+    rom[0x147] = 0x01
+    assert mbc_init(rom).ram_bank_count == 0
+    assert mbc_init(rom).has_ram == false
+    rom[0x147] = 0x03
+
+    rom[0x148] = 0x00
+    for code in 0..=8 {
+        rom[0x148] = code.to_u8()
+        assert mbc_init(rom).rom_bank_count == (2u64 << code).to_u16()
+    }
+}
+
+test "mbc init mbc2 and battery table" {
+    let rom = d1_header_rom(0x05, 0x01, 0x00)
+    let m = mbc_init(rom)
+    assert m.mbc_type == MBC_MBC2
+    assert m.has_ram
+    assert m.has_battery == false
+    assert m.has_rtc == false
+    assert m.has_rumble == false
+    assert m.rom_bank_count == 4
+    assert m.ram_enabled == false
+    assert m.rom_bank_lo == 1
+    assert m.rom_bank_hi == 0
+    assert m.ram_bank == RamBank4(0)
+    assert m.banking_mode == 0
+    assert m.rom_bank_effective == RomBank9(1)
+    assert m.is_mbc1m == false
+
+    rom[0x147] = 0x06
+    let b = mbc_init(rom)
+    assert b.mbc_type == MBC_MBC2
+    assert b.has_ram
+    assert b.has_battery
+
+    let battery_types = [0x03u8, 0x06u8, 0x09u8, 0x0Fu8, 0x10u8, 0x13u8, 0x1Bu8, 0x1Eu8]
+    for c in battery_types {
+        let r = d1_header_rom(c, 0x00, 0x00)
+        assert mbc_init(r).has_battery
+    }
+    let no_battery = [0x00u8, 0x01u8, 0x02u8, 0x05u8, 0x08u8]
+    for c in no_battery {
+        let r = d1_header_rom(c, 0x00, 0x00)
+        assert mbc_init(r).has_battery == false
+    }
+}
+
+test "mbc mbc1m detection and banking" {
+    let rom = d1_rom(0x40134)
+    rom[0x147] = 0x01
+    rom[0x148] = 0x05
+    d1_fill_logo(mut rom)
+    rom[0x0000] = 0xA0
+    rom[0x4000] = 0xA1
+    rom[0x40000] = 0xB0
+    rom[0x40004] = 0xB4
+
+    let plain = mbc_init(rom)
+    assert plain.mbc_type == MBC_MBC1
+    assert plain.is_mbc1m == false
+    assert plain.rom_bank_count == 64
+    mbc_write_rom(mut plain, rom, 0x4000u16, 0x01)
+    mbc_write_rom(mut plain, rom, 0x2000u16, 0x01)
+    assert plain.rom_bank_effective == RomBank9(33)
+    assert mbc_read_rom(plain, rom, 0x4000u16) == 0xFF
+
+    for i in 0..0x30 {
+        let b = rom[0x104 + i]
+        rom[0x40104 + i] = b
+    }
+    let mbc = mbc_init(rom)
+    assert mbc.is_mbc1m
+    assert mbc.rom_bank_count == 64
+    assert mbc.rom_bank_lo == 1
+    assert mbc.rom_bank_effective == RomBank9(1)
+    assert mbc_read_rom(mbc, rom, 0x0000u16) == 0xA0
+    assert mbc_read_rom(mbc, rom, 0x4000u16) == 0xA1
+
+    mbc_write_rom(mut mbc, rom, 0x2000u16, 0x10)
+    assert mbc.rom_bank_lo == 0x10
+    assert mbc.rom_bank_effective == RomBank9(0)
+    assert mbc_read_rom(mbc, rom, 0x4000u16) == 0xA0
+
+    mbc_write_rom(mut mbc, rom, 0x2000u16, 0x00)
+    assert mbc.rom_bank_lo == 0x00
+    assert mbc.rom_bank_effective == RomBank9(1)
+    assert mbc_read_rom(mbc, rom, 0x4000u16) == 0xA1
+
+    mbc_write_rom(mut mbc, rom, 0x2000u16, 0x20)
+    assert mbc.rom_bank_lo == 0x00
+    assert mbc.rom_bank_effective == RomBank9(1)
+
+    mbc_write_rom(mut mbc, rom, 0x2000u16, 0x11)
+    assert mbc.rom_bank_lo == 0x11
+    assert mbc.rom_bank_effective == RomBank9(1)
+    assert mbc_read_rom(mbc, rom, 0x4000u16) == 0xA1
+
+    mbc_write_rom(mut mbc, rom, 0x2000u16, 0x1F)
+    assert mbc.rom_bank_lo == 0x1F
+    assert mbc.rom_bank_effective == RomBank9(15)
+
+    mbc_write_rom(mut mbc, rom, 0x4000u16, 0x01)
+    assert mbc.rom_bank_hi == 0x01
+    assert mbc.rom_bank_effective == RomBank9(31)
+    assert mbc_read_rom(mbc, rom, 0x4000u16) == 0xFF
+
+    mbc_write_rom(mut mbc, rom, 0x4000u16, 0x03)
+    assert mbc.rom_bank_effective == RomBank9(63)
+    assert mbc_read_rom(mbc, rom, 0x4000u16) == 0xFF
+
+    mbc_write_rom(mut mbc, rom, 0x4000u16, 0x00)
+    mbc_write_rom(mut mbc, rom, 0x2000u16, 0x01)
+    assert mbc.rom_bank_effective == RomBank9(1)
+
+    mbc_write_rom(mut mbc, rom, 0x6000u16, 0x01)
+    assert mbc.banking_mode == 1
+    assert mbc_read_rom(mbc, rom, 0x0000u16) == 0xA0
+    assert mbc_read_rom(mbc, rom, 0x4000u16) == 0xA1
+
+    mbc_write_rom(mut mbc, rom, 0x4000u16, 0x01)
+    assert mbc.rom_bank_effective == RomBank9(17)
+    assert mbc_read_rom(mbc, rom, 0x0000u16) == 0xB0
+    assert mbc_read_rom(mbc, rom, 0x0004u16) == 0xB4
+    assert mbc_read_rom(mbc, rom, 0x4000u16) == 0xFF
+
+    mbc_write_rom(mut mbc, rom, 0x4000u16, 0x02)
+    assert mbc.rom_bank_effective == RomBank9(33)
+    assert mbc_read_rom(mbc, rom, 0x0000u16) == 0xFF
+
+    mbc_write_rom(mut mbc, rom, 0x4000u16, 0x03)
+    assert mbc.rom_bank_effective == RomBank9(49)
+    assert mbc_read_rom(mbc, rom, 0x0000u16) == 0xFF
+
+    mbc_write_rom(mut mbc, rom, 0x6000u16, 0x02)
+    assert mbc.banking_mode == 0
+    assert mbc_read_rom(mbc, rom, 0x0000u16) == 0xA0
+    assert mbc.rom_bank_effective == RomBank9(49)
+
+    rom[0x148] = 0x04
+    assert mbc_init(rom).is_mbc1m == false
+    rom[0x148] = 0x05
+    rom[0x147] = 0x00
+    assert mbc_init(rom).is_mbc1m == false
+    rom[0x147] = 0x01
+    rom[0x40120] = rom[0x40120] ^ 0xFF
+    assert mbc_init(rom).is_mbc1m == false
+    rom[0x40120] = rom[0x40120] ^ 0xFF
+    rom[0x40104] = rom[0x40104] ^ 0xFF
+    assert mbc_init(rom).is_mbc1m == false
+}
+
+test "mbc mbc1 bank register and wrapping" {
+    let rom = d1_rom(0x8000)
+    rom[0x147] = 0x01
+    rom[0x148] = 0x05
+    rom[0x0000] = 0xA0
+    rom[0x4000] = 0xA1
+    let mbc = mbc_init(rom)
+    assert mbc.rom_bank_count == 64
+    assert mbc.rom_bank_effective == RomBank9(1)
+    assert mbc_read_rom(mbc, rom, 0x0000u16) == 0xA0
+    assert mbc_read_rom(mbc, rom, 0x4000u16) == 0xA1
+
+    mbc_write_rom(mut mbc, rom, 0x2000u16, 0x01)
+    assert mbc.rom_bank_lo == 0x01
+    assert mbc.rom_bank_effective == RomBank9(1)
+    mbc_write_rom(mut mbc, rom, 0x2000u16, 0x00)
+    assert mbc.rom_bank_lo == 0x00
+    assert mbc.rom_bank_effective == RomBank9(1)
+    mbc_write_rom(mut mbc, rom, 0x2000u16, 0x20)
+    assert mbc.rom_bank_lo == 0x00
+    assert mbc.rom_bank_effective == RomBank9(1)
+    mbc_write_rom(mut mbc, rom, 0x2000u16, 0x21)
+    assert mbc.rom_bank_lo == 0x01
+    assert mbc.rom_bank_effective == RomBank9(1)
+    mbc_write_rom(mut mbc, rom, 0x2000u16, 0x1F)
+    assert mbc.rom_bank_lo == 0x1F
+    assert mbc.rom_bank_effective == RomBank9(31)
+
+    mbc_write_rom(mut mbc, rom, 0x4000u16, 0x01)
+    assert mbc.rom_bank_hi == 0x01
+    assert mbc.rom_bank_effective == RomBank9(63)
+    mbc_write_rom(mut mbc, rom, 0x2000u16, 0x00)
+    assert mbc.rom_bank_effective == RomBank9(33)
+    mbc_write_rom(mut mbc, rom, 0x4000u16, 0xFF)
+    assert mbc.rom_bank_hi == 0x03
+    assert mbc.rom_bank_effective == RomBank9(33)
+    mbc_write_rom(mut mbc, rom, 0x4000u16, 0x00)
+    mbc_write_rom(mut mbc, rom, 0x2000u16, 0xE1)
+    assert mbc.rom_bank_lo == 0x01
+    assert mbc.rom_bank_effective == RomBank9(1)
+    assert mbc_read_rom(mbc, rom, 0x0000u16) == 0xA0
+    assert mbc_read_rom(mbc, rom, 0x4000u16) == 0xA1
+
+    let rom4 = d1_rom(0x8000)
+    rom4[0x147] = 0x01
+    rom4[0x148] = 0x01
+    rom4[0x0000] = 0xB0
+    rom4[0x4000] = 0xB1
+    let m4 = mbc_init(rom4)
+    assert m4.rom_bank_count == 4
+    mbc_write_rom(mut m4, rom4, 0x2000u16, 0x04)
+    assert m4.rom_bank_effective == RomBank9(0)
+    assert mbc_read_rom(m4, rom4, 0x0000u16) == 0xB0
+    assert mbc_read_rom(m4, rom4, 0x4000u16) == 0xB0
+    mbc_write_rom(mut m4, rom4, 0x2000u16, 0x05)
+    assert m4.rom_bank_effective == RomBank9(1)
+    assert mbc_read_rom(m4, rom4, 0x4000u16) == 0xB1
+    mbc_write_rom(mut m4, rom4, 0x2000u16, 0x00)
+    assert m4.rom_bank_effective == RomBank9(1)
+    mbc_write_rom(mut m4, rom4, 0x2000u16, 0x03)
+    assert m4.rom_bank_effective == RomBank9(3)
+    assert mbc_read_rom(m4, rom4, 0x4000u16) == 0xFF
+    mbc_write_rom(mut m4, rom4, 0x2000u16, 0x02)
+    assert m4.rom_bank_effective == RomBank9(2)
+    assert mbc_read_rom(m4, rom4, 0x4000u16) == 0xFF
+}
+
+test "mbc mbc1 mode one rom0 and ram banking" {
+    let rom = d1_rom(0x8000)
+    rom[0x147] = 0x03
+    rom[0x148] = 0x05
+    rom[0x149] = 0x03
+    rom[0x0000] = 0xA0
+    rom[0x4000] = 0xA1
+    let mbc = mbc_init(rom)
+    assert mbc.rom_bank_count == 64
+    assert mbc.ram_bank_count == 4
+    assert mbc.banking_mode == 0
+    let mem = GbMem.new()
+    mbc_write_rom(mut mbc, rom, 0x0000u16, 0x0A)
+    assert mbc.ram_enabled
+
+    mbc_write_rom(mut mbc, rom, 0x2000u16, 0x02)
+    assert mbc.rom_bank_effective == RomBank9(2)
+    mbc_write_rom(mut mbc, rom, 0x4000u16, 0x01)
+    assert mbc.rom_bank_effective == RomBank9(34)
+    assert mbc.ram_bank == RamBank4(0)
+    assert mbc_read_rom(mbc, rom, 0x0000u16) == 0xA0
+    assert mbc_read_rom(mbc, rom, 0x4000u16) == 0xFF
+
+    mbc_write_rom(mut mbc, rom, 0x6000u16, 0x02)
+    assert mbc.banking_mode == 0
+    mbc_write_rom(mut mbc, rom, 0x6000u16, 0x01)
+    assert mbc.banking_mode == 1
+    assert mbc_read_rom(mbc, rom, 0x0000u16) == 0xFF
+    assert mbc.ram_bank == RamBank4(1)
+
+    mbc_write_rom(mut mbc, rom, 0x4000u16, 0x00)
+    assert mbc.ram_bank == RamBank4(0)
+    assert mbc_read_rom(mbc, rom, 0x0000u16) == 0xA0
+    mbc_write_sram(mut mbc, mut mem, 0xA000u16, 0x20)
+
+    mbc_write_rom(mut mbc, rom, 0x4000u16, 0x01)
+    assert mbc.ram_bank == RamBank4(1)
+    assert mbc_read_rom(mbc, rom, 0x0000u16) == 0xFF
+    mbc_write_sram(mut mbc, mut mem, 0xA000u16, 0x11)
+
+    mbc_write_rom(mut mbc, rom, 0x4000u16, 0x02)
+    assert mbc.ram_bank == RamBank4(2)
+    assert mbc_read_rom(mbc, rom, 0x0000u16) == 0xA0
+    mbc_write_sram(mut mbc, mut mem, 0xA000u16, 0x12)
+
+    mbc_write_rom(mut mbc, rom, 0x4000u16, 0x03)
+    assert mbc.ram_bank == RamBank4(3)
+    assert mbc_read_rom(mbc, rom, 0x0000u16) == 0xFF
+    mbc_write_sram(mut mbc, mut mem, 0xA000u16, 0x13)
+
+    assert mbc_read_sram(mbc, mem, 0xA000u16) == 0x13
+    mbc_write_rom(mut mbc, rom, 0x4000u16, 0x02)
+    assert mbc_read_sram(mbc, mem, 0xA000u16) == 0x12
+    mbc_write_rom(mut mbc, rom, 0x4000u16, 0x01)
+    assert mbc_read_sram(mbc, mem, 0xA000u16) == 0x11
+    mbc_write_rom(mut mbc, rom, 0x4000u16, 0x00)
+    assert mbc_read_sram(mbc, mem, 0xA000u16) == 0x20
+    assert mem.sram[0] == 0x20
+    assert mem.sram[0x2000] == 0x11
+    assert mem.sram[0x4000] == 0x12
+    assert mem.sram[0x6000] == 0x13
+
+    mbc_write_rom(mut mbc, rom, 0x4000u16, 0x03)
+    mbc_write_rom(mut mbc, rom, 0x6000u16, 0x00)
+    assert mbc.banking_mode == 0
+    assert mbc.ram_bank == RamBank4(0)
+    assert mbc_read_sram(mbc, mem, 0xA000u16) == 0x20
+    assert mbc_read_rom(mbc, rom, 0x0000u16) == 0xA0
+}
+
+test "mbc mbc1 sram gating and bounds" {
+    let rom = d1_header_rom(0x03, 0x00, 0x02)
+    let mbc = mbc_init(rom)
+    assert mbc.has_ram
+    assert mbc.ram_bank_count == 1
+    assert mbc.ram_enabled == false
+    let mem = GbMem.new()
+
+    assert mbc_read_sram(mbc, mem, 0xA000u16) == 0xFF
+    mbc_write_sram(mut mbc, mut mem, 0xA000u16, 0x55)
+    assert mbc.sram_dirty == false
+    assert mem.sram[0] == 0x00
+
+    mbc_write_rom(mut mbc, rom, 0x0000u16, 0x1A)
+    assert mbc.ram_enabled
+    mbc_write_sram(mut mbc, mut mem, 0xA000u16, 0x55)
+    assert mbc.sram_dirty
+    assert mbc_read_sram(mbc, mem, 0xA000u16) == 0x55
+    assert mem.sram[0] == 0x55
+    mbc_write_sram(mut mbc, mut mem, 0xBFFFu16, 0xAA)
+    assert mbc_read_sram(mbc, mem, 0xBFFFu16) == 0xAA
+    assert mem.sram[0x1FFF] == 0xAA
+
+    assert mbc_read_sram(mbc, mem, 0x9FFFu16) == 0xFF
+    assert mbc_read_sram(mbc, mem, 0xC000u16) == 0xFF
+    mbc_write_sram(mut mbc, mut mem, 0x9FFFu16, 0x77)
+    mbc_write_sram(mut mbc, mut mem, 0xC000u16, 0x77)
+    assert mbc_read_sram(mbc, mem, 0xA000u16) == 0x55
+
+    mbc_write_rom(mut mbc, rom, 0x0000u16, 0x0B)
+    assert mbc.ram_enabled == false
+    assert mbc_read_sram(mbc, mem, 0xA000u16) == 0xFF
+    mbc_write_sram(mut mbc, mut mem, 0xA000u16, 0x66)
+    assert mem.sram[0] == 0x55
+    mbc_write_rom(mut mbc, rom, 0x2000u16, 0x0A)
+    assert mbc.ram_enabled == false
+    mbc_write_rom(mut mbc, rom, 0x1FFFu16, 0xFA)
+    assert mbc.ram_enabled
+    assert mbc_read_sram(mbc, mem, 0xA000u16) == 0x55
+
+    mbc_write_rom(mut mbc, rom, 0x6000u16, 0x01)
+    mbc_write_rom(mut mbc, rom, 0x4000u16, 0x03)
+    assert mbc.ram_bank == RamBank4(0)
+    assert mbc_read_sram(mbc, mem, 0xA000u16) == 0x55
+
+    rom[0x147] = 0x01
+    let no_ram = mbc_init(rom)
+    assert no_ram.has_ram == false
+    assert mbc_read_sram(no_ram, mem, 0xA000u16) == 0xFF
+    mbc_write_sram(mut no_ram, mut mem, 0xA000u16, 0x99)
+    assert no_ram.sram_dirty == false
+    assert mem.sram[0] == 0x55
+}
+
+test "mbc rom-only sram direct access" {
+    let rom = d1_header_rom(0x08, 0x00, 0x02)
+    let mbc = mbc_init(rom)
+    assert mbc.mbc_type == MBC_ROM_ONLY
+    assert mbc.has_ram
+    assert mbc.has_battery == false
+    assert mbc.ram_enabled
+    assert mbc.ram_bank_count == 1
+    let mem = GbMem.new()
+
+    assert mbc_read_sram(mbc, mem, 0xA000u16) == 0x00
+    mbc_write_sram(mut mbc, mut mem, 0xA000u16, 0x42)
+    assert mbc.sram_dirty
+    assert mem.sram[0] == 0x42
+    assert mbc_read_sram(mbc, mem, 0xA000u16) == 0x42
+    mbc_write_sram(mut mbc, mut mem, 0xBFFFu16, 0xA5)
+    assert mem.sram[0x1FFF] == 0xA5
+    assert mbc_read_sram(mbc, mem, 0xBFFFu16) == 0xA5
+
+    mbc_write_rom(mut mbc, rom, 0x0000u16, 0x00)
+    assert mbc.ram_enabled
+    assert mbc_read_sram(mbc, mem, 0xA000u16) == 0x42
+
+    assert mbc_read_sram(mbc, mem, 0x9FFFu16) == 0xFF
+    assert mbc_read_sram(mbc, mem, 0xC000u16) == 0xFF
+    mbc_write_sram(mut mbc, mut mem, 0x9FFFu16, 0x77)
+    mbc_write_sram(mut mbc, mut mem, 0xC000u16, 0x77)
+    assert mem.sram[0] == 0x42
+    assert mem.sram[0x1FFF] == 0xA5
+
+    rom[0x147] = 0x09
+    let bat = mbc_init(rom)
+    assert bat.has_ram
+    assert bat.has_battery
+    assert bat.ram_enabled
+    mbc_write_sram(mut bat, mut mem, 0xA010u16, 0x3C)
+    assert mbc_read_sram(bat, mem, 0xA010u16) == 0x3C
+    assert mem.sram[0x10] == 0x3C
+
+    rom[0x147] = 0x00
+    rom[0x149] = 0x00
+    let none = mbc_init(rom)
+    assert none.has_ram == false
+    assert none.ram_enabled == false
+    assert mbc_read_sram(none, mem, 0xA000u16) == 0xFF
+    mbc_write_sram(mut none, mut mem, 0xA000u16, 0x11)
+    assert none.sram_dirty == false
+    assert mem.sram[0] == 0x42
+}
+
+test "mbc rom-only reads rom and ignores writes" {
+    let rom = d1_rom(0x8000)
+    rom[0x147] = 0x00
+    rom[0x0000] = 0x11
+    rom[0x1234] = 0x22
+    rom[0x7FFF] = 0x33
+    let mbc = mbc_init(rom)
+    assert mbc.mbc_type == MBC_ROM_ONLY
+    assert mbc.has_ram == false
+    assert mbc.rom_bank_count == 2
+    assert mbc_read_rom(mbc, rom, 0x0000u16) == 0x11
+    assert mbc_read_rom(mbc, rom, 0x1234u16) == 0x22
+    assert mbc_read_rom(mbc, rom, 0x7FFFu16) == 0x33
+    mbc_write_rom(mut mbc, rom, 0x0000u16, 0x0A)
+    mbc_write_rom(mut mbc, rom, 0x2000u16, 0x05)
+    mbc_write_rom(mut mbc, rom, 0x6000u16, 0x01)
+    assert mbc.ram_enabled == false
+    assert mbc_read_rom(mbc, rom, 0x0000u16) == 0x11
+    assert mbc_read_rom(mbc, rom, 0x1234u16) == 0x22
+    assert mbc_read_rom(mbc, rom, 0x7FFFu16) == 0x33
+}
+
+test "mbc rom-only and empty rom bounds safety" {
+    let rom = d1_rom(0x150)
+    rom[0x147] = 0x00
+    rom[0x00] = 0x7E
+    let mbc = mbc_init(rom)
+    assert mbc_read_rom(mbc, rom, 0x0000u16) == 0x7E
+    assert mbc_read_rom(mbc, rom, 0x00FFu16) == 0x00
+    assert mbc_read_rom(mbc, rom, 0x014Fu16) == 0x00
+    assert mbc_read_rom(mbc, rom, 0x0150u16) == 0xFF
+    assert mbc_read_rom(mbc, rom, 0x4000u16) == 0xFF
+    assert mbc_read_rom(mbc, rom, 0x7FFFu16) == 0xFF
+
+    let empty: Vec<u8> = []
+    assert mbc_read_rom(mbc, empty, 0x0000u16) == 0xFF
+    assert mbc_read_rom(mbc, empty, 0x7FFFu16) == 0xFF
+    let none = mbc_init(empty)
+    assert none.mbc_type == MBC_ROM_ONLY
+    assert none.rom_bank_count == 2
+    assert none.has_ram == false
+    let mem = GbMem.new()
+    assert mbc_read_sram(none, mem, 0xA000u16) == 0xFF
+    mbc_write_sram(mut none, mut mem, 0xA000u16, 0x12)
+    assert none.sram_dirty == false
+    mbc_write_rom(mut none, empty, 0x2000u16, 0x05)
+}
+
+test "mbc mbc2 init and register decode" {
+    let rom = d1_header_rom(0x05, 0x01, 0x00)
+    let mbc = mbc_init(rom)
+    assert mbc.mbc_type == MBC_MBC2
+    assert mbc.has_ram
+    assert mbc.has_battery == false
+    assert mbc.has_rtc == false
+    assert mbc.has_rumble == false
+    assert mbc.rom_bank_count == 4
+    assert mbc.ram_enabled == false
+    assert mbc.rom_bank_lo == 1
+    assert mbc.rom_bank_hi == 0
+    assert mbc.ram_bank == RamBank4(0)
+    assert mbc.banking_mode == 0
+    assert mbc.rom_bank_effective == RomBank9(1)
+    assert mbc.is_mbc1m == false
+
+    mbc_write_rom(mut mbc, rom, 0x0000u16, 0x0A)
+    assert mbc.ram_enabled
+    mbc_write_rom(mut mbc, rom, 0x0200u16, 0x1A)
+    assert mbc.ram_enabled
+    mbc_write_rom(mut mbc, rom, 0x1E00u16, 0x0F)
+    assert mbc.ram_enabled == false
+    mbc_write_rom(mut mbc, rom, 0x3E00u16, 0xFA)
+    assert mbc.ram_enabled
+    mbc_write_rom(mut mbc, rom, 0x0000u16, 0x0B)
+    assert mbc.ram_enabled == false
+    mbc_write_rom(mut mbc, rom, 0x0000u16, 0x00)
+    assert mbc.ram_enabled == false
+
+    mbc_write_rom(mut mbc, rom, 0x0100u16, 0x02)
+    assert mbc.rom_bank_lo == 0x02
+    assert mbc.rom_bank_effective == RomBank9(2)
+    mbc_write_rom(mut mbc, rom, 0x0300u16, 0x0F)
+    assert mbc.rom_bank_lo == 0x0F
+    assert mbc.rom_bank_effective == RomBank9(3)
+    mbc_write_rom(mut mbc, rom, 0x3F00u16, 0x00)
+    assert mbc.rom_bank_lo == 0x00
+    assert mbc.rom_bank_effective == RomBank9(1)
+    mbc_write_rom(mut mbc, rom, 0x0100u16, 0x10)
+    assert mbc.rom_bank_lo == 0x00
+    assert mbc.rom_bank_effective == RomBank9(1)
+    mbc_write_rom(mut mbc, rom, 0x0100u16, 0x13)
+    assert mbc.rom_bank_lo == 0x03
+    assert mbc.rom_bank_effective == RomBank9(3)
+    mbc_write_rom(mut mbc, rom, 0x0100u16, 0xFF)
+    assert mbc.rom_bank_lo == 0x0F
+    assert mbc.rom_bank_effective == RomBank9(3)
+
+    mbc_write_rom(mut mbc, rom, 0x0000u16, 0x0A)
+    mbc_write_rom(mut mbc, rom, 0x0100u16, 0x02)
+    assert mbc.ram_enabled
+    assert mbc.rom_bank_effective == RomBank9(2)
+    mbc_write_rom(mut mbc, rom, 0x4000u16, 0x00)
+    mbc_write_rom(mut mbc, rom, 0x4100u16, 0x0F)
+    mbc_write_rom(mut mbc, rom, 0x6000u16, 0x01)
+    mbc_write_rom(mut mbc, rom, 0x7FFFu16, 0x00)
+    assert mbc.ram_enabled
+    assert mbc.rom_bank_effective == RomBank9(2)
+    assert mbc.banking_mode == 0
+
+    rom[0x147] = 0x06
+    let bat = mbc_init(rom)
+    assert bat.mbc_type == MBC_MBC2
+    assert bat.has_ram
+    assert bat.has_battery
+}
+
+test "mbc mbc2 rom bank mapping and wrapping" {
+    let rom = d1_rom(0x10000)
+    rom[0x147] = 0x05
+    rom[0x148] = 0x01
+    rom[0x0000] = 0xA0
+    rom[0x4000] = 0xA1
+    rom[0x8000] = 0xA2
+    rom[0xC000] = 0xA3
+    let mbc = mbc_init(rom)
+    assert mbc.rom_bank_count == 4
+    assert mbc_read_rom(mbc, rom, 0x0000u16) == 0xA0
+    assert mbc_read_rom(mbc, rom, 0x4000u16) == 0xA1
+    assert mbc_read_rom(mbc, rom, 0x7FFFu16) == 0x00
+
+    mbc_write_rom(mut mbc, rom, 0x0100u16, 0x02)
+    assert mbc_read_rom(mbc, rom, 0x4000u16) == 0xA2
+    assert mbc_read_rom(mbc, rom, 0x0000u16) == 0xA0
+    mbc_write_rom(mut mbc, rom, 0x0100u16, 0x03)
+    assert mbc_read_rom(mbc, rom, 0x4000u16) == 0xA3
+    mbc_write_rom(mut mbc, rom, 0x0100u16, 0x04)
+    assert mbc.rom_bank_effective == RomBank9(0)
+    assert mbc_read_rom(mbc, rom, 0x4000u16) == 0xA0
+    mbc_write_rom(mut mbc, rom, 0x0100u16, 0x05)
+    assert mbc.rom_bank_effective == RomBank9(1)
+    assert mbc_read_rom(mbc, rom, 0x4000u16) == 0xA1
+    mbc_write_rom(mut mbc, rom, 0x0100u16, 0x00)
+    assert mbc.rom_bank_effective == RomBank9(1)
+    assert mbc_read_rom(mbc, rom, 0x4000u16) == 0xA1
+    mbc_write_rom(mut mbc, rom, 0x0100u16, 0x07)
+    assert mbc.rom_bank_effective == RomBank9(3)
+    assert mbc_read_rom(mbc, rom, 0x4000u16) == 0xA3
+    mbc_write_rom(mut mbc, rom, 0x0100u16, 0x0F)
+    assert mbc.rom_bank_effective == RomBank9(3)
+    mbc_write_rom(mut mbc, rom, 0x0100u16, 0x10)
+    assert mbc.rom_bank_lo == 0x00
+    assert mbc.rom_bank_effective == RomBank9(1)
+    mbc_write_rom(mut mbc, rom, 0x0100u16, 0x1F)
+    assert mbc.rom_bank_lo == 0x0F
+    assert mbc.rom_bank_effective == RomBank9(3)
+    assert mbc_read_rom(mbc, rom, 0x0000u16) == 0xA0
+}
+
+test "mbc mbc2 internal ram mirroring and nibbles" {
+    let rom = d1_header_rom(0x05, 0x00, 0x00)
+    let mbc = mbc_init(rom)
+    assert mbc.has_ram
+    let mem = GbMem.new()
+    assert mbc.ram_enabled == false
+    assert mbc_read_sram(mbc, mem, 0xA000u16) == 0xFF
+    mbc_write_sram(mut mbc, mut mem, 0xA000u16, 0x05)
+    assert mbc.sram_dirty == false
+
+    mbc_write_rom(mut mbc, rom, 0x0000u16, 0x0A)
+    assert mbc.ram_enabled
+    assert mbc_read_sram(mbc, mem, 0xA000u16) == 0xF0
+    mbc_write_sram(mut mbc, mut mem, 0xA000u16, 0x05)
+    assert mbc.sram_dirty
+    assert mbc_read_sram(mbc, mem, 0xA000u16) == 0xF5
+
+    assert mbc_read_sram(mbc, mem, 0xA200u16) == 0xF5
+    assert mbc_read_sram(mbc, mem, 0xA400u16) == 0xF5
+    assert mbc_read_sram(mbc, mem, 0xB800u16) == 0xF5
+    assert mbc_read_sram(mbc, mem, 0xBE00u16) == 0xF5
+
+    mbc_write_sram(mut mbc, mut mem, 0xA000u16, 0xAB)
+    assert mbc_read_sram(mbc, mem, 0xA000u16) == 0xFB
+    mbc_write_sram(mut mbc, mut mem, 0xA000u16, 0x0F)
+    assert mbc_read_sram(mbc, mem, 0xA000u16) == 0xFF
+
+    mbc_write_sram(mut mbc, mut mem, 0xBFFFu16, 0x0C)
+    assert mbc_read_sram(mbc, mem, 0xBFFFu16) == 0xFC
+    assert mbc_read_sram(mbc, mem, 0xA1FFu16) == 0xFC
+    assert mbc_read_sram(mbc, mem, 0xBDFFu16) == 0xFC
+
+    mbc_write_sram(mut mbc, mut mem, 0xA123u16, 0x09)
+    assert mbc_read_sram(mbc, mem, 0xA123u16) == 0xF9
+    assert mbc_read_sram(mbc, mem, 0xA323u16) == 0xF9
+
+    mbc_write_sram(mut mbc, mut mem, 0xA000u16, 0x06)
+    assert mbc_read_sram(mbc, mem, 0xA000u16) == 0xF6
+    mbc_write_rom(mut mbc, rom, 0x0000u16, 0x00)
+    assert mbc.ram_enabled == false
+    assert mbc_read_sram(mbc, mem, 0xA000u16) == 0xFF
+    mbc_write_sram(mut mbc, mut mem, 0xA000u16, 0x09)
+    assert mbc_read_sram(mbc, mem, 0xA000u16) == 0xFF
+    mbc_write_rom(mut mbc, rom, 0x1E00u16, 0x0A)
+    assert mbc.ram_enabled
+    assert mbc_read_sram(mbc, mem, 0xA000u16) == 0xF6
+
+    assert mbc_read_sram(mbc, mem, 0x9FFFu16) == 0xFF
+    assert mbc_read_sram(mbc, mem, 0xC000u16) == 0xFF
+    mbc_write_sram(mut mbc, mut mem, 0x9FFFu16, 0x77)
+    mbc_write_sram(mut mbc, mut mem, 0xC000u16, 0x77)
+    assert mbc_read_sram(mbc, mem, 0xA000u16) == 0xF6
+}
+
+priv fn d2_rom(alloc_banks: u64, cart_type: u8, rom_code: u8, ram_code: u8) -> Vec<u8> {
+    let size = alloc_banks * 16384
+    let rom = Vec.zeroed_u8(size)
+    if size > 0x143 { rom[0x143] = 0xC0 }
+    if size > 0x147 { rom[0x147] = cart_type }
+    if size > 0x148 { rom[0x148] = rom_code }
+    if size > 0x149 { rom[0x149] = ram_code }
+    let b: u64 = 0
+    while b < alloc_banks {
+        let base = b * 16384
+        if base + 0x200 < size { rom[base + 0x200] = 0xB0 + b.to_u8() }
+        if base + 0x3FFF < size { rom[base + 0x3FFF] = 0xD0 + b.to_u8() }
+        b += 1
+    }
+    rom
+}
+
+priv fn d2_rtc_set(mut mbc: MbcState, mut mem: GbMem, reg: u8, val: u8) {
+    let rom = [0u8; 1]
+    mbc_write_rom(mut mbc, rom, 0x4000, reg)
+    mbc_write_sram(mut mbc, mut mem, 0xA000, val)
+}
+
+priv fn d2_rtc_get(mut mbc: MbcState, mem: GbMem, reg: u8) -> u8 {
+    let rom = [0u8; 1]
+    mbc_write_rom(mut mbc, rom, 0x4000, reg)
+    mbc_read_sram(mbc, mem, 0xA000)
+}
+
+priv fn d2_latch(mut mbc: MbcState) {
+    let rom = [0u8; 1]
+    mbc_write_rom(mut mbc, rom, 0x6000, 0x00)
+    mbc_write_rom(mut mbc, rom, 0x6000, 0x01)
+}
+
+priv fn d2_rtc_state(mut mbc: MbcState, mut mem: GbMem, sec: u8, min: u8, hour: u8, day_lo: u8, day_hi: u8) {
+    d2_rtc_set(mut mbc, mut mem, 0x08, sec)
+    d2_rtc_set(mut mbc, mut mem, 0x09, min)
+    d2_rtc_set(mut mbc, mut mem, 0x0A, hour)
+    d2_rtc_set(mut mbc, mut mem, 0x0B, day_lo)
+    d2_rtc_set(mut mbc, mut mem, 0x0C, day_hi)
+}
+
+priv fn d2_ram_bank(mbc: MbcState) -> u8 {
+    mbc.ram_bank
+}
+
+test "mbc3_init_flags_and_counts_match_cart_types" {
+    let rtc_only = mbc_init(d2_rom(2, 0x0F, 0x00, 0x00))
+    assert rtc_only.mbc_type == MBC_MBC3
+    assert rtc_only.has_rtc && !rtc_only.has_ram && rtc_only.has_battery
+    assert rtc_only.rom_bank_count == 2
+    assert rtc_only.ram_bank_count == 0
+
+    let rtc_ram = mbc_init(d2_rom(8, 0x10, 0x02, 0x02))
+    assert rtc_ram.mbc_type == MBC_MBC3
+    assert rtc_ram.has_rtc && rtc_ram.has_ram && rtc_ram.has_battery
+    assert rtc_ram.rom_bank_count == 8
+    assert rtc_ram.ram_bank_count == 1
+
+    let plain = mbc_init(d2_rom(8, 0x11, 0x02, 0x00))
+    assert plain.mbc_type == MBC_MBC3
+    assert !plain.has_rtc && !plain.has_ram && !plain.has_battery
+    assert plain.ram_bank_count == 0
+
+    let ram_only = mbc_init(d2_rom(8, 0x12, 0x02, 0x03))
+    assert ram_only.mbc_type == MBC_MBC3
+    assert !ram_only.has_rtc && ram_only.has_ram && !ram_only.has_battery
+    assert ram_only.ram_bank_count == 4
+
+    let battery = mbc_init(d2_rom(8, 0x13, 0x02, 0x03))
+    assert battery.mbc_type == MBC_MBC3
+    assert !battery.has_rtc && battery.has_ram && battery.has_battery
+    assert battery.ram_bank_count == 4
+
+    let tester = mbc_init(d2_rom(2, 0x11, 0x07, 0x00))
+    assert tester.has_ram == false && tester.has_rtc == false
+    assert tester.rom_bank_count == 256
+    assert tester.ram_bank_count == 0
+
+    let two_mb = mbc_init(d2_rom(2, 0x13, 0x06, 0x02))
+    assert two_mb.rom_bank_count == 128
+    assert two_mb.ram_bank_count == 1
+
+    let mbc30 = mbc_init(d2_rom(2, 0x13, 0x07, 0x05))
+    assert mbc30.mbc_type == MBC_MBC3
+    assert mbc30.has_ram && mbc30.has_battery && !mbc30.has_rtc
+    assert mbc30.rom_bank_count == 256
+    assert mbc30.ram_bank_count == 8
+}
+
+test "mbc3_rom_bank_translation_standard_and_mbc30" {
+    let rom = d2_rom(8, 0x13, 0x02, 0x02)
+    let mbc = mbc_init(rom)
+    mbc_write_rom(mut mbc, rom, 0x2000, 0x00)
+    assert mbc.rom_bank_effective.to_u64() == 1
+    assert mbc_read_rom(mbc, rom, 0x4200) == 0xB1
+    assert mbc_read_rom(mbc, rom, 0x0200) == 0xB0
+    assert mbc_read_rom(mbc, rom, 0x3FFF) == 0xD0
+
+    mbc_write_rom(mut mbc, rom, 0x2000, 0x80)
+    assert mbc.rom_bank_effective.to_u64() == 1
+    assert mbc_read_rom(mbc, rom, 0x4200) == 0xB1
+
+    mbc_write_rom(mut mbc, rom, 0x2000, 0x81)
+    assert mbc.rom_bank_effective.to_u64() == 1
+
+    mbc_write_rom(mut mbc, rom, 0x2000, 0x7F)
+    assert mbc.rom_bank_effective.to_u64() == 7
+    assert mbc_read_rom(mbc, rom, 0x4200) == 0xB7
+    assert mbc_read_rom(mbc, rom, 0x7FFF) == 0xD7
+
+    mbc_write_rom(mut mbc, rom, 0x3FFF, 0x05)
+    assert mbc.rom_bank_effective.to_u64() == 5
+    assert mbc_read_rom(mbc, rom, 0x4200) == 0xB5
+    assert mbc_read_rom(mbc, rom, 0x0200) == 0xB0
+
+    let small = d2_rom(4, 0x13, 0x01, 0x02)
+    let smbc = mbc_init(small)
+    mbc_write_rom(mut smbc, small, 0x2000, 0x04)
+    assert smbc.rom_bank_effective.to_u64() == 0
+    assert mbc_read_rom(smbc, small, 0x4200) == 0xB0
+    mbc_write_rom(mut smbc, small, 0x2000, 0x05)
+    assert smbc.rom_bank_effective.to_u64() == 1
+    assert mbc_read_rom(smbc, small, 0x4200) == 0xB1
+    mbc_write_rom(mut smbc, small, 0x2000, 0x00)
+    assert smbc.rom_bank_effective.to_u64() == 1
+
+    let header = d2_rom(2, 0x13, 0x07, 0x05)
+    let m30 = mbc_init(header)
+    mbc_write_rom(mut m30, header, 0x2000, 0x80)
+    assert m30.rom_bank_effective.to_u64() == 128
+    mbc_write_rom(mut m30, header, 0x2000, 0x81)
+    assert m30.rom_bank_effective.to_u64() == 129
+    mbc_write_rom(mut m30, header, 0x2000, 0x00)
+    assert m30.rom_bank_effective.to_u64() == 1
+    mbc_write_rom(mut m30, header, 0x2000, 0xFF)
+    assert m30.rom_bank_effective.to_u64() == 255
+
+    let tester = d2_rom(2, 0x11, 0x07, 0x00)
+    let tmbc = mbc_init(tester)
+    mbc_write_rom(mut tmbc, tester, 0x2000, 0x80)
+    assert tmbc.rom_bank_effective.to_u64() == 128
+
+    let big = d2_rom(2, 0x13, 0x06, 0x02)
+    let bmbc = mbc_init(big)
+    assert bmbc.rom_bank_count == 128
+    mbc_write_rom(mut bmbc, big, 0x2000, 0x80)
+    assert bmbc.rom_bank_effective.to_u64() == 1
+    mbc_write_rom(mut bmbc, big, 0x2000, 0xFF)
+    assert bmbc.rom_bank_effective.to_u64() == 127
+}
+
+test "mbc3_ram_rtc_enable_low_nibble_gates_access" {
+    let rom = d2_rom(2, 0x13, 0x00, 0x03)
+    let mbc = mbc_init(rom)
+    let mem = GbMem.new()
+    assert !mbc.ram_enabled
+    mbc_write_rom(mut mbc, rom, 0x4000, 0x00)
+    assert mbc_read_sram(mbc, mem, 0xA000) == 0xFF
+    mbc_write_sram(mut mbc, mut mem, 0xA000, 0x42)
+    assert mem.sram[0] == 0 && !mbc.sram_dirty
+
+    mbc_write_rom(mut mbc, rom, 0x0000, 0x00)
+    assert !mbc.ram_enabled
+    assert mbc_read_sram(mbc, mem, 0xA000) == 0xFF
+    mbc_write_sram(mut mbc, mut mem, 0xA000, 0x42)
+    assert mem.sram[0] == 0 && !mbc.sram_dirty
+
+    mbc_write_rom(mut mbc, rom, 0x0000, 0x0A)
+    assert mbc.ram_enabled
+    mbc_write_sram(mut mbc, mut mem, 0xA000, 0x42)
+    assert mbc.sram_dirty && mem.sram[0] == 0x42
+    assert mbc_read_sram(mbc, mem, 0xA000) == 0x42
+
+    mbc_write_rom(mut mbc, rom, 0x0000, 0x1A)
+    assert mbc.ram_enabled
+    mbc_write_sram(mut mbc, mut mem, 0xA001, 0x99)
+    assert mbc_read_sram(mbc, mem, 0xA001) == 0x99
+
+    mbc_write_rom(mut mbc, rom, 0x0000, 0x0B)
+    assert !mbc.ram_enabled
+    assert mbc_read_sram(mbc, mem, 0xA000) == 0xFF
+    mbc_write_sram(mut mbc, mut mem, 0xA000, 0x77)
+    assert mem.sram[0] == 0x42
+
+    mbc_write_rom(mut mbc, rom, 0x0000, 0xFF)
+    assert !mbc.ram_enabled
+    mbc_write_sram(mut mbc, mut mem, 0xA000, 0x77)
+    assert mem.sram[0] == 0x42
+
+    mbc_write_rom(mut mbc, rom, 0x0000, 0xFA)
+    assert mbc.ram_enabled
+    assert mbc_read_sram(mbc, mem, 0xA000) == 0x42
+    assert mbc_read_sram(mbc, mem, 0xA001) == 0x99
+
+    let plain_rom = d2_rom(2, 0x11, 0x00, 0x00)
+    let plain = mbc_init(plain_rom)
+    let plain_mem = GbMem.new()
+    mbc_write_rom(mut plain, plain_rom, 0x0000, 0x0A)
+    mbc_write_rom(mut plain, plain_rom, 0x4000, 0x00)
+    assert plain.ram_enabled && !plain.has_ram
+    assert mbc_read_sram(plain, plain_mem, 0xA000) == 0xFF
+    mbc_write_sram(mut plain, mut plain_mem, 0xA000, 0x12)
+    assert !plain.sram_dirty && plain_mem.sram[0] == 0
+}
+
+test "mbc3_sram_bank_selection_wrap_invalid_and_bounds" {
+    let rom = d2_rom(2, 0x13, 0x00, 0x03)
+    let mbc = mbc_init(rom)
+    let mem = GbMem.new()
+    mbc_write_rom(mut mbc, rom, 0x0000, 0x0A)
+
+    mbc_write_rom(mut mbc, rom, 0x4000, 0x00)
+    assert d2_ram_bank(mbc) == 0
+    mbc_write_sram(mut mbc, mut mem, 0xA000, 0x10)
+    mbc_write_rom(mut mbc, rom, 0x4000, 0x01)
+    assert d2_ram_bank(mbc) == 1
+    mbc_write_sram(mut mbc, mut mem, 0xA000, 0x21)
+    mbc_write_sram(mut mbc, mut mem, 0xBFFF, 0x2B)
+    mbc_write_rom(mut mbc, rom, 0x4000, 0x02)
+    assert d2_ram_bank(mbc) == 2
+    mbc_write_sram(mut mbc, mut mem, 0xA000, 0x32)
+    mbc_write_rom(mut mbc, rom, 0x4000, 0x03)
+    assert d2_ram_bank(mbc) == 3
+    mbc_write_sram(mut mbc, mut mem, 0xA000, 0x43)
+    mbc_write_sram(mut mbc, mut mem, 0xBFFF, 0x4B)
+
+    assert mem.sram[0] == 0x10
+    assert mem.sram[8192] == 0x21
+    assert mem.sram[8192 + 8191] == 0x2B
+    assert mem.sram[16384] == 0x32
+    assert mem.sram[24576] == 0x43
+    assert mem.sram[24576 + 8191] == 0x4B
+
+    mbc_write_rom(mut mbc, rom, 0x4000, 0x01)
+    assert mbc_read_sram(mbc, mem, 0xBFFF) == 0x2B
+    mbc_write_rom(mut mbc, rom, 0x4000, 0x03)
+    assert mbc_read_sram(mbc, mem, 0xBFFF) == 0x4B
+
+    mbc_write_rom(mut mbc, rom, 0x4000, 0x04)
+    assert mbc_read_sram(mbc, mem, 0xA000) == 0xFF
+    mbc_write_sram(mut mbc, mut mem, 0xA000, 0xEE)
+    mbc_write_rom(mut mbc, rom, 0x4000, 0x07)
+    assert mbc_read_sram(mbc, mem, 0xA000) == 0xFF
+    mbc_write_sram(mut mbc, mut mem, 0xA000, 0xEE)
+    mbc_write_rom(mut mbc, rom, 0x4000, 0x0D)
+    assert mbc_read_sram(mbc, mem, 0xA000) == 0xFF
+    mbc_write_sram(mut mbc, mut mem, 0xA000, 0xEE)
+    mbc_write_rom(mut mbc, rom, 0x4000, 0xFF)
+    assert mbc_read_sram(mbc, mem, 0xA000) == 0xFF
+    mbc_write_sram(mut mbc, mut mem, 0xA000, 0xEE)
+    mbc_write_rom(mut mbc, rom, 0x4000, 0x00)
+    assert mbc_read_sram(mbc, mem, 0xA000) == 0x10
+    mbc_write_rom(mut mbc, rom, 0x4000, 0x08)
+    assert mbc_read_sram(mbc, mem, 0xA000) == 0xFF
+    mbc_write_sram(mut mbc, mut mem, 0xA000, 0xEE)
+    mbc_write_rom(mut mbc, rom, 0x4000, 0x0C)
+    assert mbc_read_sram(mbc, mem, 0xA000) == 0xFF
+    mbc_write_sram(mut mbc, mut mem, 0xA000, 0xEE)
+    assert mbc.rtc_sec == 0 && mbc.rtc_min == 0 && mbc.rtc_day_hi == 0
+    mbc_write_rom(mut mbc, rom, 0x4000, 0x00)
+    assert mbc_read_sram(mbc, mem, 0xA000) == 0x10
+    assert mem.sram[0] == 0x10
+
+    let one_rom = d2_rom(2, 0x12, 0x00, 0x02)
+    let one = mbc_init(one_rom)
+    let one_mem = GbMem.new()
+    mbc_write_rom(mut one, one_rom, 0x0000, 0x0A)
+    mbc_write_rom(mut one, one_rom, 0x4000, 0x03)
+    mbc_write_sram(mut one, mut one_mem, 0xA000, 0x5A)
+    assert one_mem.sram[0] == 0x5A
+    mbc_write_rom(mut one, one_rom, 0x4000, 0x00)
+    assert mbc_read_sram(one, one_mem, 0xA000) == 0x5A
+
+    let thirty_rom = d2_rom(2, 0x13, 0x07, 0x05)
+    let thirty = mbc_init(thirty_rom)
+    let thirty_mem = GbMem.new()
+    mbc_write_rom(mut thirty, thirty_rom, 0x0000, 0x0A)
+    mbc_write_rom(mut thirty, thirty_rom, 0x4000, 0x04)
+    assert d2_ram_bank(thirty) == 4
+    mbc_write_sram(mut thirty, mut thirty_mem, 0xA000, 0x74)
+    mbc_write_rom(mut thirty, thirty_rom, 0x4000, 0x07)
+    assert d2_ram_bank(thirty) == 7
+    mbc_write_sram(mut thirty, mut thirty_mem, 0xA000, 0x77)
+    assert thirty_mem.sram[4 * 8192] == 0x74
+    assert thirty_mem.sram[7 * 8192] == 0x77
+    mbc_write_rom(mut thirty, thirty_rom, 0x4000, 0x0D)
+    assert mbc_read_sram(thirty, thirty_mem, 0xA000) == 0xFF
+    mbc_write_rom(mut thirty, thirty_rom, 0x4000, 0x08)
+    assert mbc_read_sram(thirty, thirty_mem, 0xA000) == 0xFF
+}
+
+test "mbc3_rtc_register_masks_latch_and_subsecond_reset" {
+    let rom = d2_rom(2, 0x10, 0x00, 0x02)
+    let mbc = mbc_init(rom)
+    let mem = GbMem.new()
+    mbc_write_rom(mut mbc, rom, 0x0000, 0x0A)
+
+    d2_rtc_set(mut mbc, mut mem, 0x08, 0xFF)
+    d2_rtc_set(mut mbc, mut mem, 0x09, 0xC5)
+    d2_rtc_set(mut mbc, mut mem, 0x0A, 0xFF)
+    d2_rtc_set(mut mbc, mut mem, 0x0B, 0xAB)
+    d2_rtc_set(mut mbc, mut mem, 0x0C, 0xFF)
+    assert mbc.rtc_sec == 0x3F
+    assert mbc.rtc_min == 0x05
+    assert mbc.rtc_hour == 0x1F
+    assert mbc.rtc_day_lo == 0xAB
+    assert mbc.rtc_day_hi == 0xC1
+
+    d2_rtc_set(mut mbc, mut mem, 0x0C, 0x3E)
+    assert mbc.rtc_day_hi == 0x00
+    d2_rtc_set(mut mbc, mut mem, 0x0C, 0xC1)
+    assert mbc.rtc_day_hi == 0xC1
+    d2_rtc_set(mut mbc, mut mem, 0x0C, 0x01)
+    assert mbc.rtc_day_hi == 0x01
+
+    assert mbc.rtc_latched_sec == 0 && mbc.rtc_latched_min == 0
+    assert mbc.rtc_latched_hour == 0 && mbc.rtc_latched_day_lo == 0 && mbc.rtc_latched_day_hi == 0
+
+    d2_rtc_state(mut mbc, mut mem, 0x2A, 0x15, 0x0B, 0x77, 0x01)
+    let rom0 = [0u8; 1]
+    mbc_write_rom(mut mbc, rom0, 0x4000, 0x08)
+    assert mbc.rtc_reg_select == 0x08
+    assert mbc.rtc_latched_sec == 0
+    let latched_before: u8 = d2_rtc_get(mut mbc, mem, 0x08)
+    assert latched_before == 0
+    mbc_write_rom(mut mbc, rom0, 0x6000, 0x02)
+    assert mbc.rtc_latch_prev == 0x02
+    assert mbc.rtc_latched_sec == 0
+    mbc_write_rom(mut mbc, rom0, 0x6000, 0x01)
+    assert mbc.rtc_latch_prev == 0x01
+    assert mbc.rtc_latched_sec == 0
+    mbc_write_rom(mut mbc, rom0, 0x6000, 0x00)
+    assert mbc.rtc_latch_prev == 0x00
+    assert mbc.rtc_latched_sec == 0
+    mbc_write_rom(mut mbc, rom0, 0x6000, 0x00)
+    assert mbc.rtc_latch_prev == 0x00
+    assert mbc.rtc_latched_sec == 0
+    mbc_write_rom(mut mbc, rom0, 0x6000, 0x01)
+    assert mbc.rtc_latch_prev == 0x01
+    assert mbc.rtc_latched_sec == 0x2A
+    assert mbc.rtc_latched_min == 0x15
+    assert mbc.rtc_latched_hour == 0x0B
+    assert mbc.rtc_latched_day_lo == 0x77
+    assert mbc.rtc_latched_day_hi == 0x01
+    assert d2_rtc_get(mut mbc, mem, 0x08) == 0x2A
+    assert d2_rtc_get(mut mbc, mem, 0x09) == 0x15
+    assert d2_rtc_get(mut mbc, mem, 0x0A) == 0x0B
+    assert d2_rtc_get(mut mbc, mem, 0x0B) == 0x77
+    assert d2_rtc_get(mut mbc, mem, 0x0C) == 0x01
+
+    d2_rtc_set(mut mbc, mut mem, 0x08, 0x11)
+    assert mbc.rtc_sec == 0x11
+    assert d2_rtc_get(mut mbc, mem, 0x08) == 0x2A
+    mbc_write_rom(mut mbc, rom0, 0x6000, 0x01)
+    assert mbc.rtc_latched_sec == 0x2A
+    mbc_write_rom(mut mbc, rom0, 0x6000, 0x02)
+    assert mbc.rtc_latched_sec == 0x2A
+    mbc_write_rom(mut mbc, rom0, 0x6000, 0x01)
+    assert mbc.rtc_latched_sec == 0x2A
+    mbc_write_rom(mut mbc, rom0, 0x7FFF, 0x00)
+    mbc_write_rom(mut mbc, rom0, 0x7FFF, 0x01)
+    assert mbc.rtc_latched_sec == 0x11
+    assert d2_rtc_get(mut mbc, mem, 0x08) == 0x11
+
+    mbc_tick_rtc(mut mbc, 4_194_304)
+    assert mbc.rtc_sec == 0x12
+    assert d2_rtc_get(mut mbc, mem, 0x08) == 0x11
+    d2_rtc_set(mut mbc, mut mem, 0x08, 0x22)
+    assert mbc.rtc_sec == 0x22
+    assert d2_rtc_get(mut mbc, mem, 0x08) == 0x11
+    d2_latch(mut mbc)
+    assert d2_rtc_get(mut mbc, mem, 0x08) == 0x22
+
+    mbc.rtc_subsec_t_cycles = 1_234_567
+    d2_rtc_set(mut mbc, mut mem, 0x09, 0x01)
+    assert mbc.rtc_subsec_t_cycles == 1_234_567
+    d2_rtc_set(mut mbc, mut mem, 0x0A, 0x02)
+    assert mbc.rtc_subsec_t_cycles == 1_234_567
+    d2_rtc_set(mut mbc, mut mem, 0x0B, 0x03)
+    assert mbc.rtc_subsec_t_cycles == 1_234_567
+    d2_rtc_set(mut mbc, mut mem, 0x0C, 0x00)
+    assert mbc.rtc_subsec_t_cycles == 1_234_567
+    d2_rtc_set(mut mbc, mut mem, 0x08, 0x05)
+    assert mbc.rtc_subsec_t_cycles == 0
+
+    d2_rtc_set(mut mbc, mut mem, 0x09, 0x44)
+    assert mbc.rtc_reg_select == 0x09
+    d2_rtc_set(mut mbc, mut mem, 0x0A, 0x13)
+    assert mbc.rtc_reg_select == 0x0A
+    d2_rtc_set(mut mbc, mut mem, 0x0B, 0x55)
+    assert mbc.rtc_reg_select == 0x0B
+    d2_rtc_set(mut mbc, mut mem, 0x0C, 0x00)
+    assert mbc.rtc_reg_select == 0x0C
+}
+
+test "mbc3_rtc_enable_gating_and_rtc_only_cart" {
+    let rom = d2_rom(2, 0x10, 0x00, 0x02)
+    let mbc = mbc_init(rom)
+    let mem = GbMem.new()
+    mbc_write_rom(mut mbc, rom, 0x4000, 0x08)
+    assert mbc_read_sram(mbc, mem, 0xA000) == 0xFF
+    mbc_write_sram(mut mbc, mut mem, 0xA000, 0x12)
+    assert mbc.rtc_sec == 0 && mbc.rtc_subsec_t_cycles == 0
+    mbc_write_rom(mut mbc, rom, 0x4000, 0x00)
+    assert mbc_read_sram(mbc, mem, 0xA000) == 0xFF
+    mbc_write_sram(mut mbc, mut mem, 0xA000, 0x34)
+    assert mem.sram[0] == 0
+
+    mbc_write_rom(mut mbc, rom, 0x0000, 0x1A)
+    mbc_write_rom(mut mbc, rom, 0x4000, 0x08)
+    mbc_write_sram(mut mbc, mut mem, 0xA000, 0x12)
+    assert mbc.rtc_sec == 0x12
+    d2_rtc_set(mut mbc, mut mem, 0x09, 0x34)
+    assert mbc.rtc_min == 0x34
+    mbc_write_rom(mut mbc, rom, 0x4000, 0x00)
+    mbc_write_sram(mut mbc, mut mem, 0xA000, 0x99)
+    assert mem.sram[0] == 0x99
+    mbc_write_rom(mut mbc, rom, 0x4000, 0x04)
+    assert mbc_read_sram(mbc, mem, 0xA000) == 0xFF
+    mbc_write_sram(mut mbc, mut mem, 0xA000, 0x55)
+    assert mem.sram[0] == 0x99
+    mbc_write_rom(mut mbc, rom, 0x4000, 0x0D)
+    assert mbc_read_sram(mbc, mem, 0xA000) == 0xFF
+    mbc_write_sram(mut mbc, mut mem, 0xA000, 0x55)
+    assert mem.sram[0] == 0x99
+    mbc_write_rom(mut mbc, rom, 0x4000, 0x0E)
+    assert mbc_read_sram(mbc, mem, 0xA000) == 0xFF
+
+    mbc.rtc_subsec_t_cycles = 777
+    mbc_write_rom(mut mbc, rom, 0x0000, 0x0B)
+    mbc_write_rom(mut mbc, rom, 0x4000, 0x08)
+    assert mbc_read_sram(mbc, mem, 0xA000) == 0xFF
+    mbc_write_sram(mut mbc, mut mem, 0xA000, 0x77)
+    assert mbc.rtc_sec == 0x12
+    assert mbc.rtc_subsec_t_cycles == 777
+    mbc_write_rom(mut mbc, rom, 0x4000, 0x00)
+    assert mbc_read_sram(mbc, mem, 0xA000) == 0xFF
+    mbc_write_sram(mut mbc, mut mem, 0xA000, 0x77)
+    assert mem.sram[0] == 0x99
+
+    let rtc_rom = d2_rom(2, 0x0F, 0x00, 0x00)
+    let rtc = mbc_init(rtc_rom)
+    let rtc_mem = GbMem.new()
+    assert rtc.has_rtc && !rtc.has_ram && rtc.has_battery
+    mbc_write_rom(mut rtc, rtc_rom, 0x0000, 0x0A)
+    for sel in [0u8, 1, 2, 3, 4, 7] {
+        mbc_write_rom(mut rtc, rtc_rom, 0x4000, sel)
+        assert mbc_read_sram(rtc, rtc_mem, 0xA000) == 0xFF
+        mbc_write_sram(mut rtc, mut rtc_mem, 0xA000, 0x66)
+        assert mbc_read_sram(rtc, rtc_mem, 0xA000) == 0xFF
+    }
+    assert !rtc.sram_dirty && rtc_mem.sram[0] == 0
+    d2_rtc_set(mut rtc, mut rtc_mem, 0x08, 0x15)
+    d2_rtc_set(mut rtc, mut rtc_mem, 0x09, 0x25)
+    d2_rtc_set(mut rtc, mut rtc_mem, 0x0A, 0x05)
+    d2_rtc_set(mut rtc, mut rtc_mem, 0x0B, 0x07)
+    d2_rtc_set(mut rtc, mut rtc_mem, 0x0C, 0x01)
+    d2_latch(mut rtc)
+    assert d2_rtc_get(mut rtc, rtc_mem, 0x08) == 0x15
+    assert d2_rtc_get(mut rtc, rtc_mem, 0x09) == 0x25
+    assert d2_rtc_get(mut rtc, rtc_mem, 0x0A) == 0x05
+    assert d2_rtc_get(mut rtc, rtc_mem, 0x0B) == 0x07
+    assert d2_rtc_get(mut rtc, rtc_mem, 0x0C) == 0x01
+    mbc_write_rom(mut rtc, rtc_rom, 0x4000, 0x00)
+    assert mbc_read_sram(rtc, rtc_mem, 0xA000) == 0xFF
+}
+
+test "mbc3_rtc_tick_subsecond_halt_and_overflow_safety" {
+    let rom = d2_rom(2, 0x10, 0x00, 0x02)
+    let mbc = mbc_init(rom)
+    let mem = GbMem.new()
+    mbc_write_rom(mut mbc, rom, 0x0000, 0x0A)
+    d2_rtc_state(mut mbc, mut mem, 0x00, 0x00, 0x00, 0x00, 0x00)
+
+    mbc_tick_rtc(mut mbc, 4_194_303)
+    assert mbc.rtc_sec == 0 && mbc.rtc_subsec_t_cycles == 4_194_303
+    mbc_tick_rtc(mut mbc, 1)
+    assert mbc.rtc_sec == 1 && mbc.rtc_min == 0
+    assert mbc.rtc_subsec_t_cycles == 0
+
+    mbc_tick_rtc(mut mbc, 1_000_000)
+    assert mbc.rtc_subsec_t_cycles == 1_000_000 && mbc.rtc_sec == 1
+    mbc_tick_rtc(mut mbc, 3_194_304)
+    assert mbc.rtc_subsec_t_cycles == 0 && mbc.rtc_sec == 2
+    mbc_tick_rtc(mut mbc, 4_194_304)
+    assert mbc.rtc_sec == 3
+
+    d2_rtc_state(mut mbc, mut mem, 0x00, 0x00, 0x00, 0x00, 0x00)
+    mbc_tick_rtc(mut mbc, 1_000_000)
+    assert mbc.rtc_subsec_t_cycles == 1_000_000
+    d2_rtc_set(mut mbc, mut mem, 0x0C, 0x40)
+    assert mbc.rtc_day_hi == 0x40
+    mbc_tick_rtc(mut mbc, 10_000_000)
+    assert mbc.rtc_sec == 0 && mbc.rtc_subsec_t_cycles == 1_000_000
+    mbc_tick_rtc(mut mbc, 0xFFFF_FFFF)
+    assert mbc.rtc_sec == 0 && mbc.rtc_subsec_t_cycles == 1_000_000
+    d2_rtc_set(mut mbc, mut mem, 0x0C, 0x00)
+    assert mbc.rtc_day_hi == 0x00
+    mbc_tick_rtc(mut mbc, 3_194_304)
+    assert mbc.rtc_sec == 1 && mbc.rtc_subsec_t_cycles == 0
+
+    d2_rtc_state(mut mbc, mut mem, 0x00, 0x00, 0x00, 0x00, 0x00)
+    mbc_tick_rtc(mut mbc, 0xFFFF_FFFF)
+    assert mbc.rtc_subsec_t_cycles == 4_194_303
+    assert mbc.rtc_sec == 3
+    assert mbc.rtc_min == 17
+    assert mbc.rtc_hour == 0
+    mbc_tick_rtc(mut mbc, 0xFFFF_FFFF)
+    assert mbc.rtc_subsec_t_cycles < 4_194_304
+    mbc_tick_rtc(mut mbc, 0xFFFF_FFFF)
+    assert mbc.rtc_subsec_t_cycles < 4_194_304
+}
+
+test "mbc3_rtc_tick_normal_carry_rollover_and_overflow_stickiness" {
+    let rom = d2_rom(2, 0x10, 0x00, 0x02)
+    let mbc = mbc_init(rom)
+    let mem = GbMem.new()
+    mbc_write_rom(mut mbc, rom, 0x0000, 0x0A)
+
+    d2_rtc_state(mut mbc, mut mem, 59, 59, 23, 0xFE, 0x00)
+    mbc_tick_rtc(mut mbc, 4_194_304)
+    assert mbc.rtc_sec == 0 && mbc.rtc_min == 0 && mbc.rtc_hour == 0
+    assert mbc.rtc_day_lo == 0xFF && mbc.rtc_day_hi == 0x00
+    d2_rtc_state(mut mbc, mut mem, 59, 59, 23, 0xFF, 0x00)
+    mbc_tick_rtc(mut mbc, 4_194_304)
+    assert mbc.rtc_sec == 0 && mbc.rtc_min == 0 && mbc.rtc_hour == 0
+    assert mbc.rtc_day_lo == 0x00 && mbc.rtc_day_hi == 0x01
+
+    d2_rtc_state(mut mbc, mut mem, 59, 59, 23, 0xFF, 0x01)
+    mbc_tick_rtc(mut mbc, 4_194_304)
+    assert mbc.rtc_sec == 0 && mbc.rtc_min == 0 && mbc.rtc_hour == 0
+    assert mbc.rtc_day_lo == 0x00 && mbc.rtc_day_hi == 0x80
+
+    mbc_tick_rtc(mut mbc, 4_194_304)
+    assert mbc.rtc_sec == 1
+    assert mbc.rtc_day_lo == 0x00 && mbc.rtc_day_hi == 0x80
+
+    d2_rtc_set(mut mbc, mut mem, 0x08, 59)
+    d2_rtc_set(mut mbc, mut mem, 0x09, 59)
+    d2_rtc_set(mut mbc, mut mem, 0x0A, 23)
+    mbc_tick_rtc(mut mbc, 4_194_304)
+    assert mbc.rtc_day_lo == 0x01 && mbc.rtc_day_hi == 0x80
+
+    d2_rtc_state(mut mbc, mut mem, 59, 59, 23, 0xFF, 0x81)
+    mbc_tick_rtc(mut mbc, 4_194_304)
+    assert mbc.rtc_day_lo == 0x00 && mbc.rtc_day_hi == 0x80
+    assert mbc.rtc_sec == 0 && mbc.rtc_min == 0 && mbc.rtc_hour == 0
+
+    d2_rtc_set(mut mbc, mut mem, 0x0C, 0x00)
+    assert mbc.rtc_day_hi == 0x00
+}
+
+test "mbc3_rtc_tick_invalid_ranges_and_high_values" {
+    let rom = d2_rom(2, 0x10, 0x00, 0x02)
+    let mbc = mbc_init(rom)
+    let mem = GbMem.new()
+    mbc_write_rom(mut mbc, rom, 0x0000, 0x0A)
+
+    d2_rtc_state(mut mbc, mut mem, 63, 5, 7, 9, 0x00)
+    mbc_tick_rtc(mut mbc, 4_194_304)
+    assert mbc.rtc_sec == 0 && mbc.rtc_min == 5 && mbc.rtc_hour == 7
+    assert mbc.rtc_day_lo == 9 && mbc.rtc_day_hi == 0
+
+    d2_rtc_state(mut mbc, mut mem, 60, 63, 28, 12, 0x00)
+    mbc_tick_rtc(mut mbc, 4_194_304)
+    assert mbc.rtc_sec == 61 && mbc.rtc_min == 63 && mbc.rtc_hour == 28
+    assert mbc.rtc_day_lo == 12 && mbc.rtc_day_hi == 0
+    mbc_tick_rtc(mut mbc, 4_194_304)
+    assert mbc.rtc_sec == 62 && mbc.rtc_min == 63 && mbc.rtc_hour == 28
+    mbc_tick_rtc(mut mbc, 4_194_304)
+    assert mbc.rtc_sec == 63 && mbc.rtc_min == 63 && mbc.rtc_hour == 28
+    mbc_tick_rtc(mut mbc, 4_194_304)
+    assert mbc.rtc_sec == 0 && mbc.rtc_min == 63 && mbc.rtc_hour == 28
+
+    d2_rtc_state(mut mbc, mut mem, 59, 63, 5, 3, 0x00)
+    mbc_tick_rtc(mut mbc, 4_194_304)
+    assert mbc.rtc_sec == 0 && mbc.rtc_min == 0 && mbc.rtc_hour == 5
+    assert mbc.rtc_day_lo == 3 && mbc.rtc_day_hi == 0
+
+    d2_rtc_state(mut mbc, mut mem, 59, 59, 31, 3, 0x00)
+    mbc_tick_rtc(mut mbc, 4_194_304)
+    assert mbc.rtc_sec == 0 && mbc.rtc_min == 0 && mbc.rtc_hour == 0
+    assert mbc.rtc_day_lo == 3 && mbc.rtc_day_hi == 0
+
+    let hm: u8 = 60
+    while hm <= 62 {
+        d2_rtc_state(mut mbc, mut mem, 59, hm, 10, 4, 0x00)
+        mbc_tick_rtc(mut mbc, 4_194_304)
+        assert mbc.rtc_sec == 0
+        assert mbc.rtc_min == hm + 1
+        assert mbc.rtc_hour == 10
+        assert mbc.rtc_day_lo == 4 && mbc.rtc_day_hi == 0
+        hm += 1
+    }
+
+    let hh: u8 = 24
+    while hh <= 30 {
+        d2_rtc_state(mut mbc, mut mem, 59, 59, hh, 7, 0x00)
+        mbc_tick_rtc(mut mbc, 4_194_304)
+        assert mbc.rtc_sec == 0 && mbc.rtc_min == 0
+        assert mbc.rtc_hour == hh + 1
+        assert mbc.rtc_day_lo == 7 && mbc.rtc_day_hi == 0
+        hh += 1
+    }
+}
+
+test "mbc5_init_flags_counts_and_homebrew_headers" {
+    let kit_rom = d2_rom(8, 0x1B, 0x02, 0x02)
+    let kit = mbc_init(kit_rom)
+    assert kit.mbc_type == MBC_MBC5
+    assert kit.has_ram && kit.has_battery && !kit.has_rumble && !kit.has_rtc
+    assert kit.rom_bank_count == 8
+    assert kit.ram_bank_count == 1
+
+    let signal_rom = d2_rom(8, 0x1E, 0x02, 0x03)
+    let signal = mbc_init(signal_rom)
+    assert signal.mbc_type == MBC_MBC5
+    assert signal.has_ram && signal.has_battery && signal.has_rumble
+    assert !signal.has_rtc
+    assert signal.rom_bank_count == 8
+    assert signal.ram_bank_count == 4
+
+    let plain = mbc_init(d2_rom(2, 0x19, 0x00, 0x03))
+    assert plain.mbc_type == MBC_MBC5
+    assert !plain.has_ram && !plain.has_battery && !plain.has_rumble
+    assert plain.ram_bank_count == 0
+    assert plain.rom_bank_count == 2
+
+    let ram_only = mbc_init(d2_rom(2, 0x1A, 0x00, 0x02))
+    assert ram_only.has_ram && !ram_only.has_battery && !ram_only.has_rumble
+    assert ram_only.ram_bank_count == 1
+
+    let rumble_only = mbc_init(d2_rom(2, 0x1C, 0x00, 0x03))
+    assert !rumble_only.has_ram && !rumble_only.has_battery && rumble_only.has_rumble
+    assert rumble_only.ram_bank_count == 0
+
+    let rumble_ram = mbc_init(d2_rom(2, 0x1D, 0x00, 0x03))
+    assert rumble_ram.has_ram && !rumble_ram.has_battery && rumble_ram.has_rumble
+    assert rumble_ram.ram_bank_count == 4
+
+    let expected_rom = [2u16, 4, 8, 16, 32, 64, 128, 256, 512]
+    for i in 0..9u64 {
+        let hdr = mbc_init(d2_rom(1, 0x1B, i.to_u8(), 0x02))
+        assert hdr.rom_bank_count == expected_rom[i]
+    }
+
+    let expected_ram = [1u8, 1, 1, 4, 16, 8]
+    for i in 0..6u64 {
+        let hdr = mbc_init(d2_rom(1, 0x1B, 0x02, i.to_u8()))
+        assert hdr.ram_bank_count == expected_ram[i]
+    }
+    let no_ram_hdr = mbc_init(d2_rom(1, 0x19, 0x02, 0x00))
+    assert !no_ram_hdr.has_ram && no_ram_hdr.ram_bank_count == 0
+}
+
+test "mbc5_ram_enable_low_nibble_and_no_ram_gating" {
+    let rom = d2_rom(8, 0x1B, 0x02, 0x02)
+    let mbc = mbc_init(rom)
+    let mem = GbMem.new()
+    assert !mbc.ram_enabled
+    mbc_write_rom(mut mbc, rom, 0x4000, 0x00)
+    assert mbc_read_sram(mbc, mem, 0xA000) == 0xFF
+    mbc_write_sram(mut mbc, mut mem, 0xA000, 0x55)
+    assert mem.sram[0] == 0 && !mbc.sram_dirty
+
+    mbc_write_rom(mut mbc, rom, 0x0000, 0x00)
+    assert !mbc.ram_enabled
+    mbc_write_sram(mut mbc, mut mem, 0xA000, 0x55)
+    assert mem.sram[0] == 0
+    mbc_write_rom(mut mbc, rom, 0x0000, 0x0B)
+    assert !mbc.ram_enabled
+    mbc_write_sram(mut mbc, mut mem, 0xA000, 0x55)
+    assert mem.sram[0] == 0
+    mbc_write_rom(mut mbc, rom, 0x0000, 0xFF)
+    assert !mbc.ram_enabled
+    mbc_write_sram(mut mbc, mut mem, 0xA000, 0x55)
+    assert mem.sram[0] == 0
+
+    mbc_write_rom(mut mbc, rom, 0x0000, 0x0A)
+    assert mbc.ram_enabled
+    assert mbc_read_sram(mbc, mem, 0xA000) == 0x00
+    mbc_write_sram(mut mbc, mut mem, 0xA000, 0x55)
+    assert mbc.sram_dirty && mem.sram[0] == 0x55
+    assert mbc_read_sram(mbc, mem, 0xA000) == 0x55
+
+    mbc_write_rom(mut mbc, rom, 0x0000, 0x0B)
+    assert !mbc.ram_enabled
+    assert mbc_read_sram(mbc, mem, 0xA000) == 0xFF
+    mbc_write_sram(mut mbc, mut mem, 0xA000, 0x66)
+    assert mem.sram[0] == 0x55
+
+    mbc_write_rom(mut mbc, rom, 0x0000, 0x1A)
+    assert mbc.ram_enabled
+    assert mbc_read_sram(mbc, mem, 0xA000) == 0x55
+
+    let no_ram_rom = d2_rom(2, 0x19, 0x00, 0x00)
+    let no_ram = mbc_init(no_ram_rom)
+    let no_ram_mem = GbMem.new()
+    mbc_write_rom(mut no_ram, no_ram_rom, 0x0000, 0x0A)
+    assert no_ram.ram_enabled && !no_ram.has_ram
+    assert mbc_read_sram(no_ram, no_ram_mem, 0xA000) == 0xFF
+    mbc_write_sram(mut no_ram, mut no_ram_mem, 0xA000, 0x77)
+    assert !no_ram.sram_dirty && no_ram_mem.sram[0] == 0
+
+    let zero_ram_rom = d2_rom(2, 0x1B, 0x00, 0x00)
+    let zero_ram = mbc_init(zero_ram_rom)
+    let zero_ram_mem = GbMem.new()
+    // Explicitly zeroing ram_bank_count still safely gates SRAM reads/writes
+    zero_ram.ram_bank_count = 0
+    mbc_write_rom(mut zero_ram, zero_ram_rom, 0x0000, 0x0A)
+    assert zero_ram.has_ram && zero_ram.ram_bank_count == 0 && zero_ram.ram_enabled
+    assert mbc_read_sram(zero_ram, zero_ram_mem, 0xA000) == 0xFF
+    mbc_write_sram(mut zero_ram, mut zero_ram_mem, 0xA000, 0x88)
+    assert !zero_ram.sram_dirty && zero_ram_mem.sram[0] == 0
+}
+
+test "mbc5_rom_bank_low_high_no_zero_translation_and_wrap" {
+    let rom = d2_rom(8, 0x1B, 0x02, 0x02)
+    let mbc = mbc_init(rom)
+
+    assert mbc_read_rom(mbc, rom, 0x0200) == 0xB0
+    assert mbc_read_rom(mbc, rom, 0x3FFF) == 0xD0
+    mbc_write_rom(mut mbc, rom, 0x2000, 0x01)
+    assert mbc.rom_bank_effective.to_u64() == 1
+    assert mbc_read_rom(mbc, rom, 0x4200) == 0xB1
+    assert mbc_read_rom(mbc, rom, 0x0200) == 0xB0
+
+    mbc_write_rom(mut mbc, rom, 0x2000, 0x00)
+    assert mbc.rom_bank_effective.to_u64() == 0
+    assert mbc_read_rom(mbc, rom, 0x4200) == 0xB0
+    assert mbc_read_rom(mbc, rom, 0x0200) == 0xB0
+
+    mbc_write_rom(mut mbc, rom, 0x2000, 0xFF)
+    assert mbc.rom_bank_effective.to_u64() == 7
+    assert mbc_read_rom(mbc, rom, 0x4200) == 0xB7
+    assert mbc_read_rom(mbc, rom, 0x7FFF) == 0xD7
+    assert mbc_read_rom(mbc, rom, 0x0200) == 0xB0
+
+    mbc_write_rom(mut mbc, rom, 0x2000, 0x03)
+    mbc_write_rom(mut mbc, rom, 0x3000, 0x01)
+    assert mbc.rom_bank_effective.to_u64() == 3
+    assert mbc_read_rom(mbc, rom, 0x4200) == 0xB3
+    assert mbc_read_rom(mbc, rom, 0x0200) == 0xB0
+
+    let hdr = d2_rom(1, 0x1B, 0x08, 0x02)
+    let big = mbc_init(hdr)
+    assert big.rom_bank_count == 512
+    mbc_write_rom(mut big, hdr, 0x2000, 0x00)
+    mbc_write_rom(mut big, hdr, 0x3000, 0x01)
+    assert big.rom_bank_effective.to_u64() == 256
+    mbc_write_rom(mut big, hdr, 0x3000, 0x02)
+    assert big.rom_bank_effective.to_u64() == 0
+    mbc_write_rom(mut big, hdr, 0x2000, 0xFF)
+    mbc_write_rom(mut big, hdr, 0x3000, 0xFF)
+    assert big.rom_bank_effective.to_u64() == 511
+    mbc_write_rom(mut big, hdr, 0x2000, 0x00)
+    mbc_write_rom(mut big, hdr, 0x3000, 0xFE)
+    assert big.rom_bank_effective.to_u64() == 0
+    mbc_write_rom(mut big, hdr, 0x2000, 0xFF)
+    mbc_write_rom(mut big, hdr, 0x3000, 0x00)
+    assert big.rom_bank_effective.to_u64() == 255
+
+    let small = d2_rom(4, 0x1B, 0x01, 0x02)
+    let smbc = mbc_init(small)
+    assert smbc.rom_bank_count == 4
+    mbc_write_rom(mut smbc, small, 0x2000, 0x05)
+    assert smbc.rom_bank_effective.to_u64() == 1
+    assert mbc_read_rom(smbc, small, 0x4200) == 0xB1
+    mbc_write_rom(mut smbc, small, 0x2000, 0x00)
+    mbc_write_rom(mut smbc, small, 0x3000, 0x01)
+    assert smbc.rom_bank_effective.to_u64() == 0
+    assert mbc_read_rom(smbc, small, 0x4200) == 0xB0
+    mbc_write_rom(mut smbc, small, 0x2000, 0x03)
+    assert smbc.rom_bank_effective.to_u64() == 3
+    assert mbc_read_rom(smbc, small, 0x4200) == 0xB3
+    mbc_write_rom(mut smbc, small, 0x2000, 0x02)
+    mbc_write_rom(mut smbc, small, 0x3000, 0x02)
+    assert smbc.rom_bank_effective.to_u64() == 2
+    assert mbc_read_rom(smbc, small, 0x4200) == 0xB2
+}
+
+test "mbc5_ram_bank_select_and_rumble" {
+    let non_rom = d2_rom(8, 0x1B, 0x02, 0x02)
+    let non = mbc_init(non_rom)
+    assert !non.has_rumble
+    mbc_write_rom(mut non, non_rom, 0x4000, 0x05)
+    assert d2_ram_bank(non) == 5 && !non.rumble_on
+    mbc_write_rom(mut non, non_rom, 0x4000, 0x0F)
+    assert d2_ram_bank(non) == 15 && !non.rumble_on
+    mbc_write_rom(mut non, non_rom, 0x4000, 0x12)
+    assert d2_ram_bank(non) == 2 && !non.rumble_on
+    mbc_write_rom(mut non, non_rom, 0x4000, 0x08)
+    assert d2_ram_bank(non) == 8 && !non.rumble_on
+    mbc_write_rom(mut non, non_rom, 0x4000, 0xFF)
+    assert d2_ram_bank(non) == 15 && !non.rumble_on
+    mbc_write_rom(mut non, non_rom, 0x4000, 0x00)
+    assert d2_ram_bank(non) == 0 && !non.rumble_on
+
+    let rumble_rom = d2_rom(8, 0x1E, 0x02, 0x03)
+    let rumble = mbc_init(rumble_rom)
+    assert rumble.has_rumble
+    mbc_write_rom(mut rumble, rumble_rom, 0x4000, 0x00)
+    assert d2_ram_bank(rumble) == 0 && !rumble.rumble_on
+    mbc_write_rom(mut rumble, rumble_rom, 0x4000, 0x08)
+    assert d2_ram_bank(rumble) == 0 && rumble.rumble_on
+    mbc_write_rom(mut rumble, rumble_rom, 0x4000, 0x09)
+    assert d2_ram_bank(rumble) == 1 && rumble.rumble_on
+    mbc_write_rom(mut rumble, rumble_rom, 0x4000, 0x0F)
+    assert d2_ram_bank(rumble) == 7 && rumble.rumble_on
+    mbc_write_rom(mut rumble, rumble_rom, 0x4000, 0x07)
+    assert d2_ram_bank(rumble) == 7 && !rumble.rumble_on
+    mbc_write_rom(mut rumble, rumble_rom, 0x4000, 0x00)
+    assert d2_ram_bank(rumble) == 0 && !rumble.rumble_on
+    mbc_write_rom(mut rumble, rumble_rom, 0x4000, 0xFF)
+    assert d2_ram_bank(rumble) == 7 && rumble.rumble_on
+    mbc_write_rom(mut rumble, rumble_rom, 0x4000, 0x19)
+    assert d2_ram_bank(rumble) == 1 && rumble.rumble_on
+    mbc_write_rom(mut rumble, rumble_rom, 0x4000, 0x10)
+    assert d2_ram_bank(rumble) == 0 && !rumble.rumble_on
+
+    let ronly_rom = d2_rom(2, 0x1C, 0x00, 0x00)
+    let ronly = mbc_init(ronly_rom)
+    mbc_write_rom(mut ronly, ronly_rom, 0x4000, 0x08)
+    assert ronly.rumble_on && d2_ram_bank(ronly) == 0
+    mbc_write_rom(mut ronly, ronly_rom, 0x4000, 0x01)
+    assert !ronly.rumble_on && d2_ram_bank(ronly) == 1
+}
+
+test "mbc5_sram_kit_wrap_signal_banks_and_bounds" {
+    let kit_rom = d2_rom(8, 0x1B, 0x02, 0x02)
+    let kit = mbc_init(kit_rom)
+    let kit_mem = GbMem.new()
+    assert kit.ram_bank_count == 1
+    mbc_write_rom(mut kit, kit_rom, 0x0000, 0x0A)
+    mbc_write_rom(mut kit, kit_rom, 0x4000, 0x03)
+    assert mbc_read_sram(kit, kit_mem, 0xA000) == 0x00
+    mbc_write_sram(mut kit, mut kit_mem, 0xA000, 0x6B)
+    assert kit.sram_dirty && kit_mem.sram[0] == 0x6B
+    mbc_write_sram(mut kit, mut kit_mem, 0xA123, 0x7C)
+    assert kit_mem.sram[0x123] == 0x7C
+    mbc_write_rom(mut kit, kit_rom, 0x4000, 0x00)
+    assert mbc_read_sram(kit, kit_mem, 0xA000) == 0x6B
+    assert mbc_read_sram(kit, kit_mem, 0xA123) == 0x7C
+    mbc_write_rom(mut kit, kit_rom, 0x4000, 0x0F)
+    assert mbc_read_sram(kit, kit_mem, 0xA000) == 0x6B
+    mbc_write_sram(mut kit, mut kit_mem, 0xA002, 0x8D)
+    assert kit_mem.sram[2] == 0x8D
+    mbc_write_rom(mut kit, kit_rom, 0x4000, 0x03)
+    assert mbc_read_sram(kit, kit_mem, 0xA002) == 0x8D
+
+    let signal_rom = d2_rom(8, 0x1E, 0x02, 0x03)
+    let signal = mbc_init(signal_rom)
+    let signal_mem = GbMem.new()
+    assert signal.ram_bank_count == 4
+    mbc_write_rom(mut signal, signal_rom, 0x0000, 0x0A)
+    let b: u8 = 0
+    while b < 4 {
+        mbc_write_rom(mut signal, signal_rom, 0x4000, b)
+        assert d2_ram_bank(signal) == b
+        assert !signal.rumble_on
+        mbc_write_sram(mut signal, mut signal_mem, 0xA000, 0x20 + b)
+        assert signal_mem.sram[b.to_u64() * 8192] == 0x20 + b
+        b += 1
+    }
+    mbc_write_rom(mut signal, signal_rom, 0x4000, 0x00)
+    assert mbc_read_sram(signal, signal_mem, 0xA000) == 0x20
+    mbc_write_rom(mut signal, signal_rom, 0x4000, 0x01)
+    assert mbc_read_sram(signal, signal_mem, 0xA000) == 0x21
+    mbc_write_rom(mut signal, signal_rom, 0x4000, 0x02)
+    assert mbc_read_sram(signal, signal_mem, 0xA000) == 0x22
+    mbc_write_rom(mut signal, signal_rom, 0x4000, 0x03)
+    assert mbc_read_sram(signal, signal_mem, 0xA000) == 0x23
+
+    mbc_write_rom(mut signal, signal_rom, 0x4000, 0x04)
+    assert d2_ram_bank(signal) == 4 && !signal.rumble_on
+    assert mbc_read_sram(signal, signal_mem, 0xA000) == 0x20
+    mbc_write_rom(mut signal, signal_rom, 0x4000, 0x05)
+    assert d2_ram_bank(signal) == 5
+    assert mbc_read_sram(signal, signal_mem, 0xA000) == 0x21
+    mbc_write_rom(mut signal, signal_rom, 0x4000, 0x07)
+    assert d2_ram_bank(signal) == 7
+    assert mbc_read_sram(signal, signal_mem, 0xA000) == 0x23
+    mbc_write_rom(mut signal, signal_rom, 0x4000, 0x0C)
+    assert d2_ram_bank(signal) == 4 && signal.rumble_on
+    assert mbc_read_sram(signal, signal_mem, 0xA000) == 0x20
+    mbc_write_rom(mut signal, signal_rom, 0x4000, 0x0F)
+    assert d2_ram_bank(signal) == 7 && signal.rumble_on
+    assert mbc_read_sram(signal, signal_mem, 0xA000) == 0x23
+
+    let wide_rom = d2_rom(2, 0x1B, 0x00, 0x04)
+    let wide = mbc_init(wide_rom)
+    let wide_mem = GbMem.new()
+    assert wide.ram_bank_count == 16
+    mbc_write_rom(mut wide, wide_rom, 0x0000, 0x0A)
+    mbc_write_rom(mut wide, wide_rom, 0x4000, 0x0F)
+    assert d2_ram_bank(wide) == 15
+    mbc_write_sram(mut wide, mut wide_mem, 0xBFFF, 0xCC)
+    assert wide_mem.sram[131071] == 0xCC
+    assert mbc_read_sram(wide, wide_mem, 0xBFFF) == 0xCC
+    mbc_write_sram(mut wide, mut wide_mem, 0xA000, 0xAA)
+    assert wide_mem.sram[122880] == 0xAA
+    assert mbc_read_sram(wide, wide_mem, 0xA000) == 0xAA
+    mbc_write_rom(mut wide, wide_rom, 0x4000, 0x0E)
+    assert mbc_read_sram(wide, wide_mem, 0xA000) == 0x00
+    assert mbc_read_sram(wide, wide_mem, 0xBFFF) == 0x00
+}
+
+test "mbc5_6000_7fff_writes_ignored" {
+    let rom = d2_rom(8, 0x1E, 0x02, 0x03)
+    let mbc = mbc_init(rom)
+    mbc_write_rom(mut mbc, rom, 0x0000, 0x0A)
+    mbc_write_rom(mut mbc, rom, 0x2000, 0x03)
+    mbc_write_rom(mut mbc, rom, 0x4000, 0x0D)
+    let before = mbc
+    mbc_write_rom(mut mbc, rom, 0x6000, 0x00)
+    mbc_write_rom(mut mbc, rom, 0x6000, 0x01)
+    mbc_write_rom(mut mbc, rom, 0x6000, 0x0A)
+    mbc_write_rom(mut mbc, rom, 0x6FFF, 0xFF)
+    mbc_write_rom(mut mbc, rom, 0x7000, 0x55)
+    mbc_write_rom(mut mbc, rom, 0x7FFF, 0x00)
+    assert mbc == before
+    assert mbc.ram_enabled
+    assert mbc.rom_bank_effective.to_u64() == 3
+    assert d2_ram_bank(mbc) == 5
+    assert mbc.rumble_on
+}
+
+test "mbc header special rom sizes fallback and size reconciliation" {
+    let r52 = d1_header_rom(0x01, 0x52, 0x00)
+    assert mbc_init(r52).rom_bank_count == 72
+    let r53 = d1_header_rom(0x01, 0x53, 0x00)
+    assert mbc_init(r53).rom_bank_count == 80
+    let r54 = d1_header_rom(0x01, 0x54, 0x00)
+    assert mbc_init(r54).rom_bank_count == 96
+
+    // Unknown header code falls back to rom.len() / 16384 (min 2)
+    let unk_small = d1_header_rom(0x01, 0x99, 0x00)
+    assert mbc_init(unk_small).rom_bank_count == 2
+    let unk_6bank = d1_rom(6 * 16384)
+    unk_6bank[0x147] = 0x01
+    unk_6bank[0x148] = 0x99
+    assert mbc_init(unk_6bank).rom_bank_count == 6
+
+    // File larger than declared header (e.g. gbmicrotest/mbc1_rom_banks.gb: header code 0x00 with >2 banks)
+    let bigger = d1_rom(8 * 16384)
+    bigger[0x147] = 0x01
+    bigger[0x148] = 0x00
+    assert mbc_init(bigger).rom_bank_count == 8
+
+    // Unknown cart type falls back cleanly to ROM-only
+    let unk_cart = d1_header_rom(0xFE, 0x00, 0x00)
+    let mu = mbc_init(unk_cart)
+    assert mu.mbc_type == MBC_ROM_ONLY
+    assert !mu.has_ram && !mu.has_battery
+}
+
+test "mbc1m rejects blank all-zero rom short rom and last-byte mismatch" {
+    // Blank all-zero 1 MiB MBC1 buffer must NOT false-positive as MBC1M
+    let blank = d1_rom(0x40134)
+    blank[0x147] = 0x01
+    blank[0x148] = 0x05
+    assert mbc_init(blank).is_mbc1m == false
+
+    // Short ROM (< 0x40134) must not be MBC1M
+    let short_rom = d1_rom(0x40133)
+    short_rom[0x147] = 0x01
+    short_rom[0x148] = 0x05
+    d1_fill_logo(mut short_rom)
+    assert mbc_init(short_rom).is_mbc1m == false
+
+    // Corrupting the 48th logo byte (0x40133) rejects MBC1M
+    let mismatch = d1_rom(0x40134)
+    mismatch[0x147] = 0x01
+    mismatch[0x148] = 0x05
+    d1_fill_logo(mut mismatch)
+    for i in 0..0x30u64 {
+        mismatch[0x40104 + i] = mismatch[0x104 + i]
+    }
+    assert mbc_init(mismatch).is_mbc1m
+    mismatch[0x40133] = mismatch[0x40133] ^ 0x01
+    assert mbc_init(mismatch).is_mbc1m == false
+}
+
+test "mbc1 four-bank 0x20 maps to bank 1 and blargg halt_bug ram works" {
+    // On a 4-bank MBC1 cart: 0x20 masks to 5-bit 0x00 -> translates to 1 BEFORE % 4 -> bank 1
+    let rom4 = d1_header_rom(0x01, 0x01, 0x00)
+    let m4 = mbc_init(rom4)
+    mbc_write_rom(mut m4, rom4, 0x2000, 0x20)
+    assert m4.rom_bank_lo == 0
+    assert m4.rom_bank_effective == RomBank9(1)
+    mbc_write_rom(mut m4, rom4, 0x2000, 0x04)
+    assert m4.rom_bank_lo == 4
+    assert m4.rom_bank_effective == RomBank9(0)
+
+    // Blargg halt_bug/interrupt_time: cart 0x02 (MBC1+RAM) with ram_size_code == 0 still gets 1 SRAM bank
+    let blargg_rom = d1_header_rom(0x02, 0x00, 0x00)
+    let mb = mbc_init(blargg_rom)
+    let mem = GbMem.new()
+    assert mb.has_ram && mb.ram_bank_count == 1
+    mbc_write_rom(mut mb, blargg_rom, 0x0000, 0x0A)
+    mbc_write_sram(mut mb, mut mem, 0xA000, 0x80)
+    mbc_write_sram(mut mb, mut mem, 0xA001, 0xDE)
+    assert mbc_read_sram(mb, mem, 0xA000) == 0x80
+    assert mbc_read_sram(mb, mem, 0xA001) == 0xDE
+    assert mb.sram_dirty
+}
+
+test "mbc2 ram_bank_count is 1 and stores masked low nibble in sram" {
+    let rom = d1_header_rom(0x05, 0x01, 0x00)
+    let m = mbc_init(rom)
+    let mem = GbMem.new()
+    assert m.has_ram && m.ram_bank_count == 1
+    mbc_write_rom(mut m, rom, 0x0000, 0x0A)
+    mbc_write_sram(mut m, mut mem, 0xA000, 0xAB)
+    assert mem.sram[0] == 0x0B
+    assert mbc_read_sram(m, mem, 0xA000) == 0xFB
+    assert mbc_read_sram(m, mem, 0xA200) == 0xFB
+}
+
+test "mbc3 isolated mbc30 hour-31 wrap lone-0x01 latch and sram bounds" {
+    // Isolated MBC30 by rom_size_code == 0x07 alone
+    let rom_only30 = d1_header_rom(0x11, 0x07, 0x00)
+    let m_r30 = mbc_init(rom_only30)
+    assert m_r30.rom_bank_count == 256
+    mbc_write_rom(mut m_r30, rom_only30, 0x2000, 0x80)
+    assert m_r30.rom_bank_effective == RomBank9(128)
+
+    // Isolated MBC30 by ram_size_code == 0x05 alone (8 RAM banks)
+    let ram_only30 = d1_header_rom(0x13, 0x02, 0x05)
+    let m_ram30 = mbc_init(ram_only30)
+    assert m_ram30.ram_bank_count == 8
+    mbc_write_rom(mut m_ram30, ram_only30, 0x0000, 0x0A)
+    let mem = GbMem.new()
+    mbc_write_rom(mut m_ram30, ram_only30, 0x4000, 0x07)
+    mbc_write_sram(mut m_ram30, mut mem, 0xA000, 0x7E)
+    assert mbc_read_sram(m_ram30, mem, 0xA000) == 0x7E
+    // Out-of-range SRAM bounds
+    assert mbc_read_sram(m_ram30, mem, 0x9FFF) == 0xFF
+    assert mbc_read_sram(m_ram30, mem, 0xC000) == 0xFF
+    mbc_write_sram(mut m_ram30, mut mem, 0x9FFF, 0x99)
+    mbc_write_sram(mut m_ram30, mut mem, 0xC000, 0x99)
+
+    // Lone initial 0x01 write does NOT latch (rtc_latch_prev starts at 0xFF)
+    let rtc_rom = d1_header_rom(0x10, 0x02, 0x03)
+    let mr = mbc_init(rtc_rom)
+    mbc_write_rom(mut mr, rtc_rom, 0x0000, 0x0A)
+    mbc_write_rom(mut mr, rtc_rom, 0x4000, 0x08)
+    mbc_write_sram(mut mr, mut mem, 0xA000, 42)
+    mbc_write_rom(mut mr, rtc_rom, 0x6000, 0x01)
+    assert mbc_read_sram(mr, mem, 0xA000) == 0
+    mbc_write_rom(mut mr, rtc_rom, 0x6000, 0x00)
+    mbc_write_rom(mut mr, rtc_rom, 0x7FFF, 0x01)
+    assert mbc_read_sram(mr, mem, 0xA000) == 42
+
+    // Hour 31 wraps to 0 without carrying into day
+    mbc_write_rom(mut mr, rtc_rom, 0x4000, 0x08)
+    mbc_write_sram(mut mr, mut mem, 0xA000, 59)
+    mbc_write_rom(mut mr, rtc_rom, 0x4000, 0x09)
+    mbc_write_sram(mut mr, mut mem, 0xA000, 59)
+    mbc_write_rom(mut mr, rtc_rom, 0x4000, 0x0A)
+    mbc_write_sram(mut mr, mut mem, 0xA000, 31)
+    mbc_write_rom(mut mr, rtc_rom, 0x4000, 0x0B)
+    mbc_write_sram(mut mr, mut mem, 0xA000, 5)
+    mbc_tick_rtc(mut mr, 4_194_304)
+    assert mr.rtc_sec == 0 && mr.rtc_min == 0 && mr.rtc_hour == 0 && mr.rtc_day_lo == 5
+
+    // Non-RTC MBC3 and non-MBC3 ignore mbc_tick_rtc
+    let no_rtc = mbc_init(d1_header_rom(0x13, 0x02, 0x03))
+    let before_no_rtc = no_rtc
+    mbc_tick_rtc(mut no_rtc, 4_194_304)
+    assert no_rtc == before_no_rtc
+    let m5 = mbc_init(d1_header_rom(0x1B, 0x02, 0x02))
+    let before_m5 = m5
+    mbc_tick_rtc(mut m5, 4_194_304)
+    assert m5 == before_m5
+}
+
+test "mbc5 rom_bank_hi mask rumble 0x1D and out-of-range bounds" {
+    let rom = d1_header_rom(0x1D, 0x08, 0x03)
+    let m = mbc_init(rom)
+    let mem = GbMem.new()
+
+    // Verify rom_bank_hi is strictly masked to bit 0
+    mbc_write_rom(mut m, rom, 0x3000, 0x02)
+    assert m.rom_bank_hi == 0
+    mbc_write_rom(mut m, rom, 0x3000, 0xFE)
+    assert m.rom_bank_hi == 0
+    mbc_write_rom(mut m, rom, 0x3000, 0xFF)
+    assert m.rom_bank_hi == 1
+    mbc_write_rom(mut m, rom, 0x2000, 0xFF)
+    assert m.rom_bank_effective == RomBank9(511)
+
+    // 0x1D runtime rumble + RAM bank
+    mbc_write_rom(mut m, rom, 0x0000, 0x0A)
+    mbc_write_rom(mut m, rom, 0x4000, 0x0B)
+    assert m.rumble_on && m.ram_bank == RamBank4(3)
+    mbc_write_sram(mut m, mut mem, 0xA000, 0x44)
+    assert mbc_read_sram(m, mem, 0xA000) == 0x44
+
+    // Out-of-range ROM/SRAM addresses and writes >= 0x8000 ignored
+    assert mbc_read_rom(m, rom, 0x8000) == 0xFF
+    assert mbc_read_rom(m, rom, 0x4000) == 0xFF
+    assert mbc_read_sram(m, mem, 0x9FFF) == 0xFF
+    assert mbc_read_sram(m, mem, 0xC000) == 0xFF
+    let snap = m
+    mbc_write_rom(mut m, rom, 0x8000, 0x55)
+    mbc_write_rom(mut m, rom, 0xFFFF, 0x00)
+    assert m == snap
+}
+
+test "mbc defensive safety on corrupted state fields" {
+    // Zero rom_bank_count must never divide by zero in MBC1, MBC2, MBC3, MBC5
+    let rom = d1_header_rom(0x01, 0x00, 0x00)
+    rom[0] = 0x5A
+    let m1 = mbc_init(rom)
+    m1.rom_bank_count = 0
+    mbc_write_rom(mut m1, rom, 0x2000, 0x05)
+    mbc_write_rom(mut m1, rom, 0x4000, 0x03)
+    mbc_write_rom(mut m1, rom, 0x6000, 0x01)
+    assert mbc_read_rom(m1, rom, 0x0000) == 0x5A
+    assert mbc_read_rom(m1, rom, 0x4000) == 0x5A
+
+    // Corrupted 0xFF RTC fields must never overflow u8 during tick
+    let mr = mbc_init(d1_header_rom(0x10, 0x02, 0x03))
+    mr.rtc_sec = 0xFF
+    mr.rtc_min = 0xFF
+    mr.rtc_hour = 0xFF
+    mbc_tick_rtc(mut mr, 4_194_304)
+    assert mr.rtc_sec == 0
+}

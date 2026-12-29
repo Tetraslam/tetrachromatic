@@ -1,0 +1,1778 @@
+namespace gb_core
+
+// Shared private helpers (prefixed per test slice to avoid collisions).
+
+priv fn l4a_timer() -> TimerState {
+    TimerState {
+        sys_counter: 0,
+        tima: 0,
+        tma: 0,
+        tac: 0,
+        prev_and_bit: false,
+        overflow_pending: false,
+        reload_cycle: false,
+    }
+}
+
+priv fn l4a_edge_timer() -> TimerState {
+    let t = l4a_timer()
+    t.sys_counter = 0x000C
+    t.tima = 0xFF
+    t.tma = 0x42
+    t.tac = 0x05
+    t.prev_and_bit = true
+    t
+}
+
+priv fn l4b_ppu(mut gb: Gb, mode: PpuMode, dot: u16, lcdc: u8) {
+    gb.regs.ppu.lcdc = lcdc
+    gb.regs.ppu.mode = mode
+    gb.regs.ppu.dot = dot
+    if mode == PpuMode(1) {
+        gb.regs.ppu.ly = Scanline(150)
+        gb.regs.ppu.phys_line = Scanline(150)
+    } else {
+        gb.regs.ppu.ly = Scanline(0)
+        gb.regs.ppu.phys_line = Scanline(0)
+    }
+}
+
+priv fn l4c_tick(mut gb: Gb, rom: [u8], mut fb: FrameSink, mut audio: AudioSink, count: u64) {
+    for _i in 0..count {
+        bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
+    }
+}
+
+priv fn l4c_write_bytes(mut gb: Gb, rom: [u8], mut fb: FrameSink, mut audio: AudioSink, base: u16, count: u64, seed: u8) {
+    for i in 0..count {
+        let addr: u16 = base + i.to_u16()
+        let val: u8 = ((seed.to_u64() + i) & 0xFF).to_u8()
+        bus_write(mut gb, rom, addr, val, mut fb, mut audio)
+    }
+}
+
+priv fn l4c_ppu(mut gb: Gb) {
+    gb.regs.ppu.lcdc = 0x91
+    gb.regs.ppu.mode = PpuMode(1)
+    gb.regs.ppu.dot = 300
+    gb.regs.ppu.ly = Scanline(150)
+    gb.regs.ppu.phys_line = Scanline(150)
+}
+
+// ============================================================================
+// Leaf 4A: Timer traps #8-#11 and #21
+// ============================================================================
+
+test "timer DIV increments by 4 T-cycles per M-cycle" {
+    let timer = l4a_timer()
+    let bus = BusState.post_boot(HwModel(MODEL_DMG))
+    let _ = timer_tick_m_cycle(mut timer, mut bus, false)
+    assert timer.sys_counter == 4
+    let _ = timer_tick_m_cycle(mut timer, mut bus, false)
+    assert timer.sys_counter == 8
+    for _i in 0..62 {
+        let _ = timer_tick_m_cycle(mut timer, mut bus, false)
+    }
+    assert timer.sys_counter == 0x100
+    assert timer_read(timer, 0xFF04) == 1
+}
+
+test "timer DIV visible byte is sys_counter high byte" {
+    let timer = l4a_timer()
+    timer.sys_counter = 0xABCC
+    assert timer_read(timer, 0xFF04) == 0xAB
+    timer.sys_counter = 0x00FF
+    assert timer_read(timer, 0xFF04) == 0
+    timer.sys_counter = 0xFF00
+    assert timer_read(timer, 0xFF04) == 0xFF
+}
+
+test "timer DIV read through bus ticks before returning DIV" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    gb.regs.timer.sys_counter = 0x00FC
+    gb.regs.timer.tac = 0x00
+    assert bus_read(mut gb, rom, 0xFF04, mut fb, mut audio) == 1
+    assert gb.regs.timer.sys_counter == 0x0100
+}
+
+test "timer sys_counter wraps at 16 bits" {
+    let timer = l4a_timer()
+    let bus = BusState.post_boot(HwModel(MODEL_DMG))
+    timer.sys_counter = 0xFFFC
+    let _ = timer_tick_m_cycle(mut timer, mut bus, false)
+    assert timer.sys_counter == 0
+    assert timer_read(timer, 0xFF04) == 0
+}
+
+test "timer any DIV write clears the full 16-bit counter" {
+    let timer = l4a_timer()
+    let bus = BusState.post_boot(HwModel(MODEL_DMG))
+    timer.sys_counter = 0xABCC
+    let _ = timer_write(mut timer, mut bus, false, 0xFF04, 0x12)
+    assert timer.sys_counter == 0
+    assert timer_read(timer, 0xFF04) == 0
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    gb.regs.timer.sys_counter = 0xABCC
+    bus_write(mut gb, rom, 0xFF04, 0x99, mut fb, mut audio)
+    assert gb.regs.timer.sys_counter == 0
+}
+
+test "timer TAC readback masks unused bits with 0xF8 and keeps enable bit" {
+    let timer = l4a_timer()
+    let bus = BusState.post_boot(HwModel(MODEL_DMG))
+    let _ = timer_write(mut timer, mut bus, false, 0xFF07, 0x00)
+    assert timer_read(timer, 0xFF07) == 0xF8
+    let _ = timer_write(mut timer, mut bus, false, 0xFF07, 0x04)
+    assert timer_read(timer, 0xFF07) == 0xFC
+    let _ = timer_write(mut timer, mut bus, false, 0xFF07, 0x05)
+    assert timer_read(timer, 0xFF07) == 0xFD
+    let _ = timer_write(mut timer, mut bus, false, 0xFF07, 0x06)
+    assert timer_read(timer, 0xFF07) == 0xFE
+    let _ = timer_write(mut timer, mut bus, false, 0xFF07, 0x07)
+    assert timer_read(timer, 0xFF07) == 0xFF
+}
+
+test "timer TAC clock select 0 watches sys_counter bit 9" {
+    let timer = l4a_timer()
+    let bus = BusState.post_boot(HwModel(MODEL_DMG))
+    timer.sys_counter = 0x03FC
+    timer.tac = 0x04
+    timer.prev_and_bit = true
+    let _ = timer_tick_m_cycle(mut timer, mut bus, false)
+    assert timer.sys_counter == 0x0400
+    assert timer.tima == 1
+}
+
+test "timer TAC clock select 1 watches sys_counter bit 3" {
+    let timer = l4a_timer()
+    let bus = BusState.post_boot(HwModel(MODEL_DMG))
+    timer.sys_counter = 0x000C
+    timer.tac = 0x05
+    timer.prev_and_bit = true
+    let _ = timer_tick_m_cycle(mut timer, mut bus, false)
+    assert timer.sys_counter == 0x0010
+    assert timer.tima == 1
+}
+
+test "timer TAC clock select 2 watches sys_counter bit 5" {
+    let timer = l4a_timer()
+    let bus = BusState.post_boot(HwModel(MODEL_DMG))
+    timer.sys_counter = 0x003C
+    timer.tac = 0x06
+    timer.prev_and_bit = true
+    let _ = timer_tick_m_cycle(mut timer, mut bus, false)
+    assert timer.sys_counter == 0x0040
+    assert timer.tima == 1
+}
+
+test "timer TAC clock select 3 watches sys_counter bit 7" {
+    let timer = l4a_timer()
+    let bus = BusState.post_boot(HwModel(MODEL_DMG))
+    timer.sys_counter = 0x00FC
+    timer.tac = 0x07
+    timer.prev_and_bit = true
+    let _ = timer_tick_m_cycle(mut timer, mut bus, false)
+    assert timer.sys_counter == 0x0100
+    assert timer.tima == 1
+}
+
+test "timer TAC select 1 falls every 4 M-cycles" {
+    let timer = l4a_timer()
+    let bus = BusState.post_boot(HwModel(MODEL_DMG))
+    timer.tac = 0x05
+    timer.prev_and_bit = false
+    for _i in 0..4 {
+        let _ = timer_tick_m_cycle(mut timer, mut bus, false)
+    }
+    assert timer.sys_counter == 0x0010
+    assert timer.tima == 1
+    for _i in 0..4 {
+        let _ = timer_tick_m_cycle(mut timer, mut bus, false)
+    }
+    assert timer.sys_counter == 0x0020
+    assert timer.tima == 2
+}
+
+test "timer non-selected bit falling does not increment TIMA" {
+    let timer = l4a_timer()
+    let bus = BusState.post_boot(HwModel(MODEL_DMG))
+    timer.sys_counter = 0x000C
+    timer.tac = 0x04
+    timer.prev_and_bit = false
+    let _ = timer_tick_m_cycle(mut timer, mut bus, false)
+    assert timer.sys_counter == 0x0010
+    assert timer.tima == 0
+}
+
+test "timer TAC enable bit required for TIMA increments" {
+    let bus = BusState.post_boot(HwModel(MODEL_DMG))
+    let disabled = l4a_timer()
+    disabled.sys_counter = 0x03FC
+    disabled.tac = 0x00
+    disabled.prev_and_bit = false
+    let _ = timer_tick_m_cycle(mut disabled, mut bus, false)
+    assert disabled.sys_counter == 0x0400
+    assert disabled.tima == 0
+    let disabled_fast = l4a_timer()
+    disabled_fast.sys_counter = 0x000C
+    disabled_fast.tac = 0x01
+    disabled_fast.prev_and_bit = false
+    let _ = timer_tick_m_cycle(mut disabled_fast, mut bus, false)
+    assert disabled_fast.sys_counter == 0x0010
+    assert disabled_fast.tima == 0
+}
+
+test "timer DIV reset falling edge ticks TIMA when selected and enabled" {
+    let timer = l4a_timer()
+    let bus = BusState.post_boot(HwModel(MODEL_DMG))
+    timer.sys_counter = 0x0200
+    timer.tac = 0x04
+    timer.prev_and_bit = true
+    timer.tima = 0x10
+    let _ = timer_write(mut timer, mut bus, false, 0xFF04, 0x55)
+    assert timer.sys_counter == 0
+    assert timer.tima == 0x11
+}
+
+test "timer DIV reset falling edge through bus_write ticks TIMA" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    gb.regs.timer.sys_counter = 0x0200
+    gb.regs.timer.tac = 0x04
+    gb.regs.timer.prev_and_bit = true
+    gb.regs.timer.tima = 0x10
+    bus_write(mut gb, rom, 0xFF04, 0x00, mut fb, mut audio)
+    assert gb.regs.timer.sys_counter == 0
+    assert gb.regs.timer.tima == 0x11
+}
+
+test "timer DIV reset glitch does not tick when selected bit is 0 or disabled" {
+    let timer = l4a_timer()
+    let bus = BusState.post_boot(HwModel(MODEL_DMG))
+    timer.sys_counter = 0x0000
+    timer.tac = 0x04
+    timer.prev_and_bit = false
+    timer.tima = 0x10
+    let _ = timer_write(mut timer, mut bus, false, 0xFF04, 0x00)
+    assert timer.tima == 0x10
+    let off = l4a_timer()
+    off.sys_counter = 0x0200
+    off.tac = 0x00
+    off.prev_and_bit = false
+    off.tima = 0x10
+    let _ = timer_write(mut off, mut bus, false, 0xFF04, 0x00)
+    assert off.sys_counter == 0
+    assert off.tima == 0x10
+}
+
+test "timer DIV reset glitch can schedule TIMA overflow" {
+    let timer = l4a_timer()
+    let bus = BusState.post_boot(HwModel(MODEL_DMG))
+    timer.sys_counter = 0x0200
+    timer.tac = 0x04
+    timer.prev_and_bit = true
+    timer.tima = 0xFF
+    timer.tma = 0x77
+    let _ = timer_write(mut timer, mut bus, false, 0xFF04, 0x00)
+    assert timer.sys_counter == 0
+    assert timer.tima == 0x00
+    assert timer.overflow_pending
+    assert (bus.if_reg & IRQ_TIMER) == 0
+    let _ = timer_tick_m_cycle(mut timer, mut bus, false)
+    assert timer.tima == 0x77
+    assert (bus.if_reg & IRQ_TIMER) != 0
+}
+
+test "timer DMG TAC disable while selected bit is high ticks TIMA" {
+    let timer = l4a_timer()
+    let bus = BusState.post_boot(HwModel(MODEL_DMG))
+    timer.sys_counter = 0x0200
+    timer.tac = 0x04
+    timer.prev_and_bit = true
+    timer.tima = 0x20
+    let _ = timer_write(mut timer, mut bus, false, 0xFF07, 0x00)
+    assert timer.tima == 0x21
+    assert timer_read(timer, 0xFF07) == 0xF8
+}
+
+test "timer DMG TAC disable while selected bit is low does not tick TIMA" {
+    let timer = l4a_timer()
+    let bus = BusState.post_boot(HwModel(MODEL_DMG))
+    timer.sys_counter = 0x0000
+    timer.tac = 0x04
+    timer.prev_and_bit = false
+    timer.tima = 0x20
+    let _ = timer_write(mut timer, mut bus, false, 0xFF07, 0x00)
+    assert timer.tima == 0x20
+}
+
+test "timer DMG TAC frequency switch from high bit to low bit ticks TIMA" {
+    let timer = l4a_timer()
+    let bus = BusState.post_boot(HwModel(MODEL_DMG))
+    timer.sys_counter = 0x0200
+    timer.tac = 0x04
+    timer.prev_and_bit = true
+    timer.tima = 0x20
+    let _ = timer_write(mut timer, mut bus, false, 0xFF07, 0x05)
+    assert timer.tima == 0x21
+}
+
+test "timer DMG TAC frequency switch from low bit to high bit does not tick TIMA" {
+    let timer = l4a_timer()
+    let bus = BusState.post_boot(HwModel(MODEL_DMG))
+    timer.sys_counter = 0x0200
+    timer.tac = 0x05
+    timer.prev_and_bit = false
+    timer.tima = 0x20
+    let _ = timer_write(mut timer, mut bus, false, 0xFF07, 0x04)
+    assert timer.tima == 0x20
+}
+
+test "timer DMG TAC enable from disabled does not tick TIMA" {
+    let timer = l4a_timer()
+    let bus = BusState.post_boot(HwModel(MODEL_DMG))
+    timer.sys_counter = 0x0200
+    timer.tac = 0x00
+    timer.prev_and_bit = false
+    timer.tima = 0x20
+    let _ = timer_write(mut timer, mut bus, false, 0xFF07, 0x04)
+    assert timer.tima == 0x20
+}
+
+test "timer DMG TAC frequency switch when both old and new bits are high does not tick" {
+    let timer = l4a_timer()
+    let bus = BusState.post_boot(HwModel(MODEL_DMG))
+    timer.sys_counter = 0x0208
+    timer.tac = 0x04
+    timer.prev_and_bit = true
+    timer.tima = 0x20
+    let _ = timer_write(mut timer, mut bus, false, 0xFF07, 0x05)
+    assert timer.tima == 0x20
+}
+
+test "timer CGB TAC disable alone does not tick TIMA even when selected bit is high" {
+    let timer = l4a_timer()
+    let bus = BusState.post_boot(HwModel(MODEL_CGB))
+    timer.sys_counter = 0x0200
+    timer.tac = 0x04
+    timer.prev_and_bit = true
+    timer.tima = 0x20
+    let _ = timer_write(mut timer, mut bus, false, 0xFF07, 0x00)
+    assert timer.tima == 0x20
+    assert timer_read(timer, 0xFF07) == 0xF8
+}
+
+test "timer CGB TAC enabled frequency switch from high bit to low bit ticks TIMA" {
+    let timer = l4a_timer()
+    let bus = BusState.post_boot(HwModel(MODEL_CGB))
+    timer.sys_counter = 0x0200
+    timer.tac = 0x04
+    timer.prev_and_bit = true
+    timer.tima = 0x20
+    let _ = timer_write(mut timer, mut bus, false, 0xFF07, 0x05)
+    assert timer.tima == 0x21
+}
+
+test "timer CGB TAC enabled frequency switch from low bit to high bit does not tick TIMA" {
+    let timer = l4a_timer()
+    let bus = BusState.post_boot(HwModel(MODEL_CGB))
+    timer.sys_counter = 0x0200
+    timer.tac = 0x05
+    timer.prev_and_bit = false
+    timer.tima = 0x20
+    let _ = timer_write(mut timer, mut bus, false, 0xFF07, 0x04)
+    assert timer.tima == 0x20
+}
+
+test "timer TIMA overflow stays 0x00 for one M-cycle and sets IF on the next" {
+    let timer = l4a_edge_timer()
+    let bus = BusState.post_boot(HwModel(MODEL_DMG))
+    let _ = timer_tick_m_cycle(mut timer, mut bus, false)
+    assert timer.sys_counter == 0x0010
+    assert timer.tima == 0x00
+    assert timer.overflow_pending
+    assert (bus.if_reg & IRQ_TIMER) == 0
+    let _ = timer_tick_m_cycle(mut timer, mut bus, false)
+    assert timer.sys_counter == 0x0014
+    assert timer.tima == 0x42
+    assert !timer.overflow_pending
+    assert (bus.if_reg & IRQ_TIMER) != 0
+}
+
+test "timer writing TIMA to zero directly never schedules overflow" {
+    let timer = l4a_timer()
+    let bus = BusState.post_boot(HwModel(MODEL_DMG))
+    timer.sys_counter = 0x0000
+    timer.tac = 0x04
+    timer.tma = 0x42
+    timer.tima = 0xFF
+    let _ = timer_write(mut timer, mut bus, false, 0xFF05, 0x00)
+    assert !timer.overflow_pending
+    for _i in 0..4 {
+        let _ = timer_tick_m_cycle(mut timer, mut bus, false)
+    }
+    assert timer.tima == 0
+    assert !timer.overflow_pending
+    assert (bus.if_reg & IRQ_TIMER) == 0
+}
+
+test "timer TIMA write during overflow_pending cancels reload and new IRQ" {
+    let timer = l4a_edge_timer()
+    let bus = BusState.post_boot(HwModel(MODEL_DMG))
+    let _ = timer_tick_m_cycle(mut timer, mut bus, false)
+    assert timer.overflow_pending && timer.tima == 0x00
+    let _ = timer_write(mut timer, mut bus, false, 0xFF05, 0x77)
+    assert timer.tima == 0x77
+    assert !timer.overflow_pending
+    assert (bus.if_reg & IRQ_TIMER) == 0
+    let _ = timer_tick_m_cycle(mut timer, mut bus, false)
+    assert timer.tima == 0x77
+    assert (bus.if_reg & IRQ_TIMER) == 0
+}
+
+test "timer TIMA write during overflow_pending keeps a previously set IF bit" {
+    let timer = l4a_edge_timer()
+    let bus = BusState.post_boot(HwModel(MODEL_DMG))
+    let _ = timer_tick_m_cycle(mut timer, mut bus, false)
+    bus.if_reg = IRQ_TIMER
+    let _ = timer_write(mut timer, mut bus, false, 0xFF05, 0x66)
+    assert (bus.if_reg & IRQ_TIMER) != 0
+    let _ = timer_tick_m_cycle(mut timer, mut bus, false)
+    assert timer.tima == 0x66
+    assert (bus.if_reg & IRQ_TIMER) != 0
+}
+
+test "timer TIMA write during reload_cycle is ignored" {
+    let timer = l4a_timer()
+    let bus = BusState.post_boot(HwModel(MODEL_DMG))
+    timer.tma = 0x42
+    timer.tima = 0x42
+    timer.reload_cycle = true
+    let _ = timer_write(mut timer, mut bus, false, 0xFF05, 0x99)
+    assert timer.tima == 0x42
+    assert timer.tma == 0x42
+}
+
+test "timer TIMA write on reload M-cycle loses through bus_write" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    gb.regs.timer.sys_counter = 0x000C
+    gb.regs.timer.tima = 0xFF
+    gb.regs.timer.tma = 0x42
+    gb.regs.timer.tac = 0x05
+    gb.regs.timer.prev_and_bit = true
+    gb.regs.bus.if_reg = 0
+    bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
+    assert gb.regs.timer.tima == 0x00
+    assert gb.regs.timer.overflow_pending
+    bus_write(mut gb, rom, 0xFF05, 0x99, mut fb, mut audio)
+    assert gb.regs.timer.tima == 0x42
+    assert (gb.regs.bus.if_reg & IRQ_TIMER) != 0
+}
+
+test "timer TMA write during reload_cycle updates both TMA and TIMA" {
+    let timer = l4a_timer()
+    let bus = BusState.post_boot(HwModel(MODEL_DMG))
+    timer.tma = 0x42
+    timer.tima = 0x42
+    timer.reload_cycle = true
+    let _ = timer_write(mut timer, mut bus, false, 0xFF06, 0x55)
+    assert timer.tma == 0x55
+    assert timer.tima == 0x55
+}
+
+test "timer TMA write on reload M-cycle updates both through bus_write" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    gb.regs.timer.sys_counter = 0x000C
+    gb.regs.timer.tima = 0xFF
+    gb.regs.timer.tma = 0x42
+    gb.regs.timer.tac = 0x05
+    gb.regs.timer.prev_and_bit = true
+    gb.regs.bus.if_reg = 0
+    bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF06, 0x55, mut fb, mut audio)
+    assert gb.regs.timer.tma == 0x55
+    assert gb.regs.timer.tima == 0x55
+    assert (gb.regs.bus.if_reg & IRQ_TIMER) != 0
+}
+
+test "timer DIV write during overflow_pending does not cancel reload" {
+    let timer = l4a_edge_timer()
+    let bus = BusState.post_boot(HwModel(MODEL_DMG))
+    let _ = timer_tick_m_cycle(mut timer, mut bus, false)
+    assert timer.overflow_pending && timer.tima == 0x00
+    let _ = timer_write(mut timer, mut bus, false, 0xFF04, 0x00)
+    assert timer.sys_counter == 0
+    let _ = timer_tick_m_cycle(mut timer, mut bus, false)
+    assert timer.tima == 0x42
+    assert (bus.if_reg & IRQ_TIMER) != 0
+}
+
+test "timer TAC write during overflow_pending does not cancel reload" {
+    let timer = l4a_edge_timer()
+    let bus = BusState.post_boot(HwModel(MODEL_DMG))
+    let _ = timer_tick_m_cycle(mut timer, mut bus, false)
+    assert timer.overflow_pending && timer.tima == 0x00
+    let _ = timer_write(mut timer, mut bus, false, 0xFF07, 0x00)
+    assert timer.tima == 0x00
+    let _ = timer_tick_m_cycle(mut timer, mut bus, false)
+    assert timer.tima == 0x42
+    assert (bus.if_reg & IRQ_TIMER) != 0
+}
+
+test "timer APU DIV falling edge uses bit 12 in normal speed" {
+    let timer = l4a_timer()
+    let bus = BusState.post_boot(HwModel(MODEL_DMG))
+    timer.sys_counter = 0x1FFC
+    let fell = timer_tick_m_cycle(mut timer, mut bus, false)
+    assert fell
+    let rising = l4a_timer()
+    rising.sys_counter = 0x0FFC
+    let rose = timer_tick_m_cycle(mut rising, mut bus, false)
+    assert !rose
+}
+
+test "timer APU DIV falling edge uses bit 13 in double speed" {
+    let timer = l4a_timer()
+    let bus = BusState.post_boot(HwModel(MODEL_CGB))
+    timer.sys_counter = 0x1FFC
+    let fell = timer_tick_m_cycle(mut timer, mut bus, true)
+    assert !fell
+    assert timer.sys_counter == 0x2000
+    let hi = l4a_timer()
+    hi.sys_counter = 0x3FFC
+    let hi_fell = timer_tick_m_cycle(mut hi, mut bus, true)
+    assert hi_fell
+    assert hi.sys_counter == 0x4000
+}
+
+test "timer DIV reset write reports APU falling edge for normal and double speed" {
+    let bus = BusState.post_boot(HwModel(MODEL_CGB))
+    let t1 = l4a_timer()
+    t1.sys_counter = 0x1ABC
+    let normal_fell = timer_write(mut t1, mut bus, false, 0xFF04, 0x00)
+    assert normal_fell
+    assert t1.sys_counter == 0
+    let t2 = l4a_timer()
+    t2.sys_counter = 0x0ABC
+    let normal_quiet = timer_write(mut t2, mut bus, false, 0xFF04, 0x00)
+    assert !normal_quiet
+    let t3 = l4a_timer()
+    t3.sys_counter = 0x2ABC
+    let double_fell = timer_write(mut t3, mut bus, true, 0xFF04, 0x00)
+    assert double_fell
+    assert t3.sys_counter == 0
+    let t4 = l4a_timer()
+    t4.sys_counter = 0x2ABC
+    let normal_on_bit13 = timer_write(mut t4, mut bus, false, 0xFF04, 0x00)
+    assert !normal_on_bit13
+}
+
+test "timer bus integration reads and writes DIV TIMA TMA TAC" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    gb.regs.timer.sys_counter = 0
+    gb.regs.timer.tac = 0x00
+    gb.regs.timer.prev_and_bit = false
+    bus_write(mut gb, rom, 0xFF06, 0x42, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF05, 0x24, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xFF05, mut fb, mut audio) == 0x24
+    assert bus_read(mut gb, rom, 0xFF06, mut fb, mut audio) == 0x42
+    bus_write(mut gb, rom, 0xFF07, 0x05, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xFF07, mut fb, mut audio) == 0xFD
+}
+
+// ============================================================================
+// Leaf 4B: Memory map, banking, PPU/OAM blocking, joypad, serial, snoop, HWIO
+// ============================================================================
+
+test "CGB VBK selects independent VRAM banks and reads back 0xFE | bank" {
+    let gb = Gb.new_raw(HwModel(MODEL_CGB))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    assert bus_read(mut gb, rom, 0xFF4F, mut fb, mut audio) == 0xFE
+    bus_write(mut gb, rom, 0xFF4F, 0x01, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xFF4F, mut fb, mut audio) == 0xFF
+    bus_write(mut gb, rom, 0x8000, 0xAA, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF4F, 0x00, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xFF4F, mut fb, mut audio) == 0xFE
+    bus_write(mut gb, rom, 0x8000, 0xBB, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0x8000, mut fb, mut audio) == 0xBB
+    bus_write(mut gb, rom, 0xFF4F, 0x01, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0x8000, mut fb, mut audio) == 0xAA
+    assert gb.mem.vram[0] == 0xBB
+    assert gb.mem.vram[0x2000] == 0xAA
+    assert gb.regs.bus.vram_bank == VramBank(1)
+}
+
+test "DMG ignores VBK writes and reads 0xFF" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    assert bus_read(mut gb, rom, 0xFF4F, mut fb, mut audio) == 0xFF
+    bus_write(mut gb, rom, 0xFF4F, 0x01, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xFF4F, mut fb, mut audio) == 0xFF
+    assert gb.regs.bus.vram_bank == VramBank(0)
+    bus_write(mut gb, rom, 0x8000, 0xAA, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF4F, 0x01, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0x8000, mut fb, mut audio) == 0xAA
+    assert gb.mem.vram[0] == 0xAA
+    assert gb.mem.vram[0x2000] == 0
+}
+
+test "CGB SVBK isolates WRAM banks 1 through 7 and reads back 0xF8 | bank" {
+    let gb = Gb.new_raw(HwModel(MODEL_CGB))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    assert bus_read(mut gb, rom, 0xFF70, mut fb, mut audio) == 0xF9
+    bus_write(mut gb, rom, 0xFF70, 0x01, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xD000, 0xB1, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF70, 0x02, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xFF70, mut fb, mut audio) == 0xFA
+    bus_write(mut gb, rom, 0xD000, 0xB2, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF70, 0x03, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xFF70, mut fb, mut audio) == 0xFB
+    bus_write(mut gb, rom, 0xD000, 0xB3, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF70, 0x07, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xFF70, mut fb, mut audio) == 0xFF
+    bus_write(mut gb, rom, 0xD000, 0xB7, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF70, 0x02, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xD000, mut fb, mut audio) == 0xB2
+    bus_write(mut gb, rom, 0xFF70, 0x03, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xD000, mut fb, mut audio) == 0xB3
+    bus_write(mut gb, rom, 0xFF70, 0x07, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xD000, mut fb, mut audio) == 0xB7
+    bus_write(mut gb, rom, 0xFF70, 0x01, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xD000, mut fb, mut audio) == 0xB1
+}
+
+test "CGB SVBK write zero maps to bank 1" {
+    let gb = Gb.new_raw(HwModel(MODEL_CGB))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    bus_write(mut gb, rom, 0xFF70, 0x00, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xFF70, mut fb, mut audio) == 0xF9
+    assert gb.regs.bus.wram_bank == WramBank(1)
+    bus_write(mut gb, rom, 0xD000, 0x77, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF70, 0x01, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xD000, mut fb, mut audio) == 0x77
+}
+
+test "CGB WRAM bank 0 at C000..CFFF is fixed across SVBK changes" {
+    let gb = Gb.new_raw(HwModel(MODEL_CGB))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    bus_write(mut gb, rom, 0xFF70, 0x01, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xC000, 0x11, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xCFFF, 0x22, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF70, 0x02, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xC000, mut fb, mut audio) == 0x11
+    assert bus_read(mut gb, rom, 0xCFFF, mut fb, mut audio) == 0x22
+    bus_write(mut gb, rom, 0xC000, 0x33, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF70, 0x01, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xC000, mut fb, mut audio) == 0x33
+    assert bus_read(mut gb, rom, 0xCFFF, mut fb, mut audio) == 0x22
+}
+
+test "DMG ignores SVBK writes, reads 0xFF and always uses bank 1" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    assert bus_read(mut gb, rom, 0xFF70, mut fb, mut audio) == 0xFF
+    bus_write(mut gb, rom, 0xFF70, 0x03, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xFF70, mut fb, mut audio) == 0xFF
+    assert gb.regs.bus.wram_bank == WramBank(1)
+    bus_write(mut gb, rom, 0xC000, 0xC1, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xD000, 0xD1, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xC000, mut fb, mut audio) == 0xC1
+    assert bus_read(mut gb, rom, 0xD000, mut fb, mut audio) == 0xD1
+}
+
+test "echo RAM mirrors C000..CFFF and D000..DDFF on read and write" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    bus_write(mut gb, rom, 0xC000, 0xA1, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xE000, mut fb, mut audio) == 0xA1
+    bus_write(mut gb, rom, 0xE000, 0xB2, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xC000, mut fb, mut audio) == 0xB2
+    bus_write(mut gb, rom, 0xEFFF, 0xC3, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xCFFF, mut fb, mut audio) == 0xC3
+    bus_write(mut gb, rom, 0xF000, 0xD4, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xD000, mut fb, mut audio) == 0xD4
+    bus_write(mut gb, rom, 0xFDFF, 0xE5, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xDDFF, mut fb, mut audio) == 0xE5
+    assert bus_peek(gb, rom, 0xE000) == 0xB2
+    assert bus_peek(gb, rom, 0xFDFF) == 0xE5
+}
+
+test "echo RAM mirrors banked WRAM F000..FDFF into current bank" {
+    let gb = Gb.new_raw(HwModel(MODEL_CGB))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    bus_write(mut gb, rom, 0xFF70, 0x01, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xD123, 0x11, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF70, 0x02, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xD123, 0x6B, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xF123, mut fb, mut audio) == 0x6B
+    bus_write(mut gb, rom, 0xF234, 0x7C, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xD234, mut fb, mut audio) == 0x7C
+    bus_write(mut gb, rom, 0xFF70, 0x01, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xF123, mut fb, mut audio) == 0x11
+    assert bus_read(mut gb, rom, 0xF234, mut fb, mut audio) == 0x00
+}
+
+test "PPU mode 3 blocks CPU VRAM reads while bus_peek reads raw VRAM" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    l4b_ppu(mut gb, PpuMode(3), 100, 0x91)
+    gb.mem.vram[0] = 0x12
+    assert bus_read(mut gb, rom, 0x8000, mut fb, mut audio) == 0xFF
+    assert bus_peek(gb, rom, 0x8000) == 0x12
+}
+
+test "PPU mode 3 drops CPU VRAM writes" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    l4b_ppu(mut gb, PpuMode(3), 100, 0x91)
+    gb.mem.vram[0] = 0x12
+    bus_write(mut gb, rom, 0x8000, 0x34, mut fb, mut audio)
+    assert gb.mem.vram[0] == 0x12
+    assert bus_peek(gb, rom, 0x8000) == 0x12
+}
+
+test "PPU modes 0, 1 and 2 leave VRAM accessible" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    l4b_ppu(mut gb, PpuMode(0), 300, 0x91)
+    gb.mem.vram[0] = 0x21
+    assert bus_read(mut gb, rom, 0x8000, mut fb, mut audio) == 0x21
+    bus_write(mut gb, rom, 0x8000, 0x22, mut fb, mut audio)
+    assert bus_peek(gb, rom, 0x8000) == 0x22
+    l4b_ppu(mut gb, PpuMode(1), 300, 0x91)
+    gb.mem.vram[0] = 0x23
+    assert bus_read(mut gb, rom, 0x8000, mut fb, mut audio) == 0x23
+    l4b_ppu(mut gb, PpuMode(2), 10, 0x91)
+    gb.mem.vram[0] = 0x24
+    assert bus_read(mut gb, rom, 0x8000, mut fb, mut audio) == 0x24
+}
+
+test "LCD off unlocks VRAM even in mode 3" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    l4b_ppu(mut gb, PpuMode(3), 100, 0x00)
+    gb.mem.vram[0] = 0x31
+    assert bus_read(mut gb, rom, 0x8000, mut fb, mut audio) == 0x31
+    bus_write(mut gb, rom, 0x8000, 0x32, mut fb, mut audio)
+    assert bus_peek(gb, rom, 0x8000) == 0x32
+}
+
+test "PPU mode 2 blocks CPU OAM reads and writes while bus_peek reads raw OAM" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    l4b_ppu(mut gb, PpuMode(2), 10, 0x91)
+    gb.mem.oam[0] = 0xAA
+    gb.mem.oam[159] = 0xBB
+    assert bus_read(mut gb, rom, 0xFE00, mut fb, mut audio) == 0xFF
+    assert bus_read(mut gb, rom, 0xFE9F, mut fb, mut audio) == 0xFF
+    assert bus_peek(gb, rom, 0xFE00) == 0xAA
+    assert bus_peek(gb, rom, 0xFE9F) == 0xBB
+    bus_write(mut gb, rom, 0xFE00, 0x55, mut fb, mut audio)
+    assert gb.mem.oam[0] == 0xAA
+}
+
+test "PPU mode 3 blocks CPU OAM reads and writes while bus_peek reads raw OAM" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    l4b_ppu(mut gb, PpuMode(3), 100, 0x91)
+    gb.mem.oam[0] = 0xCC
+    assert bus_read(mut gb, rom, 0xFE00, mut fb, mut audio) == 0xFF
+    assert bus_peek(gb, rom, 0xFE00) == 0xCC
+    bus_write(mut gb, rom, 0xFE00, 0x66, mut fb, mut audio)
+    assert gb.mem.oam[0] == 0xCC
+    assert bus_peek(gb, rom, 0xFE00) == 0xCC
+}
+
+test "PPU modes 0 and 1 leave OAM accessible" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    l4b_ppu(mut gb, PpuMode(0), 300, 0x91)
+    gb.mem.oam[0] = 0xAA
+    assert bus_read(mut gb, rom, 0xFE00, mut fb, mut audio) == 0xAA
+    bus_write(mut gb, rom, 0xFE00, 0x33, mut fb, mut audio)
+    assert bus_peek(gb, rom, 0xFE00) == 0x33
+    l4b_ppu(mut gb, PpuMode(1), 300, 0x91)
+    assert bus_read(mut gb, rom, 0xFE00, mut fb, mut audio) == 0x33
+    bus_write(mut gb, rom, 0xFE00, 0x44, mut fb, mut audio)
+    assert bus_peek(gb, rom, 0xFE00) == 0x44
+}
+
+test "LCD off unlocks OAM even in mode 3" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    l4b_ppu(mut gb, PpuMode(3), 100, 0x00)
+    gb.mem.oam[0] = 0x77
+    assert bus_read(mut gb, rom, 0xFE00, mut fb, mut audio) == 0x77
+    bus_write(mut gb, rom, 0xFE00, 0x88, mut fb, mut audio)
+    assert gb.mem.oam[0] == 0x88
+}
+
+test "unusable FEA0..FEFF reads 0x00 when OAM is accessible on DMG" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    l4b_ppu(mut gb, PpuMode(0), 300, 0x91)
+    assert bus_read(mut gb, rom, 0xFEA0, mut fb, mut audio) == 0x00
+    assert bus_read(mut gb, rom, 0xFEA1, mut fb, mut audio) == 0x00
+    assert bus_read(mut gb, rom, 0xFEFF, mut fb, mut audio) == 0x00
+}
+
+test "unusable FEA0..FEFF reads 0xFF when OAM is blocked on DMG" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    l4b_ppu(mut gb, PpuMode(2), 10, 0x91)
+    assert bus_read(mut gb, rom, 0xFEA0, mut fb, mut audio) == 0xFF
+    assert bus_read(mut gb, rom, 0xFEFF, mut fb, mut audio) == 0xFF
+    l4b_ppu(mut gb, PpuMode(3), 100, 0x91)
+    assert bus_read(mut gb, rom, 0xFEA0, mut fb, mut audio) == 0xFF
+}
+
+test "unusable FEA0..FEFF drops writes on DMG" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    l4b_ppu(mut gb, PpuMode(0), 300, 0x91)
+    bus_write(mut gb, rom, 0xFEA0, 0x55, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFEFF, 0x66, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xFEA0, mut fb, mut audio) == 0x00
+    assert bus_read(mut gb, rom, 0xFEFF, mut fb, mut audio) == 0x00
+}
+
+test "Blargg SRAM snoop mirrors A000..BFFF into mem.sram when has_ram is false" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    gb.regs.mbc.has_ram = false
+    gb.regs.mbc.ram_enabled = false
+    gb.regs.bus.blargg_sram_snoop = true
+    bus_write(mut gb, rom, 0xA000, 0x80, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xA123, 0x42, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xBFFF, 0xDE, mut fb, mut audio)
+    assert gb.mem.sram[0] == 0x80
+    assert gb.mem.sram[0x123] == 0x42
+    assert gb.mem.sram[0x1FFF] == 0xDE
+    assert bus_read(mut gb, rom, 0xA000, mut fb, mut audio) == 0x80
+    assert bus_read(mut gb, rom, 0xA123, mut fb, mut audio) == 0x42
+    assert bus_read(mut gb, rom, 0xBFFF, mut fb, mut audio) == 0xDE
+}
+
+test "joypad register upper bits are always 1 and no selection reads 0xFF" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    assert bus_read(mut gb, rom, 0xFF00, mut fb, mut audio) == 0xFF
+    bus_write(mut gb, rom, 0xFF00, 0x00, mut fb, mut audio)
+    assert (bus_read(mut gb, rom, 0xFF00, mut fb, mut audio) & 0xC0) == 0xC0
+    bus_write(mut gb, rom, 0xFF00, 0xFF, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xFF00, mut fb, mut audio) == 0xFF
+}
+
+test "joypad D-pad select reads active-low D-pad inputs" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    bus_write(mut gb, rom, 0xFF00, 0x20, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xFF00, mut fb, mut audio) == 0xEF
+    bus_set_buttons(mut gb.regs.bus, BTN_RIGHT)
+    assert bus_read(mut gb, rom, 0xFF00, mut fb, mut audio) == 0xEE
+    bus_set_buttons(mut gb.regs.bus, BTN_UP)
+    assert bus_read(mut gb, rom, 0xFF00, mut fb, mut audio) == 0xEB
+}
+
+test "joypad button select reads active-low button inputs" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    bus_write(mut gb, rom, 0xFF00, 0x10, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xFF00, mut fb, mut audio) == 0xDF
+    bus_set_buttons(mut gb.regs.bus, BTN_A)
+    assert bus_read(mut gb, rom, 0xFF00, mut fb, mut audio) == 0xDE
+    bus_set_buttons(mut gb.regs.bus, BTN_START)
+    assert bus_read(mut gb, rom, 0xFF00, mut fb, mut audio) == 0xD7
+}
+
+test "joypad pressing selected D-pad line raises IRQ_JOYPAD and holding does not retrigger" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    bus_write(mut gb, rom, 0xFF00, 0x20, mut fb, mut audio)
+    gb.regs.bus.if_reg = 0
+    bus_set_buttons(mut gb.regs.bus, BTN_RIGHT)
+    assert (gb.regs.bus.if_reg & IRQ_JOYPAD) != 0
+    gb.regs.bus.if_reg = 0
+    bus_set_buttons(mut gb.regs.bus, BTN_RIGHT)
+    assert (gb.regs.bus.if_reg & IRQ_JOYPAD) == 0
+    bus_set_buttons(mut gb.regs.bus, 0)
+    assert (gb.regs.bus.if_reg & IRQ_JOYPAD) == 0
+    gb.regs.bus.if_reg = 0
+    bus_set_buttons(mut gb.regs.bus, BTN_RIGHT)
+    assert (gb.regs.bus.if_reg & IRQ_JOYPAD) != 0
+}
+
+test "joypad pressing selected button line raises IRQ_JOYPAD and holding does not retrigger" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    bus_write(mut gb, rom, 0xFF00, 0x10, mut fb, mut audio)
+    gb.regs.bus.if_reg = 0
+    bus_set_buttons(mut gb.regs.bus, BTN_A)
+    assert (gb.regs.bus.if_reg & IRQ_JOYPAD) != 0
+    gb.regs.bus.if_reg = 0
+    bus_set_buttons(mut gb.regs.bus, BTN_A)
+    assert (gb.regs.bus.if_reg & IRQ_JOYPAD) == 0
+    bus_set_buttons(mut gb.regs.bus, 0)
+    assert (gb.regs.bus.if_reg & IRQ_JOYPAD) == 0
+    gb.regs.bus.if_reg = 0
+    bus_set_buttons(mut gb.regs.bus, BTN_SELECT)
+    assert (gb.regs.bus.if_reg & IRQ_JOYPAD) != 0
+}
+
+test "joypad unselected group press neither triggers IRQ nor appears in readback" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    bus_write(mut gb, rom, 0xFF00, 0x20, mut fb, mut audio)
+    gb.regs.bus.if_reg = 0
+    bus_set_buttons(mut gb.regs.bus, BTN_A)
+    assert (gb.regs.bus.if_reg & IRQ_JOYPAD) == 0
+    assert bus_read(mut gb, rom, 0xFF00, mut fb, mut audio) == 0xEF
+    bus_set_buttons(mut gb.regs.bus, BTN_A | BTN_RIGHT)
+    assert (gb.regs.bus.if_reg & IRQ_JOYPAD) != 0
+    assert bus_read(mut gb, rom, 0xFF00, mut fb, mut audio) == 0xEE
+}
+
+test "joypad no selected group ignores button presses" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    bus_write(mut gb, rom, 0xFF00, 0x30, mut fb, mut audio)
+    gb.regs.bus.if_reg = 0
+    bus_set_buttons(mut gb.regs.bus, BTN_A)
+    assert (gb.regs.bus.if_reg & IRQ_JOYPAD) == 0
+    assert bus_read(mut gb, rom, 0xFF00, mut fb, mut audio) == 0xFF
+}
+
+test "joypad both groups selected combines lines and triggers on either group" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    bus_write(mut gb, rom, 0xFF00, 0x00, mut fb, mut audio)
+    gb.regs.bus.if_reg = 0
+    bus_set_buttons(mut gb.regs.bus, BTN_A | BTN_RIGHT)
+    assert (gb.regs.bus.if_reg & IRQ_JOYPAD) != 0
+    assert bus_read(mut gb, rom, 0xFF00, mut fb, mut audio) == 0xCE
+}
+
+test "serial normal clock transfer takes 1024 M-cycles, clears SC.7 and raises IRQ_SERIAL" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    gb.regs.bus.if_reg = 0
+    bus_write(mut gb, rom, 0xFF01, 0xAB, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF02, 0x81, mut fb, mut audio)
+    assert (gb.regs.bus.sc & 0x80) != 0
+    l4c_tick(mut gb, rom, mut fb, mut audio, 1023)
+    assert (gb.regs.bus.sc & 0x80) != 0
+    assert (gb.regs.bus.if_reg & IRQ_SERIAL) == 0
+    l4c_tick(mut gb, rom, mut fb, mut audio, 1)
+    assert (gb.regs.bus.sc & 0x80) == 0
+    assert (gb.regs.bus.if_reg & IRQ_SERIAL) != 0
+    assert bus_serial_len(gb) == 1
+    assert gb.mem.serial_buf[0] == 0xAB
+}
+
+test "serial captures successive outgoing bytes into serial_buf" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    bus_write(mut gb, rom, 0xFF01, 0xAB, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF02, 0x81, mut fb, mut audio)
+    l4c_tick(mut gb, rom, mut fb, mut audio, 1024)
+    gb.regs.bus.if_reg = 0
+    bus_write(mut gb, rom, 0xFF01, 0xCD, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF02, 0x81, mut fb, mut audio)
+    l4c_tick(mut gb, rom, mut fb, mut audio, 1024)
+    assert bus_serial_len(gb) == 2
+    assert gb.mem.serial_buf[0] == 0xAB
+    assert gb.mem.serial_buf[1] == 0xCD
+    assert (gb.regs.bus.if_reg & IRQ_SERIAL) != 0
+}
+
+test "serial CGB fast clock transfer takes 32 M-cycles and captures byte" {
+    let gb = Gb.new_raw(HwModel(MODEL_CGB))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    gb.regs.bus.if_reg = 0
+    bus_write(mut gb, rom, 0xFF01, 0x5A, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF02, 0x83, mut fb, mut audio)
+    assert (gb.regs.bus.sc & 0x80) != 0
+    l4c_tick(mut gb, rom, mut fb, mut audio, 31)
+    assert (gb.regs.bus.sc & 0x80) != 0
+    assert (gb.regs.bus.if_reg & IRQ_SERIAL) == 0
+    l4c_tick(mut gb, rom, mut fb, mut audio, 1)
+    assert (gb.regs.bus.sc & 0x80) == 0
+    assert (gb.regs.bus.if_reg & IRQ_SERIAL) != 0
+    assert bus_serial_len(gb) == 1
+    assert gb.mem.serial_buf[0] == 0x5A
+}
+
+test "IF reads as if_reg OR 0xE0" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    gb.regs.bus.if_reg = 0x05
+    assert bus_read(mut gb, rom, 0xFF0F, mut fb, mut audio) == 0xE5
+    gb.regs.bus.if_reg = 0x1A
+    assert bus_read(mut gb, rom, 0xFF0F, mut fb, mut audio) == 0xFA
+}
+
+test "unused HWIO registers read 0xFF on DMG" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    for a in [0xFF03u16, 0xFF08u16, 0xFF09u16, 0xFF0Au16, 0xFF0Bu16, 0xFF0Cu16, 0xFF0Du16, 0xFF0Eu16, 0xFF4Cu16, 0xFF4Eu16, 0xFF50u16, 0xFF57u16, 0xFF58u16, 0xFF59u16, 0xFF5Au16, 0xFF5Bu16, 0xFF5Cu16, 0xFF5Du16, 0xFF5Eu16, 0xFF5Fu16, 0xFF60u16, 0xFF61u16, 0xFF62u16, 0xFF63u16, 0xFF64u16, 0xFF65u16, 0xFF66u16, 0xFF67u16, 0xFF71u16, 0xFF78u16, 0xFF79u16, 0xFF7Au16, 0xFF7Bu16, 0xFF7Cu16, 0xFF7Du16, 0xFF7Eu16, 0xFF7Fu16] {
+        assert bus_read(mut gb, rom, a, mut fb, mut audio) == 0xFF
+    }
+}
+
+test "CGB-only registers read 0xFF on DMG" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    for a in [0xFF4Du16, 0xFF4Fu16, 0xFF51u16, 0xFF52u16, 0xFF53u16, 0xFF54u16, 0xFF55u16, 0xFF56u16, 0xFF70u16, 0xFF72u16, 0xFF73u16, 0xFF74u16, 0xFF75u16] {
+        assert bus_read(mut gb, rom, a, mut fb, mut audio) == 0xFF
+    }
+}
+
+test "unused HWIO writes are dropped" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    bus_write(mut gb, rom, 0xFF03, 0x12, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF57, 0x34, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF71, 0x56, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xFF03, mut fb, mut audio) == 0xFF
+    assert bus_read(mut gb, rom, 0xFF57, mut fb, mut audio) == 0xFF
+    assert bus_read(mut gb, rom, 0xFF71, mut fb, mut audio) == 0xFF
+}
+
+test "unused HWIO registers read 0xFF on CGB" {
+    let gb = Gb.new_raw(HwModel(MODEL_CGB))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    for a in [0xFF03u16, 0xFF08u16, 0xFF09u16, 0xFF0Au16, 0xFF0Bu16, 0xFF0Cu16, 0xFF0Du16, 0xFF0Eu16, 0xFF4Cu16, 0xFF4Eu16, 0xFF50u16, 0xFF57u16, 0xFF58u16, 0xFF59u16, 0xFF5Au16, 0xFF5Bu16, 0xFF5Cu16, 0xFF5Du16, 0xFF5Eu16, 0xFF5Fu16, 0xFF60u16, 0xFF61u16, 0xFF62u16, 0xFF63u16, 0xFF64u16, 0xFF65u16, 0xFF66u16, 0xFF67u16, 0xFF71u16, 0xFF78u16, 0xFF79u16, 0xFF7Au16, 0xFF7Bu16, 0xFF7Cu16, 0xFF7Du16, 0xFF7Eu16, 0xFF7Fu16] {
+        assert bus_read(mut gb, rom, a, mut fb, mut audio) == 0xFF
+    }
+}
+
+// ============================================================================
+// Leaf 4C: OAM DMA, CGB GDMA/HDMA and master clock
+// ============================================================================
+
+test "OAM DMA arms on M0, M1 leaves OAM accessible and M2 copies byte 0" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    gb.regs.ppu.lcdc = 0x00
+    for i in 0..160 {
+        gb.mem.wram[i] = ((i + 1) & 0xFF).to_u8()
+        gb.mem.oam[i] = 0xEE
+    }
+    bus_write(mut gb, rom, 0xFF46, 0xC0, mut fb, mut audio)
+    assert gb.mem.oam[0] == 0xEE
+    let read_m1 = bus_read(mut gb, rom, 0xFE00, mut fb, mut audio)
+    assert read_m1 == 0xEE
+    assert gb.mem.oam[0] == 0xEE
+    bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
+    assert gb.mem.oam[0] == 1
+    assert gb.regs.bus.oam_dma_active
+}
+
+test "OAM DMA copies 1 byte per M-cycle over M2..M161 and finishes by M162" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    for i in 0..160 {
+        gb.mem.wram[i] = ((i + 1) & 0xFF).to_u8()
+        gb.mem.oam[i] = 0xEE
+    }
+    bus_write(mut gb, rom, 0xFF46, 0xC0, mut fb, mut audio)
+    bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
+    assert gb.mem.oam[0] == 0xEE
+    bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
+    assert gb.mem.oam[0] == 1
+    for i in 1..159 {
+        bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
+        assert gb.mem.oam[i] == ((i + 1) & 0xFF).to_u8()
+    }
+    assert gb.mem.oam[159] == 0xEE
+    bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
+    assert gb.mem.oam[159] == 160
+    bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
+    assert !gb.regs.bus.oam_dma_active
+    for i in 0..160 {
+        assert gb.mem.oam[i] == ((i + 1) & 0xFF).to_u8()
+    }
+}
+
+test "OAM DMA source E0 page mirrors C0 page" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    l4c_write_bytes(mut gb, rom, mut fb, mut audio, 0xC000, 160, 0x11)
+    l4c_write_bytes(mut gb, rom, mut fb, mut audio, 0xD000, 160, 0x71)
+    for i in 0..160 {
+        gb.mem.oam[i] = 0xEE
+    }
+    bus_write(mut gb, rom, 0xFF46, 0xE0, mut fb, mut audio)
+    l4c_tick(mut gb, rom, mut fb, mut audio, 162)
+    assert !gb.regs.bus.oam_dma_active
+    for i in 0..160 {
+        assert gb.mem.oam[i] == ((0x11 + i) & 0xFF).to_u8()
+    }
+}
+
+test "OAM DMA source F0 page mirrors D0 page" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    l4c_write_bytes(mut gb, rom, mut fb, mut audio, 0xC000, 160, 0x21)
+    l4c_write_bytes(mut gb, rom, mut fb, mut audio, 0xD000, 160, 0x61)
+    for i in 0..160 {
+        gb.mem.oam[i] = 0xEE
+    }
+    bus_write(mut gb, rom, 0xFF46, 0xF0, mut fb, mut audio)
+    l4c_tick(mut gb, rom, mut fb, mut audio, 162)
+    assert !gb.regs.bus.oam_dma_active
+    for i in 0..160 {
+        assert gb.mem.oam[i] == ((0x61 + i) & 0xFF).to_u8()
+    }
+}
+
+test "OAM DMA restart lets old DMA continue during M1 then switches on M2" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    l4c_write_bytes(mut gb, rom, mut fb, mut audio, 0xC000, 160, 0x11)
+    l4c_write_bytes(mut gb, rom, mut fb, mut audio, 0xC100, 160, 0x81)
+    for i in 0..160 {
+        gb.mem.oam[i] = 0xEE
+    }
+    bus_write(mut gb, rom, 0xFF46, 0xC0, mut fb, mut audio)
+    bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
+    bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
+    assert gb.mem.oam[0] == 0x11
+    bus_write(mut gb, rom, 0xFF46, 0xC1, mut fb, mut audio)
+    assert gb.mem.oam[1] == 0x12
+    bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
+    assert gb.mem.oam[2] == 0x13
+    assert gb.regs.bus.oam_dma_active
+    bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
+    assert gb.mem.oam[0] == 0x81
+    for i in 1..160 {
+        bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
+        assert gb.mem.oam[i] == ((0x81 + i) & 0xFF).to_u8()
+    }
+    bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
+    assert !gb.regs.bus.oam_dma_active
+    for i in 0..160 {
+        assert gb.mem.oam[i] == ((0x81 + i) & 0xFF).to_u8()
+    }
+}
+
+test "DMG HRAM remains readable and writable during active OAM DMA" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    gb.regs.ppu.lcdc = 0x00
+    l4c_write_bytes(mut gb, rom, mut fb, mut audio, 0xC000, 160, 0x11)
+    gb.mem.oam[0] = 0xEE
+    bus_write(mut gb, rom, 0xFF46, 0xC0, mut fb, mut audio)
+    bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
+    bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
+    assert gb.regs.bus.oam_dma_active
+    bus_write(mut gb, rom, 0xFF80, 0x5A, mut fb, mut audio)
+    assert gb.mem.hram[0] == 0x5A
+    assert bus_read(mut gb, rom, 0xFF80, mut fb, mut audio) == 0x5A
+    bus_write(mut gb, rom, 0xFF81, 0xA5, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xFF81, mut fb, mut audio) == 0xA5
+}
+
+test "DMG active OAM DMA blocks CPU reads of OAM, VRAM, WRAM and ROM" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    rom[0] = 0x42
+    gb.regs.ppu.lcdc = 0x00
+    gb.mem.vram[0] = 0x12
+    gb.mem.wram[0] = 0x34
+    l4c_write_bytes(mut gb, rom, mut fb, mut audio, 0xC000, 160, 0x11)
+    bus_write(mut gb, rom, 0xFF46, 0xC0, mut fb, mut audio)
+    bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
+    bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
+    assert gb.regs.bus.oam_dma_active
+    assert bus_read(mut gb, rom, 0xFE00, mut fb, mut audio) == 0xFF
+    assert bus_read(mut gb, rom, 0x8000, mut fb, mut audio) == 0xFF
+    assert bus_read(mut gb, rom, 0xC000, mut fb, mut audio) == 0xFF
+    assert bus_read(mut gb, rom, 0x0000, mut fb, mut audio) == 0xFF
+    assert bus_peek(gb, rom, 0x8000) == 0x12
+    assert bus_peek(gb, rom, 0xFE00) == 0x11
+}
+
+test "CGB GDMA copies one block and advances 8 M-cycles in normal speed" {
+    let gb = Gb.new_raw(HwModel(MODEL_CGB))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    for i in 0..16 {
+        rom[0x100 + i] = (0x40 + i).to_u8()
+    }
+    bus_write(mut gb, rom, 0xFF51, 0x01, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF52, 0x00, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF53, 0x80, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF54, 0x00, mut fb, mut audio)
+    let before: u64 = gb.regs.cpu.total_m_cycles
+    bus_write(mut gb, rom, 0xFF55, 0x00, mut fb, mut audio)
+    assert gb.regs.cpu.total_m_cycles == before + 9u64
+    for i in 0..16 {
+        assert gb.mem.vram[i] == (0x40 + i).to_u8()
+    }
+    assert gb.mem.vram[16] == 0
+    assert gb.regs.bus.hdma_src == 0x0110
+    assert (gb.regs.bus.hdma_dst & 0x0FF0) == 0x0010
+    assert !gb.regs.bus.hdma_active
+    assert bus_read(mut gb, rom, 0xFF55, mut fb, mut audio) == 0xFF
+}
+
+test "CGB GDMA copies four blocks and advances 32 M-cycles in normal speed" {
+    let gb = Gb.new_raw(HwModel(MODEL_CGB))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    for i in 0..64 {
+        rom[0x100 + i] = (0x40 + i).to_u8()
+    }
+    bus_write(mut gb, rom, 0xFF51, 0x01, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF52, 0x00, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF53, 0x80, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF54, 0x00, mut fb, mut audio)
+    let before: u64 = gb.regs.cpu.total_m_cycles
+    bus_write(mut gb, rom, 0xFF55, 0x03, mut fb, mut audio)
+    assert gb.regs.cpu.total_m_cycles == before + 33u64
+    for i in 0..64 {
+        assert gb.mem.vram[i] == (0x40 + i).to_u8()
+    }
+    assert gb.mem.vram[64] == 0
+    assert gb.regs.bus.hdma_src == 0x0140
+    assert (gb.regs.bus.hdma_dst & 0x0FF0) == 0x0040
+    assert !gb.regs.bus.hdma_active
+    assert bus_read(mut gb, rom, 0xFF55, mut fb, mut audio) == 0xFF
+}
+
+test "CGB GDMA copies one block and advances 16 M-cycles in double speed" {
+    let gb = Gb.new_raw(HwModel(MODEL_CGB))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    for i in 0..16 {
+        rom[0x100 + i] = (0x50 + i).to_u8()
+    }
+    bus_write(mut gb, rom, 0xFF51, 0x01, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF52, 0x00, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF53, 0x80, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF54, 0x00, mut fb, mut audio)
+    gb.regs.cpu.double_speed = true
+    let before: u64 = gb.regs.cpu.total_m_cycles
+    bus_write(mut gb, rom, 0xFF55, 0x00, mut fb, mut audio)
+    assert gb.regs.cpu.total_m_cycles == before + 17u64
+    for i in 0..16 {
+        assert gb.mem.vram[i] == (0x50 + i).to_u8()
+    }
+    assert gb.regs.bus.hdma_src == 0x0110
+    assert (gb.regs.bus.hdma_dst & 0x0FF0) == 0x0010
+    assert !gb.regs.bus.hdma_active
+    assert bus_read(mut gb, rom, 0xFF55, mut fb, mut audio) == 0xFF
+}
+
+test "CGB GDMA copies four blocks and advances 64 M-cycles in double speed" {
+    let gb = Gb.new_raw(HwModel(MODEL_CGB))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    for i in 0..64 {
+        rom[0x100 + i] = (0x50 + i).to_u8()
+    }
+    bus_write(mut gb, rom, 0xFF51, 0x01, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF52, 0x00, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF53, 0x80, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF54, 0x00, mut fb, mut audio)
+    gb.regs.cpu.double_speed = true
+    let before: u64 = gb.regs.cpu.total_m_cycles
+    bus_write(mut gb, rom, 0xFF55, 0x03, mut fb, mut audio)
+    assert gb.regs.cpu.total_m_cycles == before + 65u64
+    for i in 0..64 {
+        assert gb.mem.vram[i] == (0x50 + i).to_u8()
+    }
+    assert gb.regs.bus.hdma_src == 0x0140
+    assert (gb.regs.bus.hdma_dst & 0x0FF0) == 0x0040
+    assert bus_read(mut gb, rom, 0xFF55, mut fb, mut audio) == 0xFF
+}
+
+test "CGB GDMA writes into the active VRAM bank" {
+    let gb = Gb.new_raw(HwModel(MODEL_CGB))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    for i in 0..16 {
+        rom[0x100 + i] = (0x60 + i).to_u8()
+    }
+    bus_write(mut gb, rom, 0xFF4F, 0x01, mut fb, mut audio)
+    assert gb.regs.bus.vram_bank == VramBank(1)
+    bus_write(mut gb, rom, 0xFF51, 0x01, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF52, 0x00, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF53, 0x80, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF54, 0x00, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF55, 0x00, mut fb, mut audio)
+    for i in 0..16 {
+        assert gb.mem.vram[0x2000 + i] == (0x60 + i).to_u8()
+        assert gb.mem.vram[i] == 0
+    }
+    assert bus_read(mut gb, rom, 0xFF55, mut fb, mut audio) == 0xFF
+}
+
+test "CGB HDMA transfers one block per HBlank and finishes with HDMA5 0xFF" {
+    let gb = Gb.new_raw(HwModel(MODEL_CGB))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    l4c_ppu(mut gb)
+    for i in 0..32 {
+        rom[0x100 + i] = (0x50 + i).to_u8()
+    }
+    bus_write(mut gb, rom, 0xFF51, 0x01, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF52, 0x00, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF53, 0x80, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF54, 0x00, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF55, 0x81, mut fb, mut audio)
+    assert gb.regs.bus.hdma_active
+    assert gb.mem.vram[0] == 0
+    gb.regs.bus.hdma_hblank_done = true
+    bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
+    assert gb.mem.vram[0] == 0x50
+    assert gb.mem.vram[15] == 0x5F
+    assert gb.mem.vram[16] == 0
+    assert !gb.regs.bus.hdma_hblank_done
+    assert gb.regs.bus.hdma_active
+    gb.regs.bus.hdma_hblank_done = true
+    bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
+    assert gb.mem.vram[16] == 0x60
+    assert gb.mem.vram[31] == 0x6F
+    assert !gb.regs.bus.hdma_active
+    assert !gb.regs.bus.hdma_hblank_done
+    assert bus_read(mut gb, rom, 0xFF55, mut fb, mut audio) == 0xFF
+}
+
+test "CGB HDMA pauses while CPU is halted" {
+    let gb = Gb.new_raw(HwModel(MODEL_CGB))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    l4c_ppu(mut gb)
+    for i in 0..32 {
+        rom[0x100 + i] = (0x50 + i).to_u8()
+    }
+    bus_write(mut gb, rom, 0xFF51, 0x01, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF52, 0x00, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF53, 0x80, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF54, 0x00, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF55, 0x81, mut fb, mut audio)
+    assert gb.regs.bus.hdma_active
+    gb.regs.cpu.halted = true
+    gb.regs.bus.hdma_hblank_done = true
+    bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
+    assert gb.mem.vram[0] == 0
+    assert gb.regs.bus.hdma_hblank_done
+    assert gb.regs.bus.hdma_active
+    gb.regs.cpu.halted = false
+    bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
+    assert gb.mem.vram[0] == 0x50
+    assert !gb.regs.bus.hdma_hblank_done
+    assert gb.regs.bus.hdma_active
+}
+
+test "CGB HDMA active read has bit 7 clear and cancel returns 0x80 | remaining" {
+    let gb = Gb.new_raw(HwModel(MODEL_CGB))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    l4c_ppu(mut gb)
+    for i in 0..64 {
+        rom[0x100 + i] = (0x50 + i).to_u8()
+    }
+    bus_write(mut gb, rom, 0xFF51, 0x01, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF52, 0x00, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF53, 0x80, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF54, 0x00, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF55, 0x83, mut fb, mut audio)
+    assert gb.regs.bus.hdma_active
+    gb.regs.bus.hdma_hblank_done = true
+    bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
+    assert gb.mem.vram[0] == 0x50
+    let active_val = bus_read(mut gb, rom, 0xFF55, mut fb, mut audio)
+    assert (active_val & 0x80) == 0
+    assert (active_val & 0x7F) == 2
+    assert gb.regs.bus.hdma_active
+    bus_write(mut gb, rom, 0xFF55, 0x00, mut fb, mut audio)
+    assert !gb.regs.bus.hdma_active
+    let cancel_val = bus_read(mut gb, rom, 0xFF55, mut fb, mut audio)
+    assert (cancel_val & 0x80) != 0
+    assert (cancel_val & 0x7F) == (active_val & 0x7F)
+    assert cancel_val != 0xFF
+}
+
+test "CGB HDMA cancel stops future HBlank transfers" {
+    let gb = Gb.new_raw(HwModel(MODEL_CGB))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    l4c_ppu(mut gb)
+    for i in 0..64 {
+        rom[0x100 + i] = (0x50 + i).to_u8()
+    }
+    bus_write(mut gb, rom, 0xFF51, 0x01, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF52, 0x00, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF53, 0x80, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF54, 0x00, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF55, 0x83, mut fb, mut audio)
+    gb.regs.bus.hdma_hblank_done = true
+    bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
+    assert gb.mem.vram[0] == 0x50
+    bus_write(mut gb, rom, 0xFF55, 0x00, mut fb, mut audio)
+    assert !gb.regs.bus.hdma_active
+    gb.regs.bus.hdma_hblank_done = true
+    bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
+    assert gb.mem.vram[16] == 0
+    assert gb.mem.vram[0] == 0x50
+}
+
+test "master clock bus_tick_m_cycle increments M and T counters" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    assert gb.regs.cpu.total_m_cycles == 0
+    assert gb.regs.cpu.total_t_cycles == 0
+    bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
+    assert gb.regs.cpu.total_m_cycles == 1
+    assert gb.regs.cpu.total_t_cycles == 4
+    l4c_tick(mut gb, rom, mut fb, mut audio, 9)
+    assert gb.regs.cpu.total_m_cycles == 10
+    assert gb.regs.cpu.total_t_cycles == 40
+}
+
+test "bus_read and bus_write tick exactly one M-cycle and bus_peek ticks none" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    let _ = bus_peek(gb, rom, 0x0000)
+    assert gb.regs.cpu.total_m_cycles == 0
+    let _ = bus_read(mut gb, rom, 0x0000, mut fb, mut audio)
+    assert gb.regs.cpu.total_m_cycles == 1
+    assert gb.regs.cpu.total_t_cycles == 4
+    bus_write(mut gb, rom, 0xC000, 0x11, mut fb, mut audio)
+    assert gb.regs.cpu.total_m_cycles == 2
+    assert gb.regs.cpu.total_t_cycles == 8
+}
+
+test "master clock advances timer DIV state" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    gb.regs.timer.sys_counter = 0
+    gb.regs.timer.tac = 0
+    gb.regs.timer.prev_and_bit = false
+    bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
+    assert gb.regs.timer.sys_counter == 4
+    bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
+    assert gb.regs.timer.sys_counter == 8
+}
+
+test "master clock advances serial transfer" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    gb.regs.bus.if_reg = 0
+    bus_write(mut gb, rom, 0xFF01, 0x42, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF02, 0x81, mut fb, mut audio)
+    l4c_tick(mut gb, rom, mut fb, mut audio, 1024)
+    assert (gb.regs.bus.sc & 0x80) == 0
+    assert bus_serial_len(gb) == 1
+    assert gb.mem.serial_buf[0] == 0x42
+    assert (gb.regs.bus.if_reg & IRQ_SERIAL) != 0
+}
+
+test "master clock advances OAM DMA" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    for i in 0..160 {
+        gb.mem.wram[i] = ((i + 5) & 0xFF).to_u8()
+        gb.mem.oam[i] = 0xEE
+    }
+    bus_write(mut gb, rom, 0xFF46, 0xC0, mut fb, mut audio)
+    bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
+    assert gb.mem.oam[0] == 0xEE
+    bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
+    assert gb.mem.oam[0] == 5
+    assert gb.regs.bus.oam_dma_active
+}
+
+test "timer follow-up tick after DIV and TAC glitches does not double-increment TIMA" {
+    let bus = BusState.post_boot(HwModel(MODEL_DMG))
+    let t_div = l4a_timer()
+    t_div.sys_counter = 0x0200
+    t_div.tac = 0x04
+    t_div.prev_and_bit = true
+    let _ = timer_write(mut t_div, mut bus, false, 0xFF04, 0x00)
+    assert t_div.tima == 1
+    assert !t_div.prev_and_bit
+    let _ = timer_tick_m_cycle(mut t_div, mut bus, false)
+    assert t_div.tima == 1
+
+    let t_tac = l4a_timer()
+    t_tac.sys_counter = 0x0200
+    t_tac.tac = 0x04
+    t_tac.prev_and_bit = true
+    let _ = timer_write(mut t_tac, mut bus, false, 0xFF07, 0x00)
+    assert t_tac.tima == 1
+    assert !t_tac.prev_and_bit
+    let _ = timer_tick_m_cycle(mut t_tac, mut bus, false)
+    assert t_tac.tima == 1
+}
+
+test "CGB RP 0xFF56 readback masks bits 0 and 6..7 and keeps bits 1..5 high" {
+    let gb = Gb.new_raw(HwModel(MODEL_CGB))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    bus_write(mut gb, rom, 0xFF56, 0x00, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xFF56, mut fb, mut audio) == 0x3E
+    bus_write(mut gb, rom, 0xFF56, 0xC1, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xFF56, mut fb, mut audio) == 0xFF
+    bus_write(mut gb, rom, 0xFF56, 0x80, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xFF56, mut fb, mut audio) == 0xBE
+    bus_write(mut gb, rom, 0xFF56, 0x3F, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xFF56, mut fb, mut audio) == 0x3F
+}
+
+test "CGB HDMA transfers one block immediately when LCD is off" {
+    let gb = Gb.new_raw(HwModel(MODEL_CGB))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    gb.regs.ppu.lcdc = 0x00
+    for i in 0..32 {
+        rom[0x200 + i] = (0xA0 + i).to_u8()
+    }
+    bus_write(mut gb, rom, 0xFF51, 0x02, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF52, 0x00, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF53, 0x80, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF54, 0x00, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF55, 0x81, mut fb, mut audio)
+    assert gb.mem.vram[0] == 0xA0
+    assert gb.mem.vram[15] == 0xAF
+    assert gb.mem.vram[16] == 0
+    assert gb.regs.bus.hdma_active
+    assert bus_read(mut gb, rom, 0xFF55, mut fb, mut audio) == 0x00
+}
+
+test "CGB HDMA transfers one block immediately when already in visible Mode 0" {
+    let gb = Gb.new_raw(HwModel(MODEL_CGB))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    gb.regs.ppu.lcdc = 0x91
+    gb.regs.ppu.mode = PpuMode(0)
+    gb.regs.ppu.ly = Scanline(10)
+    for i in 0..16 {
+        rom[0x300 + i] = (0xB0 + i).to_u8()
+    }
+    bus_write(mut gb, rom, 0xFF51, 0x03, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF52, 0x00, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF53, 0x80, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF54, 0x10, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF55, 0x80, mut fb, mut audio)
+    assert gb.mem.vram[0x10] == 0xB0
+    assert gb.mem.vram[0x1F] == 0xBF
+    assert !gb.regs.bus.hdma_active
+    assert bus_read(mut gb, rom, 0xFF55, mut fb, mut audio) == 0xFF
+}
+
+test "CGB VDMA invalid VRAM source reads 0xFF and advances pointers" {
+    let gb = Gb.new_raw(HwModel(MODEL_CGB))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    for i in 0..16 {
+        gb.mem.vram[i] = 0x12
+        gb.mem.vram[0x100 + i] = 0x00
+    }
+    bus_write(mut gb, rom, 0xFF51, 0x80, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF52, 0x00, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF53, 0x81, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF54, 0x00, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF55, 0x00, mut fb, mut audio)
+    for i in 0..16 {
+        assert gb.mem.vram[0x100 + i] == 0xFF
+    }
+    assert gb.regs.bus.hdma_src == 0x8010
+    assert gb.regs.bus.hdma_dst == 0x8110
+}
+
+test "CGB VDMA destination overflow past 0xFFF0 aborts with 0x80 | remaining" {
+    let gb = Gb.new_raw(HwModel(MODEL_CGB))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    for i in 0..256 {
+        rom[0x400 + i] = (i & 0xFF).to_u8()
+    }
+    bus_write(mut gb, rom, 0xFF51, 0x04, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF52, 0x00, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF53, 0xFF, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF54, 0x80, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF55, 0x0F, mut fb, mut audio)
+    assert !gb.regs.bus.hdma_active
+    assert gb.regs.bus.hdma_dst == 0x0000
+    assert bus_read(mut gb, rom, 0xFF55, mut fb, mut audio) == 0x87
+}
+
+test "OAM DMA FF46 readback stays accurate during pending, active and done" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    bus_write(mut gb, rom, 0xFF46, 0xC2, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xFF46, mut fb, mut audio) == 0xC2
+    assert bus_read(mut gb, rom, 0xFF46, mut fb, mut audio) == 0xC2
+    assert gb.regs.bus.oam_dma_active
+    l4c_tick(mut gb, rom, mut fb, mut audio, 160)
+    assert !gb.regs.bus.oam_dma_active
+    assert bus_read(mut gb, rom, 0xFF46, mut fb, mut audio) == 0xC2
+}
+
+test "OAM DMA consecutive M0/M1 FF46 writes keep M2 locked" {
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    gb.regs.ppu.lcdc = 0x00
+    gb.mem.wram[0] = 0x11
+    gb.mem.wram[0x100] = 0x22
+    bus_write(mut gb, rom, 0xFF46, 0xC0, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF46, 0xC1, mut fb, mut audio)
+    assert bus_read(mut gb, rom, 0xFE00, mut fb, mut audio) == 0xFF
+    assert gb.regs.bus.oam_dma_active
+    l4c_tick(mut gb, rom, mut fb, mut audio, 162)
+    assert !gb.regs.bus.oam_dma_active
+    assert gb.mem.oam[0] == 0x22
+}
+
+test "serial buffer saturates cleanly at SERIAL_BUF_SIZE without overflow" {
+    let gb = Gb.new_raw(HwModel(MODEL_CGB))
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let rom = [0u8; 32768]
+    gb.regs.bus.serial_out_len = 4095
+    bus_write(mut gb, rom, 0xFF01, 0x5A, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF02, 0x83, mut fb, mut audio)
+    l4c_tick(mut gb, rom, mut fb, mut audio, 32)
+    assert bus_serial_len(gb) == 4096
+    assert gb.mem.serial_buf[4095] == 0x5A
+    bus_write(mut gb, rom, 0xFF01, 0xA5, mut fb, mut audio)
+    bus_write(mut gb, rom, 0xFF02, 0x83, mut fb, mut audio)
+    l4c_tick(mut gb, rom, mut fb, mut audio, 32)
+    assert bus_serial_len(gb) == 4096
+    assert gb.mem.serial_buf[4095] == 0x5A
+}

@@ -1,5 +1,6 @@
 namespace gb_core
 
+/// Cartridge header metadata parsed from the ROM header (`0x0104..0x014F`).
 pub struct CartHeader {
     pub title: str
     pub cgb_flag: u8
@@ -10,34 +11,562 @@ pub struct CartHeader {
     pub global_checksum_ok: bool
 }
 
+priv fn cart_byte(rom: [u8], at: u64) -> u8 {
+    if at < rom.len() { rom[at] } else { 0 }
+}
+
+/// Extract printable ASCII title: `0x0134..0x013E` (11 bytes) on CGB, `0x0134..0x0143` (16 bytes) on DMG.
+priv fn cart_header_title(rom: [u8], cgb_flag: u8) -> str {
+    let n = rom.len()
+    if n <= 0x0134 {
+        return ""
+    }
+    let end_limit: u64 = if (cgb_flag & 0x80) != 0 { 0x013F } else { 0x0144 }
+    let end_cap = std.num.min(n, end_limit)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0x0134
+    while i < end_cap {
+        let b = rom[i]
+        if b == 0 {
+            break
+        }
+        if b >= 0x20 && b <= 0x7E {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+@overflow(wrap)
+priv fn cart_header_checksum(rom: [u8]) -> u8 {
+    let x: u8 = 0
+    let i: u64 = 0x0134
+    while i <= 0x014C && i < rom.len() {
+        x = x - rom[i] - 1
+        i += 1
+    }
+    x
+}
+
+@overflow(wrap)
+priv fn cart_global_checksum(rom: [u8]) -> u16 {
+    let sum: u16 = 0
+    let i: u64 = 0
+    while i < rom.len() {
+        if i != 0x014E && i != 0x014F {
+            sum = sum + rom[i].to_u16()
+        }
+        i += 1
+    }
+    sum
+}
+
 pub fn parse_header(rom: [u8]) -> CartHeader {
+    let n = rom.len()
+    let cgb_flag = cart_byte(rom, 0x0143)
+    let header_checksum_ok = if n > 0x014D {
+        cart_header_checksum(rom) == rom[0x014D]
+    } else {
+        false
+    }
+    let global_checksum_ok = if n > 0x014F {
+        let stored: u16 = (rom[0x014E].to_u16() << 8) | rom[0x014F].to_u16()
+        cart_global_checksum(rom) == stored
+    } else {
+        false
+    }
     CartHeader {
-        title: "",
-        cgb_flag: if rom.len() > 0x143 { rom[0x143] } else { 0 },
-        cart_type: if rom.len() > 0x147 { rom[0x147] } else { 0 },
-        rom_size_code: if rom.len() > 0x148 { rom[0x148] } else { 0 },
-        ram_size_code: if rom.len() > 0x149 { rom[0x149] } else { 0 },
-        header_checksum_ok: true,
-        global_checksum_ok: true,
+        title: cart_header_title(rom, cgb_flag),
+        cgb_flag,
+        cart_type: cart_byte(rom, 0x0147),
+        rom_size_code: cart_byte(rom, 0x0148),
+        ram_size_code: cart_byte(rom, 0x0149),
+        header_checksum_ok,
+        global_checksum_ok,
     }
 }
 
-pub fn mbc_init(_rom: [u8]) -> MbcState { MbcState.empty() }
-
 pub fn mbc_detect_model(rom: [u8]) -> HwModel {
-    if rom.len() > 0x143 && ((rom[0x143] & 0x80) != 0) {
+    if rom.len() > 0x0143 && ((rom[0x0143] & 0x80) != 0) {
         HwModel(MODEL_CGB)
     } else {
         HwModel(MODEL_DMG)
     }
 }
 
-pub fn mbc_read_rom(_mbc: MbcState, rom: [u8], addr: u16) -> u8 {
-    let idx = addr.to_u64()
+priv fn mbc_rom_banks_from_code(code: u8) -> u16 {
+    if code == 0 { 2 }
+    else if code == 1 { 4 }
+    else if code == 2 { 8 }
+    else if code == 3 { 16 }
+    else if code == 4 { 32 }
+    else if code == 5 { 64 }
+    else if code == 6 { 128 }
+    else if code == 7 { 256 }
+    else if code == 8 { 512 }
+    else if code == 0x52 { 72 }
+    else if code == 0x53 { 80 }
+    else if code == 0x54 { 96 }
+    else { 0 }
+}
+
+priv fn mbc_effective_rom_banks(rom: [u8], rom_size_code: u8) -> u16 {
+    let header_banks = mbc_rom_banks_from_code(rom_size_code)
+    let raw_actual = rom.len() / 16384
+    let actual_capped: u16 = if raw_actual > 512 { 512 } else { raw_actual.to_u16() }
+    if header_banks == 0 {
+        if actual_capped >= 2 { actual_capped } else { 2 }
+    } else if actual_capped > header_banks {
+        actual_capped
+    } else {
+        header_banks
+    }
+}
+
+priv fn mbc_ram_banks_from_code(code: u8) -> u8 {
+    if code == 1 || code == 2 { 1 }
+    else if code == 3 { 4 }
+    else if code == 4 { 16 }
+    else if code == 5 { 8 }
+    else { 0 }
+}
+
+/// MBC1M multicarts repeat the 48-byte Nintendo logo from `0x0104..0x0133` at bank 0x10 (`0x40104..0x40133`).
+/// Rejects blank all-0x00 / all-0xFF regions so empty test buffers do not false-positive.
+priv fn mbc_has_mbc1m_logo(rom: [u8]) -> bool {
+    if rom.len() < 0x40134 {
+        return false
+    }
+    let has_signal = false
+    let i: u64 = 0
+    while i < 0x30 {
+        let b = rom[0x0104 + i]
+        if b != rom[0x40104 + i] {
+            return false
+        }
+        if b != 0x00 && b != 0xFF {
+            has_signal = true
+        }
+        i += 1
+    }
+    has_signal
+}
+
+priv fn clamp_rom_bank9(bank: u64) -> RomBank9 {
+    if bank > 511 { RomBank9(511) } else { RomBank9(bank.to_u16()) }
+}
+
+priv fn clamp_ram_bank4(bank: u64) -> RamBank4 {
+    if bank > 15 { RamBank4(15) } else { RamBank4(bank.to_u8()) }
+}
+
+pub fn mbc_init(rom: [u8]) -> MbcState {
+    let cart_type = cart_byte(rom, 0x0147)
+    let rom_size_code = cart_byte(rom, 0x0148)
+    let ram_size_code = cart_byte(rom, 0x0149)
+
+    let mbc_type: u8 = if cart_type == 0x01 || cart_type == 0x02 || cart_type == 0x03 {
+        MBC_MBC1
+    } else if cart_type == 0x05 || cart_type == 0x06 {
+        MBC_MBC2
+    } else if cart_type >= 0x0F && cart_type <= 0x13 {
+        MBC_MBC3
+    } else if cart_type >= 0x19 && cart_type <= 0x1E {
+        MBC_MBC5
+    } else {
+        MBC_ROM_ONLY
+    }
+
+    let has_rtc: bool = mbc_type == MBC_MBC3 && (cart_type == 0x0F || cart_type == 0x10)
+    let has_rumble: bool = mbc_type == MBC_MBC5 && cart_type >= 0x1C
+    let has_battery: bool = cart_type == 0x03 || cart_type == 0x06 || cart_type == 0x09
+        || cart_type == 0x0F || cart_type == 0x10 || cart_type == 0x13
+        || cart_type == 0x1B || cart_type == 0x1E
+
+    let has_ram: bool = if mbc_type == MBC_MBC2 {
+        true
+    } else if mbc_type == MBC_ROM_ONLY {
+        cart_type == 0x08 || cart_type == 0x09
+    } else if mbc_type == MBC_MBC1 {
+        cart_type == 0x02 || cart_type == 0x03
+    } else if mbc_type == MBC_MBC3 {
+        cart_type == 0x10 || cart_type == 0x12 || cart_type == 0x13
+    } else {
+        cart_type == 0x1A || cart_type == 0x1B || cart_type == 0x1D || cart_type == 0x1E
+    }
+
+    let rom_bank_count = mbc_effective_rom_banks(rom, rom_size_code)
+    let raw_ram = mbc_ram_banks_from_code(ram_size_code)
+
+    // Provision 1 bank when a `+RAM` cart header leaves `0x0149 == 0` (e.g. Blargg halt_bug/interrupt_time).
+    let ram_bank_count: u8 = if mbc_type == MBC_MBC2 {
+        1
+    } else if !has_ram {
+        0
+    } else {
+        let base_ram: u8 = if raw_ram == 0 { 1 } else { raw_ram }
+        if mbc_type == MBC_MBC1 {
+            if base_ram > 4 { 4 } else { base_ram }
+        } else if mbc_type == MBC_MBC3 {
+            let is_mbc30 = rom_bank_count > 128 || base_ram > 4
+            if is_mbc30 {
+                if base_ram > 8 { 8 } else { base_ram }
+            } else {
+                if base_ram > 4 { 4 } else { base_ram }
+            }
+        } else if mbc_type == MBC_MBC5 {
+            if base_ram > 16 { 16 } else { base_ram }
+        } else {
+            if base_ram > 1 { 1 } else { base_ram }
+        }
+    }
+
+    let is_mbc1m = mbc_type == MBC_MBC1 && rom_bank_count == 64 && mbc_has_mbc1m_logo(rom)
+
+    let st = MbcState.empty()
+    st.mbc_type = mbc_type
+    st.has_ram = has_ram
+    st.has_battery = has_battery
+    st.has_rtc = has_rtc
+    st.has_rumble = has_rumble
+    st.is_mbc1m = is_mbc1m
+    st.rom_bank_count = rom_bank_count
+    st.ram_bank_count = ram_bank_count
+    st.ram_enabled = mbc_type == MBC_ROM_ONLY && has_ram
+    st
+}
+
+priv fn mbc_safe_bank_count(mbc: MbcState) -> u64 {
+    if mbc.rom_bank_count == 0 { 1 } else { mbc.rom_bank_count.to_u64() }
+}
+
+priv fn mbc1_rom0_bank(mbc: MbcState) -> u64 {
+    if mbc.banking_mode != 1 {
+        return 0
+    }
+    let count = mbc_safe_bank_count(mbc)
+    let hi: u64 = (mbc.rom_bank_hi & 0x03).to_u64()
+    let shift: u64 = if mbc.is_mbc1m { 4 } else { 5 }
+    (hi << shift) % count
+}
+
+priv fn mbc1_romx_bank(mbc: MbcState) -> u64 {
+    let count = mbc_safe_bank_count(mbc)
+    let lo_raw: u64 = (mbc.rom_bank_lo & 0x1F).to_u64()
+    let lo_eff: u64 = if lo_raw == 0 { 1 } else { lo_raw }
+    let hi: u64 = (mbc.rom_bank_hi & 0x03).to_u64()
+    if mbc.is_mbc1m {
+        ((hi << 4) | (lo_eff & 0x0F)) % count
+    } else {
+        ((hi << 5) | lo_eff) % count
+    }
+}
+
+priv fn mbc1_selected_ram_bank(mbc: MbcState) -> u64 {
+    let banks = mbc.ram_bank_count.to_u64()
+    if banks == 0 {
+        return 0
+    }
+    if mbc.banking_mode == 1 {
+        (mbc.rom_bank_hi & 0x03).to_u64() % banks
+    } else {
+        0
+    }
+}
+
+priv fn mbc1_refresh(mut mbc: MbcState) {
+    mbc.rom_bank_effective = clamp_rom_bank9(mbc1_romx_bank(mbc))
+    mbc.ram_bank = clamp_ram_bank4(mbc1_selected_ram_bank(mbc))
+}
+
+priv fn mbc3_is_mbc30(mbc: MbcState) -> bool {
+    mbc.rom_bank_count > 128 || mbc.ram_bank_count > 4
+}
+
+priv fn mbc3_ram_sel_max(mbc: MbcState) -> u8 {
+    if mbc3_is_mbc30(mbc) { 0x07 } else { 0x03 }
+}
+
+priv fn mbc3_set_rom_bank(mut mbc: MbcState, val: u8) {
+    let selected: u8 = if mbc3_is_mbc30(mbc) { val } else { val & 0x7F }
+    mbc.rom_bank_lo = selected
+    let bank: u64 = if selected == 0 { 1 } else { selected.to_u64() }
+    let count = mbc_safe_bank_count(mbc)
+    mbc.rom_bank_effective = clamp_rom_bank9(bank % count)
+}
+
+priv fn mbc3_rtc_read(mbc: MbcState) -> u8 {
+    let reg = mbc.rtc_reg_select
+    if reg == 0x08 {
+        mbc.rtc_latched_sec & 0x3F
+    } else if reg == 0x09 {
+        mbc.rtc_latched_min & 0x3F
+    } else if reg == 0x0A {
+        mbc.rtc_latched_hour & 0x1F
+    } else if reg == 0x0B {
+        mbc.rtc_latched_day_lo
+    } else if reg == 0x0C {
+        mbc.rtc_latched_day_hi & 0xC1
+    } else {
+        0xFF
+    }
+}
+
+priv fn mbc3_rtc_write(mut mbc: MbcState, reg: u8, val: u8) {
+    if reg == 0x08 {
+        mbc.rtc_sec = val & 0x3F
+        mbc.rtc_subsec_t_cycles = 0
+    } else if reg == 0x09 {
+        mbc.rtc_min = val & 0x3F
+    } else if reg == 0x0A {
+        mbc.rtc_hour = val & 0x1F
+    } else if reg == 0x0B {
+        mbc.rtc_day_lo = val
+    } else if reg == 0x0C {
+        mbc.rtc_day_hi = val & 0xC1
+    }
+}
+
+priv fn mbc3_rtc_tick_second(mut mbc: MbcState) {
+    mbc.rtc_sec = ((mbc.rtc_sec & 0x3F) + 1) & 0x3F
+    if mbc.rtc_sec != 60 { return }
+    mbc.rtc_sec = 0
+    mbc.rtc_min = ((mbc.rtc_min & 0x3F) + 1) & 0x3F
+    if mbc.rtc_min != 60 { return }
+    mbc.rtc_min = 0
+    mbc.rtc_hour = ((mbc.rtc_hour & 0x1F) + 1) & 0x1F
+    if mbc.rtc_hour != 24 { return }
+    mbc.rtc_hour = 0
+    let day: u16 = ((mbc.rtc_day_hi & 1).to_u16() << 8) | mbc.rtc_day_lo.to_u16()
+    if day == 511 {
+        mbc.rtc_day_lo = 0
+        mbc.rtc_day_hi = (mbc.rtc_day_hi & 0xC0) | 0x80
+    } else {
+        let next_day: u16 = day + 1
+        mbc.rtc_day_lo = (next_day & 0xFF).to_u8()
+        mbc.rtc_day_hi = (mbc.rtc_day_hi & 0xC0) | ((next_day >> 8) & 1).to_u8()
+    }
+}
+
+priv fn mbc5_refresh_rom_bank(mut mbc: MbcState) {
+    let count = mbc_safe_bank_count(mbc)
+    let raw: u64 = ((mbc.rom_bank_hi & 0x01).to_u64() << 8) | mbc.rom_bank_lo.to_u64()
+    mbc.rom_bank_effective = clamp_rom_bank9(raw % count)
+}
+
+pub fn mbc_read_rom(mbc: MbcState, rom: [u8], addr: u16) -> u8 {
+    let a = addr.to_u64()
+    if a >= 0x8000 {
+        return 0xFF
+    }
+    if mbc.mbc_type == MBC_ROM_ONLY {
+        return if a < rom.len() { rom[a] } else { 0xFF }
+    }
+    let bank: u64 = if a < 0x4000 {
+        if mbc.mbc_type == MBC_MBC1 { mbc1_rom0_bank(mbc) } else { 0 }
+    } else {
+        mbc.rom_bank_effective.to_u64()
+    }
+    let off: u64 = if a < 0x4000 { a } else { a - 0x4000 }
+    let idx = bank * 0x4000 + off
     if idx < rom.len() { rom[idx] } else { 0xFF }
 }
 
-pub fn mbc_write_rom(mut _mbc: MbcState, _rom: [u8], _addr: u16, _val: u8) {}
-pub fn mbc_read_sram(_mbc: MbcState, _mem: GbMem, _addr: u16) -> u8 { 0xFF }
-pub fn mbc_write_sram(mut _mbc: MbcState, mut _mem: GbMem, _addr: u16, _val: u8) {}
-pub fn mbc_tick_rtc(mut _mbc: MbcState, _t_cycles: u32) {}
+pub fn mbc_write_rom(mut mbc: MbcState, _rom: [u8], addr: u16, val: u8) {
+    if addr >= 0x8000 {
+        return
+    }
+    if mbc.mbc_type == MBC_ROM_ONLY {
+        return
+    }
+    if mbc.mbc_type == MBC_MBC1 {
+        if addr < 0x2000 {
+            mbc.ram_enabled = (val & 0x0F) == 0x0A
+        } else if addr < 0x4000 {
+            mbc.rom_bank_lo = val & 0x1F
+            mbc1_refresh(mut mbc)
+        } else if addr < 0x6000 {
+            mbc.rom_bank_hi = val & 0x03
+            mbc1_refresh(mut mbc)
+        } else {
+            mbc.banking_mode = val & 0x01
+            mbc1_refresh(mut mbc)
+        }
+        return
+    }
+    if mbc.mbc_type == MBC_MBC2 {
+        if addr >= 0x4000 {
+            return
+        }
+        if (addr & 0x0100) == 0 {
+            mbc.ram_enabled = (val & 0x0F) == 0x0A
+        } else {
+            let raw = val & 0x0F
+            mbc.rom_bank_lo = raw
+            let eff: u64 = if raw == 0 { 1 } else { raw.to_u64() }
+            let count = mbc_safe_bank_count(mbc)
+            mbc.rom_bank_effective = clamp_rom_bank9(eff % count)
+        }
+        return
+    }
+    if mbc.mbc_type == MBC_MBC3 {
+        if addr < 0x2000 {
+            mbc.ram_enabled = (val & 0x0F) == 0x0A
+        } else if addr < 0x4000 {
+            mbc3_set_rom_bank(mut mbc, val)
+        } else if addr < 0x6000 {
+            mbc.rtc_reg_select = val
+            if val <= mbc3_ram_sel_max(mbc) {
+                mbc.ram_bank = RamBank4(val & 0x0F)
+            }
+        } else {
+            if mbc.rtc_latch_prev == 0x00 && val == 0x01 {
+                mbc.rtc_latched_sec = mbc.rtc_sec & 0x3F
+                mbc.rtc_latched_min = mbc.rtc_min & 0x3F
+                mbc.rtc_latched_hour = mbc.rtc_hour & 0x1F
+                mbc.rtc_latched_day_lo = mbc.rtc_day_lo
+                mbc.rtc_latched_day_hi = mbc.rtc_day_hi & 0xC1
+            }
+            mbc.rtc_latch_prev = val
+        }
+        return
+    }
+    if mbc.mbc_type == MBC_MBC5 {
+        if addr < 0x2000 {
+            mbc.ram_enabled = (val & 0x0F) == 0x0A
+        } else if addr < 0x3000 {
+            mbc.rom_bank_lo = val
+            mbc5_refresh_rom_bank(mut mbc)
+        } else if addr < 0x4000 {
+            mbc.rom_bank_hi = val & 0x01
+            mbc5_refresh_rom_bank(mut mbc)
+        } else if addr < 0x6000 {
+            if mbc.has_rumble {
+                mbc.rumble_on = (val & 0x08) != 0
+                mbc.ram_bank = RamBank4(val & 0x07)
+            } else {
+                mbc.ram_bank = RamBank4(val & 0x0F)
+            }
+        }
+    }
+}
+
+pub fn mbc_read_sram(mbc: MbcState, mem: GbMem, addr: u16) -> u8 {
+    if addr < 0xA000 || addr > 0xBFFF {
+        return 0xFF
+    }
+    let off: u64 = (addr - 0xA000).to_u64()
+    if mbc.mbc_type == MBC_MBC2 {
+        if !mbc.ram_enabled || !mbc.has_ram {
+            return 0xFF
+        }
+        let idx = off & 0x01FF
+        return 0xF0 | (mem.sram[idx] & 0x0F)
+    }
+    if mbc.mbc_type == MBC_MBC3 {
+        if !mbc.ram_enabled {
+            return 0xFF
+        }
+        let reg = mbc.rtc_reg_select
+        let max_sel = mbc3_ram_sel_max(mbc)
+        if reg <= max_sel && mbc.has_ram && mbc.ram_bank_count > 0 {
+            let bank = (reg % mbc.ram_bank_count).to_u64()
+            let idx = bank * 0x2000 + off
+            return if idx < SRAM_SIZE { mem.sram[idx] } else { 0xFF }
+        }
+        if mbc.has_rtc && reg >= 0x08 && reg <= 0x0C {
+            return mbc3_rtc_read(mbc)
+        }
+        return 0xFF
+    }
+    if !mbc.has_ram || !mbc.ram_enabled || mbc.ram_bank_count == 0 {
+        return 0xFF
+    }
+    if mbc.mbc_type == MBC_ROM_ONLY {
+        return if off < SRAM_SIZE { mem.sram[off] } else { 0xFF }
+    }
+    let banks = mbc.ram_bank_count.to_u64()
+    let bank: u64 = if mbc.mbc_type == MBC_MBC1 {
+        mbc1_selected_ram_bank(mbc)
+    } else {
+        mbc.ram_bank.to_u64() % banks
+    }
+    let idx = bank * 0x2000 + off
+    if idx < SRAM_SIZE { mem.sram[idx] } else { 0xFF }
+}
+
+pub fn mbc_write_sram(mut mbc: MbcState, mut mem: GbMem, addr: u16, val: u8) {
+    if addr < 0xA000 || addr > 0xBFFF {
+        return
+    }
+    let off: u64 = (addr - 0xA000).to_u64()
+    if mbc.mbc_type == MBC_MBC2 {
+        if !mbc.ram_enabled || !mbc.has_ram {
+            return
+        }
+        let idx = off & 0x01FF
+        mem.sram[idx] = val & 0x0F
+        mbc.sram_dirty = true
+        return
+    }
+    if mbc.mbc_type == MBC_MBC3 {
+        if !mbc.ram_enabled {
+            return
+        }
+        let reg = mbc.rtc_reg_select
+        let max_sel = mbc3_ram_sel_max(mbc)
+        if reg <= max_sel && mbc.has_ram && mbc.ram_bank_count > 0 {
+            let bank = (reg % mbc.ram_bank_count).to_u64()
+            let idx = bank * 0x2000 + off
+            if idx < SRAM_SIZE {
+                mem.sram[idx] = val
+                mbc.sram_dirty = true
+            }
+            return
+        }
+        if mbc.has_rtc && reg >= 0x08 && reg <= 0x0C {
+            mbc3_rtc_write(mut mbc, reg, val)
+        }
+        return
+    }
+    if !mbc.has_ram || !mbc.ram_enabled || mbc.ram_bank_count == 0 {
+        return
+    }
+    if mbc.mbc_type == MBC_ROM_ONLY {
+        if off < SRAM_SIZE {
+            mem.sram[off] = val
+            mbc.sram_dirty = true
+        }
+        return
+    }
+    let banks = mbc.ram_bank_count.to_u64()
+    let bank: u64 = if mbc.mbc_type == MBC_MBC1 {
+        mbc1_selected_ram_bank(mbc)
+    } else {
+        mbc.ram_bank.to_u64() % banks
+    }
+    let idx = bank * 0x2000 + off
+    if idx < SRAM_SIZE {
+        mem.sram[idx] = val
+        mbc.sram_dirty = true
+    }
+}
+
+pub fn mbc_tick_rtc(mut mbc: MbcState, t_cycles: u32) {
+    if mbc.mbc_type != MBC_MBC3 || !mbc.has_rtc {
+        return
+    }
+    if (mbc.rtc_day_hi & 0x40) != 0 {
+        return
+    }
+    let period: u64 = 4_194_304
+    let total: u64 = mbc.rtc_subsec_t_cycles.to_u64() + t_cycles.to_u64()
+    let seconds: u64 = total / period
+    mbc.rtc_subsec_t_cycles = (total % period).to_u32()
+    let i: u64 = 0
+    while i < seconds {
+        mbc3_rtc_tick_second(mut mbc)
+        i += 1
+    }
+}
