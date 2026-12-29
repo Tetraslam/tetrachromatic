@@ -1,0 +1,7 @@
+Package {
+    name: "gb_gym"
+    version: "0.1.0"
+    entry: "gb_gym.gym_abi_version"
+    deps: [Dep { name: "gb_core", source: .Path { path: "../core" } }]
+    ffi: Ffi { symbols: ["gym_*"] }
+}

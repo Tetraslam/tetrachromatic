@@ -1,0 +1,653 @@
+namespace gb_gym
+
+// Native benchmark harness for the vectorised gb_gym ABI.
+// Build: blood build gb_gym.bench_main --opt 3 --lto thin -o <bin>
+// Run from the emu directory (ROMs resolve at ../roms).
+
+const BENCH_FNV_OFFSET: u64 = 0xcbf29ce484222325
+const BENCH_FNV_PRIME: u64 = 0x100000001b3
+const BENCH_FB_PIXELS: u64 = 23040
+const BENCH_WRAM_BYTES: u64 = 32768
+const BENCH_REGS_WORDS: u64 = 512
+const BENCH_MAX_BATCH: u64 = 128
+const BENCH_HEX: str = "0123456789abcdef"
+const BENCH_ROM_KITS: str = "../roms/kits-way-home.gbc"
+const BENCH_ROM_SIGNAL: str = "../roms/signal-lost.gb"
+
+const BENCH_ACTION_TABLE: [u8; 32] = [
+    0u8, 0u8, 0x10u8, 0u8, 0x01u8, 0u8, 0x80u8, 0x20u8,
+    0u8, 0x04u8, 0u8, 0x02u8, 0u8, 0x08u8, 0x10u8, 0u8,
+    0x40u8, 0u8, 0x11u8, 0u8, 0x81u8, 0u8, 0x22u8, 0u8,
+    0x05u8, 0u8, 0x0Au8, 0u8, 0x18u8, 0u8, 0x00u8, 0x30u8
+]
+
+@derive(Copy)
+struct BenchTiming {
+    allocs: u64
+    wall_ns: u64
+    rc: i32
+}
+
+struct BenchOutcome {
+    allocs: u64
+    ok: u8
+    det: u8
+    rc: i32
+    wall_ns_a: u64
+    wall_ns_b: u64
+    wall_ns_best: u64
+    frames: u64
+    observations: u64
+    wram_a: u64
+    regs_a: u64
+    fb_a: u64
+    wram_b: u64
+    regs_b: u64
+    fb_b: u64
+}
+
+priv fn bench_fail(rc: i32) -> BenchOutcome {
+    BenchOutcome {
+        ok: 0u8,
+        det: 0u8,
+        rc: rc,
+        wall_ns_a: 0u64,
+        allocs: 0,
+        wall_ns_b: 0u64,
+        wall_ns_best: 0u64,
+        frames: 0u64,
+        observations: 0u64,
+        wram_a: 0u64,
+        regs_a: 0u64,
+        fb_a: 0u64,
+        wram_b: 0u64,
+        regs_b: 0u64,
+        fb_b: 0u64,
+    }
+}
+
+priv fn bench_parse_u64(s: str) -> u64 {
+    try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+}
+
+priv fn bench_emit(bytes: [u8]) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn bench_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn bench_read_rom(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn bench_step_frames(mode: u8) -> u32 {
+    if mode == 0u8 {
+        16u32
+    } else if mode == 1u8 {
+        4u32
+    } else {
+        1u32
+    }
+}
+
+priv fn bench_render_last(mode: u8) -> u8 {
+    if mode == 0u8 { 0u8 } else { 1u8 }
+}
+
+priv fn bench_mode_name(mode: u8) -> str {
+    if mode == 0u8 {
+        "headless"
+    } else if mode == 1u8 {
+        "skip4"
+    } else {
+        "full"
+    }
+}
+
+priv fn bench_rom_name(ri: u8) -> str {
+    if ri == 0u8 { "kits-way-home.gbc" } else { "signal-lost.gb" }
+}
+
+priv fn bench_run_mode_name(rm: u8) -> str {
+    if rm == 1u8 {
+        "quick"
+    } else if rm == 2u8 {
+        "profile"
+    } else {
+        "full"
+    }
+}
+
+// Full matrix: 4096 aggregate frames per scenario per timed run in every mode.
+priv fn bench_full_steps(mode: u8, n: u64) -> u64 {
+    let target: u64 = 4096
+    let f: u64 = bench_step_frames(mode).to_u64()
+    let s: u64 = target / (n * f)
+    if s < 1u64 { 1u64 } else { s }
+}
+
+// Quick mode: N=16 only, ~2k/~1k/~0.5k frames per scenario/run.
+priv fn bench_quick_steps(mode: u8) -> u64 {
+    let target: u64 = if mode == 0u8 {
+        2048u64
+    } else if mode == 1u8 {
+        1024u64
+    } else {
+        512u64
+    }
+    let f: u64 = bench_step_frames(mode).to_u64()
+    let s: u64 = target / (16u64 * f)
+    if s < 1u64 { 1u64 } else { s }
+}
+
+priv fn bench_warmup(steps: u64) -> u64 {
+    let w: u64 = steps / 8u64
+    if w < 1u64 {
+        1u64
+    } else if w > 8u64 {
+        8u64
+    } else {
+        w
+    }
+}
+
+priv fn bench_make_envs(n: u64) -> Vec<GymEnv> {
+    let envs = Vec.with_capacity<GymEnv>(n)
+    let i: u64 = 0u64
+    while i < n {
+        envs.push(gym_empty_env())
+        i = i + 1u64
+    }
+    envs
+}
+
+priv fn bench_make_actions(n: u64, steps: u64, rom_off: u64) -> Vec<u8> {
+    let acts = Vec.with_capacity<u8>(n * steps)
+    let t: u64 = 0u64
+    while t < steps {
+        let i: u64 = 0u64
+        while i < n {
+            let idx: u64 = (t + i * 7u64 + rom_off) & 31u64
+            acts.push(BENCH_ACTION_TABLE[idx])
+            i = i + 1u64
+        }
+        t = t + 1u64
+    }
+    acts
+}
+
+priv fn bench_zeros_u32(len: u64) -> Vec<u32> {
+    let xs = Vec.with_capacity<u32>(len)
+    let i: u64 = 0u64
+    while i < len {
+        xs.push(0u32)
+        i = i + 1u64
+    }
+    xs
+}
+
+priv fn bench_zeros_f32(len: u64) -> Vec<f32> {
+    let xs = Vec.with_capacity<f32>(len)
+    let i: u64 = 0u64
+    while i < len {
+        xs.push(0.0f32)
+        i = i + 1u64
+    }
+    xs
+}
+
+priv fn bench_zeros_u8(len: u64) -> Vec<u8> {
+    let xs = Vec.with_capacity<u8>(len)
+    let i: u64 = 0u64
+    while i < len {
+        xs.push(0u8)
+        i = i + 1u64
+    }
+    xs
+}
+
+@overflow(wrap)
+priv fn bench_hash_byte(h0: u64, b: u8) -> u64 {
+    (h0 ^ b.to_u64()) * BENCH_FNV_PRIME
+}
+
+priv fn bench_hash_wram(envs: [GymEnv], n: u64) -> u64 {
+    let h: u64 = BENCH_FNV_OFFSET
+    let e: u64 = 0u64
+    while e < n {
+        let j: u64 = 0u64
+        while j < BENCH_WRAM_BYTES {
+            h = bench_hash_byte(h, envs[e].mem.wram[j])
+            j = j + 1u64
+        }
+        e = e + 1u64
+    }
+    h
+}
+
+priv fn bench_hash_regs(envs: [GymEnv], n: u64) -> u64 {
+    let h: u64 = BENCH_FNV_OFFSET
+    let e: u64 = 0u64
+    while e < n {
+        let j: u64 = 0u64
+        while j < BENCH_REGS_WORDS {
+            h = bench_hash_byte(h, envs[e].regs_buf[j])
+            j = j + 1u64
+        }
+        e = e + 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn bench_hash_u32(h0: u64, v: u32) -> u64 {
+    let h: u64 = h0
+    h = (h ^ (v & 0xFFu32).to_u64()) * BENCH_FNV_PRIME
+    h = (h ^ ((v >> 8u32) & 0xFFu32).to_u64()) * BENCH_FNV_PRIME
+    h = (h ^ ((v >> 16u32) & 0xFFu32).to_u64()) * BENCH_FNV_PRIME
+    h = (h ^ ((v >> 24u32) & 0xFFu32).to_u64()) * BENCH_FNV_PRIME
+    h
+}
+
+priv fn bench_hash_fb(envs: [GymEnv], n: u64) -> u64 {
+    let h: u64 = BENCH_FNV_OFFSET
+    let e: u64 = 0u64
+    while e < n {
+        let j: u64 = 0u64
+        while j < BENCH_FB_PIXELS {
+            h = bench_hash_u32(h, envs[e].fb[j])
+            j = j + 1u64
+        }
+        e = e + 1u64
+    }
+    h
+}
+
+priv fn bench_push_hex(mut out: std.bytes.Bytes, v: u64) {
+    let i: u64 = 16u64
+    while i > 0u64 {
+        let shift: u64 = (i - 1u64) * 4u64
+        let nib: u64 = (v >> shift) & 15u64
+        out.push_str(BENCH_HEX[nib..nib + 1u64])
+        i = i - 1u64
+    }
+}
+
+priv fn bench_fixed(x: f64, decimals: u64) -> str {
+    std.text.fmt_f64_fixed(x, decimals)
+}
+
+priv fn bench_rate(count: u64, ns: u64) -> f64 {
+    if ns == 0u64 { return 0.0 }
+    count.to_f64() * 1_000_000_000.0 / ns.to_f64()
+}
+
+priv fn bench_timed_run(mut envs: [GymEnv], rom: [u8], actions: [u8], n: u64, steps: u64, frames_per_step: u32, render_last: u8, mut obs_fb: [u32], mut rewards: [f32], mut dones: [u8]) -> BenchTiming needs { std.tasks.Tasks } {
+    let initial_allocs = std.perf.heap_allocs()
+    let t0: u64 = std.perf.now_ns()
+    let rc: i32 = 0i32
+    let s: u64 = 0u64
+    while s < steps && rc == 0i32 {
+        let base: u64 = s * n
+        let step_actions = actions[base..base + n]
+        rc = gym_step_batch(mut envs, rom, step_actions, frames_per_step, render_last, mut obs_fb, mut rewards, mut dones, 0u8)
+        s = s + 1u64
+    }
+    let t1: u64 = std.perf.now_ns()
+    let wall: u64 = if t1 > t0 { t1 - t0 } else { 1u64 }
+    BenchTiming { wall_ns: wall, rc: rc, allocs: std.perf.heap_allocs() - initial_allocs }
+}
+
+priv fn bench_scenario(rom: [u8], rom_off: u64, mode: u8, n: u64, steps: u64, warmup: u64, profile: u8) -> BenchOutcome needs { std.tasks.Tasks, std.sys.Stdio } {
+    let f: u32 = bench_step_frames(mode)
+    let rl: u8 = bench_render_last(mode)
+    let obs_len: u64 = n * BENCH_FB_PIXELS
+    let envs = bench_make_envs(n)
+    let actions = bench_make_actions(n, steps, rom_off)
+    let obs_fb = bench_zeros_u32(obs_len)
+    let rewards = bench_zeros_f32(n)
+    let dones = bench_zeros_u8(n)
+    let rc0: i32 = gym_init_batch(mut envs, rom, 0u8)
+    if rc0 != 0i32 { return bench_fail(rc0) }
+    let acts = actions.view_of()
+    // Warmup touches all pages and code paths; its timing is discarded.
+    let wu: u64 = warmup
+    let warm = bench_timed_run(mut envs, rom, acts, n, wu, f, rl, mut obs_fb, mut rewards, mut dones)
+    if warm.rc != 0i32 { return bench_fail(warm.rc) }
+    let rc_a0: i32 = gym_init_batch(mut envs, rom, 0u8)
+    if rc_a0 != 0i32 { return bench_fail(rc_a0) }
+    if profile != 0u8 {
+        let pb = std.bytes.Bytes.new()
+        pb.push_str("PROFILE_BEGIN mode=")
+        pb.push_str(bench_mode_name(mode))
+        pb.push_str(" batch=")
+        pb.push_u64(n)
+        pb.push_str(" steps=")
+        pb.push_u64(steps)
+        pb.push_str(" frames_per_step=")
+        pb.push_u64(f.to_u64())
+        pb.push_str(" render_last=")
+        pb.push_u64(rl.to_u64())
+        pb.push_str("\n")
+        let _ = bench_emit(pb.view_of())
+    }
+    let ta = bench_timed_run(mut envs, rom, acts, n, steps, f, rl, mut obs_fb, mut rewards, mut dones)
+    if profile != 0u8 {
+        let pe = std.bytes.Bytes.new()
+        pe.push_str("PROFILE_END\n")
+        let _ = bench_emit(pe.view_of())
+    }
+    if ta.rc != 0i32 { return bench_fail(ta.rc) }
+    let wram_a: u64 = bench_hash_wram(envs.view_of(), n)
+    let regs_a: u64 = bench_hash_regs(envs.view_of(), n)
+    let fb_a: u64 = bench_hash_fb(envs.view_of(), n)
+    // Second run: reset to fresh post-boot state and replay the same actions.
+    let rc_b0: i32 = gym_init_batch(mut envs, rom, 0u8)
+    if rc_b0 != 0i32 { return bench_fail(rc_b0) }
+    let tb = bench_timed_run(mut envs, rom, acts, n, steps, f, rl, mut obs_fb, mut rewards, mut dones)
+    if tb.rc != 0i32 { return bench_fail(tb.rc) }
+    let wram_b: u64 = bench_hash_wram(envs.view_of(), n)
+    let regs_b: u64 = bench_hash_regs(envs.view_of(), n)
+    let fb_b: u64 = bench_hash_fb(envs.view_of(), n)
+    let det: u8 = if wram_a == wram_b && regs_a == regs_b && fb_a == fb_b { 1u8 } else { 0u8 }
+    let best: u64 = if ta.wall_ns < tb.wall_ns { ta.wall_ns } else { tb.wall_ns }
+    let frames: u64 = n * steps * f.to_u64()
+    let observations: u64 = n * steps
+    BenchOutcome {
+        ok: det,
+        det: det,
+        rc: 0i32,
+        wall_ns_a: ta.wall_ns,
+        allocs: ta.allocs + tb.allocs,
+        wall_ns_b: tb.wall_ns,
+        wall_ns_best: best,
+        frames: frames,
+        observations: observations,
+        wram_a: wram_a,
+        regs_a: regs_a,
+        fb_a: fb_a,
+        wram_b: wram_b,
+        regs_b: regs_b,
+        fb_b: fb_b,
+    }
+}
+
+priv fn bench_append_outcome(mut out: std.bytes.Bytes, rom_name: str, mode_name: str, n: u64, steps: u64, f: u32, rl: u8, o: BenchOutcome) {
+    out.push_str("[bench] rom=")
+    out.push_str(rom_name)
+    out.push_str(" mode=")
+    out.push_str(mode_name)
+    out.push_str(" batch=")
+    out.push_u64(n)
+    out.push_str(" steps=")
+    out.push_u64(steps)
+    out.push_str(" frames_per_step=")
+    out.push_u64(f.to_u64())
+    out.push_str(" render_last=")
+    out.push_u64(rl.to_u64())
+    out.push_str(" frames=")
+    out.push_u64(o.frames)
+    out.push_str(" observations=")
+    out.push_u64(o.observations)
+    out.push_str(" caller_allocs_both_runs=")
+    out.push_u64(o.allocs)
+    out.push_str(" wall_ns_a=")
+    out.push_u64(o.wall_ns_a)
+    out.push_str(" wall_ns_b=")
+    out.push_u64(o.wall_ns_b)
+    out.push_str(" wall_ns_min=")
+    out.push_u64(o.wall_ns_best)
+    out.push_str(" ns_per_frame=")
+    if o.frames > 0u64 && o.wall_ns_best > 0u64 {
+        out.push_str(bench_fixed(o.wall_ns_best.to_f64() / o.frames.to_f64(), 2u64))
+    } else {
+        out.push_str("0.00")
+    }
+    out.push_str(" frames_per_s=")
+    if o.wall_ns_best > 0u64 {
+        out.push_str(bench_fixed(bench_rate(o.frames, o.wall_ns_best), 2u64))
+    } else {
+        out.push_str("0.00")
+    }
+    out.push_str(" observations_per_s=")
+    if o.wall_ns_best > 0u64 {
+        out.push_str(bench_fixed(bench_rate(o.observations, o.wall_ns_best), 2u64))
+    } else {
+        out.push_str("0.00")
+    }
+    out.push_str(" fb_live=")
+    out.push_u64(rl.to_u64())
+    out.push_str(" wram_hash_a=0x")
+    bench_push_hex(mut out, o.wram_a)
+    out.push_str(" regs_hash_a=0x")
+    bench_push_hex(mut out, o.regs_a)
+    out.push_str(" fb_hash_a=0x")
+    bench_push_hex(mut out, o.fb_a)
+    out.push_str(" wram_hash_b=0x")
+    bench_push_hex(mut out, o.wram_b)
+    out.push_str(" regs_hash_b=0x")
+    bench_push_hex(mut out, o.regs_b)
+    out.push_str(" fb_hash_b=0x")
+    bench_push_hex(mut out, o.fb_b)
+    out.push_str(" det=")
+    if o.det != 0u8 { out.push_str("PASS") } else { out.push_str("FAIL") }
+    out.push_str(" rc=")
+    out.push_i64(o.rc.to_i64())
+    out.push_str("\n")
+}
+
+priv fn bench_usage() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("usage: gb_gym_bench [--quick|-q] [--profile] [--steps=N]\n")
+    out.push_str("                      [--profile-rom=kits-way-home|signal-lost]\n")
+    out.push_str("                      [--profile-mode=headless|skip4|full]\n")
+    out.push_str("                      [--profile-envs=N] [--profile-steps=N]\n")
+    out.push_str("  default: 2 ROMs x 3 modes (headless, skip4, full) x batch 16/64/128;\n")
+    out.push_str("           two timed runs per scenario with identical actions and\n")
+    out.push_str("           WRAM/regs/framebuffer checksum comparison.\n")
+    out.push_str("  --quick: N=16 only, reduced steps, same output fields.\n")
+    out.push_str("  --profile: one scenario (kits-way-home, skip4, batch 16, steps 64)\n")
+    out.push_str("             with PROFILE_BEGIN/PROFILE_END around the first timed run.\n")
+    out.push_str("  exit codes: 0 all scenarios pass, 1 failure, 2 bad arguments.\n")
+    out
+}
+
+priv fn bench_dispatch() -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let run_mode: u8 = 0u8
+    let help: u8 = 0u8
+    let bad: u8 = 0u8
+    let prof_rom: u8 = 0u8
+    let prof_mode: u8 = 1u8
+    let prof_n: u64 = 16u64
+    let prof_steps: u64 = 64u64
+    let quick_override: u64 = 0u64
+    let ai: u64 = 0u64
+    while ai < args.len() {
+        let a = args[ai].clone()
+        if a == "--help" || a == "-h" {
+            help = 1u8
+        } else if a == "--quick" || a == "-q" {
+            if run_mode != 2u8 { run_mode = 1u8 }
+        } else if a == "--profile" {
+            run_mode = 2u8
+        } else if a.starts_with("--profile-rom=") {
+            let pre = "--profile-rom="
+            let v = a[pre.len()..a.len()]
+            if v == "kits-way-home" || v == "kits-way-home.gbc" {
+                prof_rom = 0u8
+            } else if v == "signal-lost" || v == "signal-lost.gb" {
+                prof_rom = 1u8
+            } else {
+                bad = 1u8
+            }
+        } else if a.starts_with("--profile-mode=") {
+            let pre = "--profile-mode="
+            let v = a[pre.len()..a.len()]
+            if v == "headless" {
+                prof_mode = 0u8
+            } else if v == "skip4" {
+                prof_mode = 1u8
+            } else if v == "full" {
+                prof_mode = 2u8
+            } else {
+                bad = 1u8
+            }
+        } else if a.starts_with("--profile-envs=") {
+            let pre = "--profile-envs="
+            let v = a[pre.len()..a.len()]
+            let num = bench_parse_u64(v)
+            if num == 0u64 || num > BENCH_MAX_BATCH {
+                bad = 1u8
+            } else {
+                prof_n = num
+            }
+        } else if a.starts_with("--profile-steps=") {
+            let pre = "--profile-steps="
+            let v = a[pre.len()..a.len()]
+            let num = bench_parse_u64(v)
+            if num == 0u64 { bad = 1u8 } else { prof_steps = num }
+        } else if a.starts_with("--steps=") {
+            let pre = "--steps="
+            let v = a[pre.len()..a.len()]
+            let num = bench_parse_u64(v)
+            if num == 0u64 { bad = 1u8 } else { quick_override = num }
+        } else {
+            bad = 1u8
+        }
+        ai = ai + 1u64
+    }
+    if help != 0u8 {
+        let u = bench_usage()
+        let _ = bench_emit(u.view_of())
+        return 0u8
+    }
+    if bad != 0u8 {
+        bench_err("bench: invalid arguments")
+        let u = bench_usage()
+        let _ = bench_emit(u.view_of())
+        return 2u8
+    }
+    let kits_opt: Option<Vec<u8>> = bench_read_rom(BENCH_ROM_KITS)
+    let .Some(kits) = kits_opt else {
+        bench_err("bench: cannot read ../roms/kits-way-home.gbc")
+        return 1u8
+    }
+    let sig_opt: Option<Vec<u8>> = bench_read_rom(BENCH_ROM_SIGNAL)
+    let .Some(signal) = sig_opt else {
+        bench_err("bench: cannot read ../roms/signal-lost.gb")
+        return 1u8
+    }
+    let head = std.bytes.Bytes.new()
+    head.push_str("[bench] start run_mode=")
+    head.push_str(bench_run_mode_name(run_mode))
+    head.push_str(" roms=2 batch_sizes=16,64,128 modes=headless,skip4,full determinism=two_runs_same_actions\n")
+    let _ = bench_emit(head.view_of())
+    let total_scenarios: u64 = 0u64
+    let passed: u64 = 0u64
+    let failed: u64 = 0u64
+    let frames_sum: u64 = 0u64
+    let obs_sum: u64 = 0u64
+    let wall_sum: u64 = 0u64
+    if run_mode == 2u8 {
+        let warm = bench_warmup(prof_steps)
+        let o = if prof_rom == 0u8 {
+            bench_scenario(kits, 0u64, prof_mode, prof_n, prof_steps, warm, 1u8)
+        } else {
+            bench_scenario(signal, 17u64, prof_mode, prof_n, prof_steps, warm, 1u8)
+        }
+        let line = std.bytes.Bytes.new()
+        bench_append_outcome(mut line, bench_rom_name(prof_rom), bench_mode_name(prof_mode), prof_n, prof_steps, bench_step_frames(prof_mode), bench_render_last(prof_mode), o)
+        let _ = bench_emit(line.view_of())
+        total_scenarios = 1u64
+        if o.ok != 0u8 { passed = 1u64 } else { failed = 1u64 }
+        frames_sum = o.frames
+        obs_sum = o.observations
+        wall_sum = o.wall_ns_best
+    } else {
+        let is_quick: u8 = if run_mode == 1u8 { 1u8 } else { 0u8 }
+        let n_count: u64 = if is_quick != 0u8 { 1u64 } else { 3u64 }
+        let ri: u64 = 0u64
+        while ri < 2u64 {
+            let mi: u64 = 0u64
+            while mi < 3u64 {
+                let ni: u64 = 0u64
+                while ni < n_count {
+                    let n: u64 = if ni == 0u64 {
+                        16u64
+                    } else if ni == 1u64 {
+                        64u64
+                    } else {
+                        128u64
+                    }
+                    let mode: u8 = mi.to_u8()
+                    let steps: u64 = if is_quick != 0u8 {
+                        if quick_override != 0u64 { quick_override } else { bench_quick_steps(mode) }
+                    } else {
+                        bench_full_steps(mode, n)
+                    }
+                    let warm = bench_warmup(steps)
+                    let o = if ri == 0u64 {
+                        bench_scenario(kits, 0u64, mode, n, steps, warm, 0u8)
+                    } else {
+                        bench_scenario(signal, 17u64, mode, n, steps, warm, 0u8)
+                    }
+                    let line = std.bytes.Bytes.new()
+                    bench_append_outcome(mut line, bench_rom_name(ri.to_u8()), bench_mode_name(mode), n, steps, bench_step_frames(mode), bench_render_last(mode), o)
+                    let _ = bench_emit(line.view_of())
+                    total_scenarios = total_scenarios + 1u64
+                    if o.ok != 0u8 { passed = passed + 1u64 } else { failed = failed + 1u64 }
+                    frames_sum = frames_sum + o.frames
+                    obs_sum = obs_sum + o.observations
+                    wall_sum = wall_sum + o.wall_ns_best
+                    ni = ni + 1u64
+                }
+                mi = mi + 1u64
+            }
+            ri = ri + 1u64
+        }
+    }
+    let sm = std.bytes.Bytes.new()
+    sm.push_str("[bench] summary run_mode=")
+    sm.push_str(bench_run_mode_name(run_mode))
+    sm.push_str(" scenarios=")
+    sm.push_u64(total_scenarios)
+    sm.push_str(" passed=")
+    sm.push_u64(passed)
+    sm.push_str(" failed=")
+    sm.push_u64(failed)
+    sm.push_str(" frames_per_run=")
+    sm.push_u64(frames_sum)
+    sm.push_str(" observations_per_run=")
+    sm.push_u64(obs_sum)
+    sm.push_str(" wall_ns_min_sum=")
+    sm.push_u64(wall_sum)
+    sm.push_str("\n")
+    let _ = bench_emit(sm.view_of())
+    if failed != 0u64 { return 1u8 }
+    0u8
+}
+
+// This secondary executable is not the package's manifest entry. Blood
+// requires it to hold every service for which it installs a provider.
+pub fn bench_main() -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        bench_dispatch()
+    }
+}

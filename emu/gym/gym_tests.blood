@@ -1,0 +1,210 @@
+namespace gb_gym
+
+// A cartridge that continually samples the button row into WRAM. This gives
+// us an independent observable for the mapping from a chunk to its action.
+priv fn joypad_rom() -> [u8; 32768] {
+    let rom = [0u8; 32768]
+    rom[0x143] = 0xC0
+    rom[0x100] = 0x3E // LD A,$10
+    rom[0x101] = 0x10
+    rom[0x102] = 0xE0 // LDH ($00),A
+    rom[0x103] = 0
+    rom[0x104] = 0xF0 // LDH A,($00)
+    rom[0x105] = 0
+    rom[0x106] = 0xEA // LD ($C000),A
+    rom[0x107] = 0
+    rom[0x108] = 0xC0
+    rom[0x109] = 0x18 // JR $104
+    rom[0x10A] = 0xF9
+    rom
+}
+
+priv fn test_lanes(n: u64) -> Vec<GymEnv> {
+    let lanes = Vec.with_capacity<GymEnv>(n)
+    for _i in 0..n { lanes.push(gym_empty_env()) }
+    lanes
+}
+
+test "gym guards invalid lengths before stepping any lane" {
+    provide { std.tasks.PoolTasks } {
+        let lanes = test_lanes(2)
+        let rom = joypad_rom()
+        assert gym_init_batch(mut lanes, rom, 0) == 0
+        let actions = [0u8; 2]
+        let fb = [42u32; 1]
+        let rewards = [9.0f32; 2]
+        let dones = [9u8; 2]
+        assert gym_step_batch(mut lanes, rom, actions, 1, 1, mut fb, mut rewards, mut dones, 0) < 0
+        assert gym_step_batch(mut lanes, rom, actions, 0, 0, mut fb, mut rewards, mut dones, 0) < 0
+        assert gym_step_batch(mut lanes, rom, actions[0..1], 1, 0, mut fb, mut rewards, mut dones, 0) < 0
+        assert gym_reset_env(mut lanes, 2, rom, 0) < 0
+        assert lanes[0].episode_steps == 0 && lanes[1].episode_steps == 0
+        assert fb[0] == 42 && rewards[0] == 9.0 && dones[0] == 9
+    }
+}
+
+test "gym action isolation, headless outputs and selective reset" {
+    provide { std.tasks.PoolTasks } {
+        let lanes = test_lanes(17)
+        let rom = joypad_rom()
+        assert gym_init_batch(mut lanes, rom, 0) == 0
+        let actions = [0u8; 17]
+        for i in 0..17 { actions[i] = ((i % 16) * 16).to_u8() }
+        let fb = [42u32; 1]
+        let rewards = [9.0f32; 17]
+        let dones = [9u8; 17]
+        assert gym_step_batch(mut lanes, rom, actions, 1, 0, mut fb, mut rewards, mut dones, 0) == 0
+        for i in 0..17 {
+            assert lanes[i].mem.wram[0] == (0xDF ^ (actions[i] >> 4))
+            assert rewards[i] == 0.0 && dones[i] == 0
+        }
+        assert fb[0] == 42
+        assert gym_reset_env(mut lanes, 1, rom, 0) == 0
+        assert lanes[1].mem.wram[0] == 0 && lanes[0].mem.wram[0] == 0xDF
+    }
+}
+
+test "gym maps switched CGB WRAM and guards HRAM boundaries" {
+    provide { std.tasks.PoolTasks } {
+        let lanes = test_lanes(1)
+        let rom = joypad_rom()
+        rom[0x101] = 5
+        rom[0x103] = 0x70 // SVBK = 5
+        assert gym_init_batch(mut lanes, rom, 0) == 0
+        let actions = [0u8; 1]
+        let fb = [0u32; 1]
+        let rewards = [0.0f32; 1]
+        let dones = [0u8; 1]
+        assert gym_step_batch(mut lanes, rom, actions, 1, 0, mut fb, mut rewards, mut dones, 0) == 0
+        let envs = lanes.view_of_mut()
+        envs[0].mem.wram[0x5000] = 0xBE
+        envs[0].mem.hram[126] = 0xAD
+        let bytes = [0u8; 2]
+        assert gym_observe_ram(envs, 0, 0xD000, mut bytes) == 0 && bytes[0] == 0xBE
+        assert gym_observe_ram(envs, 0, 0xFFFD, mut bytes) == 0 && bytes[1] == 0xAD
+        assert gym_observe_ram(envs, 0, 0xFFFE, mut bytes) < 0
+        assert gym_observe_ram(envs, 0, 0xDFFF, mut bytes) < 0
+        assert gym_observe_ram(envs, 1, 0xC000, mut bytes) < 0
+    }
+}
+
+test "gym skip four matches four core calls through the register codec" {
+    provide { std.tasks.PoolTasks } {
+        let lanes = test_lanes(1)
+        let rom = joypad_rom()
+        assert gym_init_batch(mut lanes, rom, 0) == 0
+        let actions = [0x80u8; 1]
+        let fb = [0u32; 23040]
+        let rewards = [0.0f32; 1]
+        let dones = [0u8; 1]
+        assert gym_step_batch(mut lanes, rom, actions, 4, 1, mut fb, mut rewards, mut dones, 0) == 0
+        let regs = lanes[0].regs_buf
+        let frame = fb
+        assert gym_reset_env(mut lanes, 0, rom, 0) == 0
+        for i in 0..4 {
+            let render: u8 = if i == 3 { 1 } else { 0 }
+            assert gym_step_batch(mut lanes, rom, actions, 1, render, mut fb, mut rewards, mut dones, 0) == 0
+        }
+        for i in 0..512 { assert regs[i] == lanes[0].regs_buf[i] }
+        for i in 0..23040 { assert frame[i] == fb[i] }
+    }
+}
+
+test "gym Kit reward follows writes made by the CPU, not action values" {
+    provide { std.tasks.PoolTasks } {
+        let lanes = test_lanes(1)
+        let rom = joypad_rom()
+        // INC (HL) once, then JR -2 forever. Point HL at a different
+        // counter on each reset and use the same action throughout.
+        rom[0x100] = 0x21
+        rom[0x102] = 0xCB
+        rom[0x103] = 0x34
+        rom[0x104] = 0x18
+        rom[0x105] = 0xFE
+        let actions = [0u8; 1]
+        let fb = [0u32; 1]
+        let rewards = [0.0f32; 1]
+        let dones = [0u8; 1]
+        for address in [0xCB1Bu16, 0xCB5B, 0xC27E, 0xCB20, 0xCB21, 0xCB60] {
+            rom[0x101] = (address & 255).to_u8()
+            rom[0x102] = (address >> 8).to_u8()
+            assert gym_init_batch(mut lanes, rom, 0) == 0
+            if address == 0xCB60 {
+                let envs = lanes.view_of_mut()
+                envs[0].mem.wram[0xB60] = 3
+                rom[0x103] = 0x35 // DEC (HL)
+            }
+            assert gym_step_batch(mut lanes, rom, actions, 1, 0, mut fb, mut rewards, mut dones, 1) == 0
+            if address == 0xCB21 || address == 0xCB60 { assert rewards[0] < 0.0 }
+            else { assert rewards[0] > 0.0 }
+            assert (dones[0] != 0) == (address == 0xCB20 || address == 0xCB21)
+        }
+    }
+}
+
+test "gym model override selects the post-boot accumulator" {
+    provide { std.tasks.PoolTasks } {
+        let lanes = test_lanes(1)
+        let rom = joypad_rom()
+        rom[0x100] = 0xEA // LD ($C000),A
+        rom[0x101] = 0
+        rom[0x102] = 0xC0
+        rom[0x103] = 0x18
+        rom[0x104] = 0xFE
+        let actions = [0u8; 1]
+        let fb = [0u32; 1]
+        let rewards = [0.0f32; 1]
+        let dones = [0u8; 1]
+        for model in 0..4 {
+            assert gym_init_batch(mut lanes, rom, model.to_u8()) == 0
+            assert gym_step_batch(mut lanes, rom, actions, 1, 0, mut fb, mut rewards, mut dones, 0) == 0
+            let expected: u8 = if model == 1 { 1 } else { 0x11 }
+            assert lanes[0].mem.wram[0] == expected
+        }
+        assert gym_init_batch(mut lanes, rom, 4) < 0
+    }
+}
+
+test "gym snapshot slots are independent and restore a different lane" {
+    provide { std.tasks.PoolTasks } {
+        let lanes = test_lanes(2)
+        let slots = test_lanes(2)
+        let rom = joypad_rom()
+        assert gym_init_batch(mut lanes, rom, 0) == 0
+        let actions = [0x20u8, 0x10u8]
+        let fb = [0u32; 46080]
+        let rewards = [0.0f32; 2]
+        let dones = [0u8; 2]
+        assert gym_step_batch(mut lanes, rom, actions, 1, 1, mut fb, mut rewards, mut dones, 2) == 0
+        assert gym_snapshot_save(lanes, 0, mut slots, 1) == 0
+        assert gym_snapshot_save(lanes, 2, mut slots, 0) < 0
+        assert gym_reset_env(mut lanes, 0, rom, 0) == 0
+        assert gym_snapshot_load(mut lanes, 1, slots, 2) < 0
+        assert gym_snapshot_load(mut lanes, 1, slots, 1) == 0
+        assert lanes[0].mem.wram[0] == 0
+        assert lanes[1].mem.wram[0] == 0xDD
+        for i in 0..512 { assert lanes[1].regs_buf[i] == slots[1].regs_buf[i] }
+        for i in 0..23040 { assert lanes[1].fb[i] == fb[i] }
+    }
+}
+
+// Measure in each worker, since heap_allocs() on the dispatch thread cannot
+// see allocations made while another thread owns a chunk.
+priv fn check_worker_allocations(mut lanes: [GymEnv], rom: [u8]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut lanes, 1, { ci, mut chunk => {
+        let before = std.perf.heap_allocs()
+        gym_step_env(mut chunk[0], rom, ci.to_u8(), 4, 1, 2)
+        gym_step_env(mut chunk[0], rom, ci.to_u8(), 1, 0, 1)
+        assert std.perf.heap_allocs() == before
+    }})
+}
+
+test "gym workers allocate no heap while emulating or computing rewards" {
+    let lanes = test_lanes(16)
+    let rom = joypad_rom()
+    assert gym_init_batch(mut lanes, rom, 0) == 0
+    provide { std.tasks.PoolTasks } {
+        check_worker_allocations(mut lanes, rom)
+    }
+    for env in lanes { assert env.episode_steps == 2 }
+}

@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="TetraChromatic — a Game Boy and Game Boy Color emulator with a frame-accurate rewind timeline and hardware debugger, machined for the browser.">
+  <title>TetraChromatic — chromatic hardware studio</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2317181a'/%3E%3Crect x='6' y='8' width='20' height='15' rx='2' fill='%23070a08'/%3E%3Crect x='8' y='10' width='16' height='11' fill='%238bd450'/%3E%3Ccircle cx='10' cy='27' r='1.6' fill='%23ff5a1f'/%3E%3Ccircle cx='22' cy='27' r='2' fill='%23f2f0ea'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+<div id="app" class="app">
+
+  <header class="masthead">
+    <div class="masthead-inner">
+      <div class="brand">
+        <span class="brand-sigil" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+        <span class="brand-words">
+          <h1 class="brand-name">TETRACHROMATIC</h1>
+          <span class="brand-sub">chromatic hardware studio</span>
+        </span>
+      </div>
+      <div class="masthead-meta">
+        <span class="pill pill--abi" id="abi-badge">ABI —</span>
+        <span class="pill pill--rom" id="rom-badge">no cartridge</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="stage">
+
+    <section class="console-col" aria-label="handheld">
+
+      <div class="figure-head" aria-hidden="true">
+        <span class="mono-label">fig. 01 — handheld, front elevation</span>
+        <span class="mono-label">160 × 144 · 59.7275 Hz</span>
+      </div>
+
+      <div class="console" id="console">
+
+        <span class="screw screw-tl" aria-hidden="true"></span>
+        <span class="screw screw-tr" aria-hidden="true"></span>
+        <span class="screw screw-bl" aria-hidden="true"></span>
+        <span class="screw screw-br" aria-hidden="true"></span>
+
+        <div class="console-top">
+          <div class="console-top-left">
+            <span class="plate-id">TC-06</span>
+            <span class="plate-rule" aria-hidden="true"></span>
+            <span class="plate-mini">handheld colour system</span>
+          </div>
+          <span class="power-led" title="power">
+            <span class="led" aria-hidden="true"></span>
+            <span class="led-label">PWR</span>
+          </span>
+        </div>
+
+        <div class="bezel">
+          <div class="screen-frame">
+            <canvas id="screen" width="160" height="144" aria-label="Game Boy screen"></canvas>
+            <div id="screen-overlay" class="screen-overlay" role="status" aria-live="polite">
+              <span class="overlay-kicker">standby</span>
+              <span id="overlay-text" class="overlay-text">insert a cartridge</span>
+            </div>
+          </div>
+          <div class="bezel-foot" aria-hidden="true">
+            <span class="bezel-mark">TFT · 2.7 IN</span>
+            <span class="bezel-mark">160 × 144 PX</span>
+          </div>
+        </div>
+
+        <div class="console-plate">
+          <span class="plate-dot" aria-hidden="true"></span>
+          <span>TETRACHROMATIC · MODEL 06 · 4.194304 MHz</span>
+          <span class="plate-dot" aria-hidden="true"></span>
+        </div>
+
+        <div class="controls">
+
+          <div class="dpad" role="group" aria-label="directional pad">
+            <button type="button" class="ctrl-btn dpad-up" data-btn="up" aria-label="up">
+              <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M6 1.8 11 9H1Z"/></svg>
+            </button>
+            <button type="button" class="ctrl-btn dpad-left" data-btn="left" aria-label="left">
+              <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M6 1.8 11 9H1Z"/></svg>
+            </button>
+            <span class="dpad-hub" aria-hidden="true"></span>
+            <button type="button" class="ctrl-btn dpad-right" data-btn="right" aria-label="right">
+              <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M6 1.8 11 9H1Z"/></svg>
+            </button>
+            <button type="button" class="ctrl-btn dpad-down" data-btn="down" aria-label="down">
+              <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M6 1.8 11 9H1Z"/></svg>
+            </button>
+          </div>
+
+          <div class="system-keys" role="group" aria-label="system keys">
+            <button type="button" class="ctrl-btn pill-key" data-btn="select" aria-label="select">select</button>
+            <button type="button" class="ctrl-btn pill-key" data-btn="start" aria-label="start">start</button>
+          </div>
+
+          <div class="ab-keys" role="group" aria-label="action keys">
+            <button type="button" class="ctrl-btn round-btn" data-btn="b" aria-label="B button">
+              <span class="key-letter" aria-hidden="true">B</span>
+            </button>
+            <button type="button" class="ctrl-btn round-btn" data-btn="a" aria-label="A button">
+              <span class="key-letter" aria-hidden="true">A</span>
+            </button>
+          </div>
+
+        </div>
+
+        <div class="console-foot">
+          <span class="foot-mark">anodized AL · black</span>
+          <div class="speaker">
+            <span class="foot-mark">speaker</span>
+            <span class="speaker-slots" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
+          </div>
+        </div>
+
+      </div>
+
+      <!-- fragment 07: cartridge transport, play/pause, timeline scrubber -->
+      <div id="timeline-root" class="timeline-root">
+        <noscript><p class="noscript-note">javascript is required to boot the emulator</p></noscript>
+      </div>
+
+    </section>
+
+    <aside class="rail" aria-label="console controls">
+
+      <section id="rom-panel" class="card mount-rom" aria-label="cartridge and save memory" data-empty="cartridge and save memory — mount"></section>
+
+      <section id="audio-panel" class="card mount-audio" aria-label="audio mixer" data-empty="audio mixer — mount"></section>
+
+      <section id="settings-panel" class="card mount-settings" aria-label="display settings" data-empty="display settings — mount"></section>
+
+    </aside>
+
+  </main>
+
+  <!-- fragment 04: hardware debugger (registers, VRAM, tilemap, OAM, disassembly) -->
+  <section id="debugger" class="debugger" aria-label="hardware debugger"></section>
+
+  <footer class="colophon">
+    <div class="colophon-inner">
+      <span>blood · wasm32 · 59.7275 Hz · 44100 Hz stereo</span>
+      <span>model 06 · 160 × 144 px · anodized aluminum</span>
+      <span>tetrachromatic hardware studio</span>
+    </div>
+  </footer>
+
+  <div id="drop-veil" class="drop-veil" hidden aria-hidden="true">
+    <div class="drop-veil-inner">
+      <span class="drop-veil-kicker">drop to load</span>
+      <span class="drop-veil-title">release cartridge</span>
+      <span class="drop-veil-note">.gb · .gbc</span>
+    </div>
+  </div>
+
+</div>
+
+</body>
+</html>

@@ -1,0 +1,435 @@
+namespace gb_wasm
+
+priv fn regs_eq_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn valid_pattern(mut buf: [u8]) {
+    let i: u64 = 0
+    while i < 270u64 {
+        buf[i] = ((i * 37u64 + 11u64) & 127u64).to_u8()
+        i = i + 1u64
+    }
+    buf[52] = 153u8
+    buf[65] = 100u8
+    buf[62] = 3u8
+    buf[92] = 10u8
+    buf[94] = 2u8
+    buf[100] = 7u8
+    buf[211] = 15u8
+    buf[213] = 0xFFu8
+    buf[214] = 1u8
+    buf[242] = 1u8
+    buf[243] = 7u8
+    buf[266] = 2u8
+    let bi: u64 = 0
+    while bi < 47u64 {
+        buf[BOOL_OFFSETS[bi]] = (bi & 1u64).to_u8()
+        bi = bi + 1u64
+    }
+}
+
+test "encode_regs writes all fields little endian, <=512 bytes, zero tail" {
+    let regs = gb_core.GbRegs.post_boot(gb_core.HwModel(gb_core.MODEL_CGB))
+    let out: [u8; 512] = [0xEEu8; 512]
+    assert encode_regs(regs, mut out)
+    let i: u64 = 270
+    while i < 512u64 {
+        assert out[i] == 0u8
+        i = i + 1u64
+    }
+    assert out[10] == 0x00u8 && out[11] == 0x01u8
+    assert out[94] == gb_core.COLOR_CHROMATIC_UVC
+    assert out[266] == gb_core.MODEL_CGB
+}
+
+test "roundtrip post_boot and all fields" {
+    let src = gb_core.GbRegs.post_boot(gb_core.HwModel(gb_core.MODEL_CGB))
+    let enc1: [u8; 512] = [0u8; 512]
+    assert encode_regs(src, mut enc1)
+    let dst = gb_core.GbRegs.post_boot(gb_core.HwModel(gb_core.MODEL_DMG))
+    assert decode_regs(enc1, mut dst)
+    let enc2: [u8; 512] = [0u8; 512]
+    assert encode_regs(dst, mut enc2)
+    assert regs_eq_bytes(enc1, enc2)
+    let exact: [u8; 270] = [0u8; 270]
+    assert encode_regs(src, mut exact)
+    let short: [u8; 269] = [0u8; 269]
+    assert !encode_regs(src, mut short)
+}
+
+test "decode accepts any valid 270-byte pattern, every byte is a field" {
+    let buf: [u8; 270] = [0u8; 270]
+    valid_pattern(mut buf)
+    buf[8] = 0x34u8
+    buf[9] = 0x12u8
+    buf[24] = 0x88u8
+    buf[25] = 0x77u8
+    buf[26] = 0x66u8
+    buf[27] = 0x55u8
+    buf[28] = 0x44u8
+    buf[29] = 0x33u8
+    buf[30] = 0x22u8
+    buf[31] = 0x11u8
+    buf[157] = 0x78u8
+    buf[158] = 0x56u8
+    buf[159] = 0x34u8
+    buf[160] = 0x12u8
+    buf[178] = 0x00u8
+    buf[179] = 0x00u8
+    buf[180] = 0x80u8
+    buf[181] = 0x3Fu8
+    buf[213] = 0xFEu8
+    buf[214] = 0x01u8
+    let dst = gb_core.GbRegs.post_boot(gb_core.HwModel(gb_core.MODEL_DMG))
+    assert decode_regs(buf, mut dst)
+    assert dst.cpu.sp == 0x1234u16
+    assert dst.cpu.total_m_cycles == 0x1122334455667788u64
+    assert dst.apu.ch4_timer == 0x12345678u32
+    assert std.f32.to_bits(dst.apu.hp_cap_l) == 0x3F800000u32
+    assert dst.mbc.rom_bank_effective.to_u64() == 510u64
+    assert dst.ppu.ly.to_u64() == 153u64
+    assert dst.bus.model.to_u64() == 2u64
+    let out: [u8; 512] = [0xAAu8; 512]
+    assert encode_regs(dst, mut out)
+    let i: u64 = 0
+    while i < 270u64 {
+        assert out[i] == buf[i]
+        i = i + 1u64
+    }
+}
+
+test "decode rejects invalid refinements, bools, and short input without mutating" {
+    let dst = gb_core.GbRegs.post_boot(gb_core.HwModel(gb_core.MODEL_DMG))
+    let before: [u8; 512] = [0u8; 512]
+    assert encode_regs(dst, mut before)
+    let bad: [u8; 270] = [0u8; 270]
+    valid_pattern(mut bad)
+    bad[62] = 4u8
+    assert !decode_regs(bad, mut dst)
+    bad[62] = 3u8
+    bad[52] = 154u8
+    assert !decode_regs(bad, mut dst)
+    bad[52] = 0u8
+    bad[65] = 154u8
+    assert !decode_regs(bad, mut dst)
+    bad[65] = 0u8
+    bad[92] = 11u8
+    assert !decode_regs(bad, mut dst)
+    bad[92] = 0u8
+    bad[94] = 4u8
+    assert !decode_regs(bad, mut dst)
+    bad[94] = 0u8
+    bad[100] = 8u8
+    assert !decode_regs(bad, mut dst)
+    bad[100] = 0u8
+    bad[211] = 16u8
+    assert !decode_regs(bad, mut dst)
+    bad[211] = 0u8
+    bad[213] = 0x00u8
+    bad[214] = 0x02u8
+    assert !decode_regs(bad, mut dst)
+    bad[213] = 0xFFu8
+    bad[214] = 0x01u8
+    bad[242] = 2u8
+    assert !decode_regs(bad, mut dst)
+    bad[242] = 0u8
+    bad[243] = 8u8
+    assert !decode_regs(bad, mut dst)
+    bad[243] = 0u8
+    bad[266] = 3u8
+    assert !decode_regs(bad, mut dst)
+    bad[266] = 0u8
+    bad[12] = 2u8
+    assert !decode_regs(bad, mut dst)
+    bad[12] = 0u8
+    bad[267] = 0xFFu8
+    assert !decode_regs(bad, mut dst)
+    let short: [u8; 269] = [0u8; 269]
+    assert !decode_regs(short, mut dst)
+    let after: [u8; 512] = [0u8; 512]
+    assert encode_regs(dst, mut after)
+    assert regs_eq_bytes(before, after)
+}
+
+priv fn make_rom() -> [u8; 32768] {
+    let rom: [u8; 32768] = [0u8; 32768]
+    // TETRA test cart: MBC5+RAM+BATTERY, 4 RAM banks, CGB capable.
+    rom[0x143] = 0xC0u8
+    rom[0x147] = 0x1Bu8
+    rom[0x148] = 0x02u8
+    rom[0x149] = 0x03u8
+    // NOP; JP $0100 loop.
+    rom[0x100] = 0x00u8
+    rom[0x101] = 0xC3u8
+    rom[0x102] = 0x00u8
+    rom[0x103] = 0x01u8
+    // LD A,$42 for disassembly checks.
+    rom[0x104] = 0x3Eu8
+    rom[0x105] = 0x42u8
+    rom
+}
+
+priv fn new_state() -> WasmState {
+    WasmState { regs_buf: [0u8; 512], mem: gb_core.GbMem.new() }
+}
+
+test "wasm abi version and state size" {
+    assert gb_abi_version() == 1u32
+    assert gb_state_size() == std.mem.size_of<WasmState>().to_u32()
+    assert gb_state_size() >= 185263u32
+}
+
+test "gb_init rejects bad slices/model and initializes auto model" {
+    let st = [new_state()]
+    let rom = make_rom()
+    let empty: [WasmState; 0] = []
+    assert gb_init(mut empty, rom, 255u8) < 0
+    assert gb_init(mut st, rom, 3u8) < 0
+    let no_rom: [u8; 0] = []
+    assert gb_init(mut st, no_rom, 255u8) < 0
+    assert gb_init(mut st, rom, 255u8) == 0
+    let out: [u32; 20] = [0u32; 20]
+    assert gb_get_regs(st, mut out) == 0
+    assert out[5] == 0x0100u32
+    assert out[12] == gb_peek(st, rom, 0xFF41).to_u32()
+    assert (out[12] & 3u32) == out[10]
+    assert out[6] == 0u32
+    assert out[17] == 5u32
+    // Model 1 = CGB, model 2 = CGB in DMG compatibility mode: A=0x11, F=0x80.
+    let st_cgb = [new_state()]
+    assert gb_init(mut st_cgb, rom, 1u8) == 0
+    assert gb_get_regs(st_cgb, mut out) == 0
+    assert out[0] == 0x1180u32
+    assert gb_init(mut st, rom, 2u8) == 0
+    assert gb_get_regs(st, mut out) == 0
+    assert out[0] == 0x1180u32
+}
+
+test "gb_get_regs fills all 20 entries and rejects short out" {
+    let st = [new_state()]
+    let rom = make_rom()
+    assert gb_init(mut st, rom, 0u8) == 0
+    let out: [u32; 20] = [0u32; 20]
+    let short: [u32; 19] = [0u32; 19]
+    assert gb_get_regs(st, mut short) < 0
+    assert gb_get_regs(st, mut out) == 0
+    // DMG post-boot: AF=01B0 BC=0013 DE=00D8 HL=014D SP=FFFE PC=0100.
+    assert out[0] == 0x01B0u32
+    assert out[1] == 0x0013u32
+    assert out[2] == 0x00D8u32
+    assert out[3] == 0x014Du32
+    assert out[4] == 0xFFFEu32
+    assert out[5] == 0x0100u32
+    assert out[17] == 5u32
+    assert out[18] == 1u32
+    assert out[19] == 0u32
+}
+
+test "gb_step_instruction and gb_step_frame advance and produce buffers" {
+    let st = [new_state()]
+    let rom = make_rom()
+    assert gb_init(mut st, rom, 255u8) == 0
+    let fb: [u32; 23040] = [0u32; 23040]
+    let audio: [i16; 4096] = [0i16; 4096]
+    let regs: [u32; 20] = [0u32; 20]
+    assert gb_get_regs(st, mut regs) == 0
+    let m0 = regs[16]
+    assert gb_step_instruction(mut st, rom, 0u8, 1u8, mut fb, mut audio) >= 0
+    assert gb_get_regs(st, mut regs) == 0
+    assert regs[16] >= m0
+    assert regs[5] == 0x0100u32 || regs[5] == 0x0101u32
+    let n = gb_step_frame(mut st, rom, 0u8, 1u8, 0u8, mut fb, mut audio)
+    assert n > 0 && n <= 4096 && (n & 1) == 0
+    assert gb_get_regs(st, mut regs) == 0
+    assert regs[15] == 1u32
+    let lit: u64 = 0
+    let i: u64 = 0
+    while i < 23040u64 {
+        assert (fb[i] >> 24u32) == 0xFFu32
+        if (fb[i] & 0x00FFFFFFu32) != 0u32 { lit += 1u64 }
+        i += 1u64
+    }
+    assert lit > 0u64
+    // muteMask is accepted on frame step and color modes select other encoders.
+    assert gb_step_frame(mut st, rom, 1u8, 2u8, 0x0Fu8, mut fb, mut audio) > 0
+    let small_fb: [u32; 10] = [0u32; 10]
+    let small_audio: [i16; 10] = [0i16; 10]
+    assert gb_step_instruction(mut st, rom, 0u8, 1u8, mut small_fb, mut audio) < 0
+    assert gb_step_instruction(mut st, rom, 0u8, 1u8, mut fb, mut small_audio) < 0
+    assert gb_step_frame(mut st, rom, 0u8, 4u8, 0u8, mut fb, mut audio) < 0
+}
+
+test "state snapshot restore is deterministic across steps" {
+    let st = [new_state()]
+    let rom = make_rom()
+    assert gb_init(mut st, rom, 255u8) == 0
+    let saved_regs: [u8; 512] = st[0].regs_buf
+    let saved_mem = st[0].mem.clone()
+    let fb: [u32; 23040] = [0u32; 23040]
+    let audio: [i16; 4096] = [0i16; 4096]
+    let n1 = gb_step_frame(mut st, rom, 0x10u8, 1u8, 0u8, mut fb, mut audio)
+    assert n1 > 0
+    let fb1: [u32; 23040] = fb
+    let audio1: [i16; 4096] = audio
+    // Restore the pre-step snapshot and replay the identical step.
+    st[0].regs_buf = saved_regs
+    st[0].mem = saved_mem
+    let r: u64 = 0
+    while r < 23040u64 {
+        fb[r] = 0u32
+        r += 1u64
+    }
+    let q: u64 = 0
+    while q < 4096u64 {
+        audio[q] = 0i16
+        q += 1u64
+    }
+    let n2 = gb_step_frame(mut st, rom, 0x10u8, 1u8, 0u8, mut fb, mut audio)
+    assert n2 == n1
+    let i: u64 = 0
+    while i < 23040u64 {
+        assert fb[i] == fb1[i]
+        i += 1u64
+    }
+    let j: u64 = 0
+    while j < 4096u64 {
+        assert audio[j] == audio1[j]
+        j += 1u64
+    }
+}
+
+test "gb_peek and gb_debug_disasm_at expose opcode hex and NUL text" {
+    let st = [new_state()]
+    let rom = make_rom()
+    assert gb_init(mut st, rom, 255u8) == 0
+    assert gb_peek(st, rom, 0x143u16) == 0xC0u8
+    assert gb_peek(st, rom, 0x100u16) == 0x00u8
+    assert gb_peek(st, rom, 0x101u16) == 0xC3u8
+    let out: [u8; 128] = [0xFFu8; 128]
+    let len = gb_debug_disasm_at(st, rom, 0x100u16, mut out)
+    assert len == 1
+    // "00  NOP\0"
+    assert out[0] == 0x30u8 && out[1] == 0x30u8
+    assert out[2] == 0x20u8 && out[3] == 0x20u8
+    assert out[4] == 0x4Eu8 && out[5] == 0x4Fu8 && out[6] == 0x50u8
+    assert out[7] == 0u8
+    let out2: [u8; 128] = [0xFFu8; 128]
+    let len2 = gb_debug_disasm_at(st, rom, 0x104u16, mut out2)
+    assert len2 == 2
+    assert out2[0] == 0x33u8 && out2[1] == 0x45u8
+    assert out2[2] == 0x20u8
+    assert out2[3] == 0x34u8 && out2[4] == 0x32u8
+    assert out2[5] == 0x20u8 && out2[6] == 0x20u8
+    assert out2[7] == 0x4Cu8 && out2[8] == 0x44u8
+    let nul: u64 = 0
+    while nul < 128u64 && out2[nul] != 0u8 { nul += 1u64 }
+    assert nul > 0u64 && nul < 128u64
+    let out3: [u8; 128] = [0xFFu8; 128]
+    assert gb_debug_disasm_at(st, rom, 0x101u16, mut out3) == 3
+    let short: [u8; 16] = [0u8; 16]
+    assert gb_debug_disasm_at(st, rom, 0x100u16, mut short) < 0
+}
+
+test "gb_debug_vram, tilemap, oam, palettes fill requested buffers" {
+    let st = [new_state()]
+    let rom = make_rom()
+    assert gb_init(mut st, rom, 255u8) == 0
+    st[0].mem.oam[0] = 0xA5u8
+    st[0].mem.oam[159] = 0x5Au8
+    st[0].mem.bg_pal[0] = 0x1Fu8
+    st[0].mem.bg_pal[1] = 0x00u8
+    let vr: [u32; 24576] = [0u32; 24576]
+    assert gb_debug_vram(st, 0u8, 1u8, mut vr) == 0
+    assert gb_debug_vram(st, 1u8, 0u8, mut vr) == 0
+    assert gb_debug_vram(st, 2u8, 1u8, mut vr) < 0
+    assert gb_debug_vram(st, 0u8, 4u8, mut vr) < 0
+    let shortv: [u32; 100] = [0u32; 100]
+    assert gb_debug_vram(st, 0u8, 1u8, mut shortv) < 0
+    let tm: [u32; 65536] = [0u32; 65536]
+    assert gb_debug_tilemap(st, 0u8, 1u8, mut tm) == 0
+    assert gb_debug_tilemap(st, 1u8, 2u8, mut tm) == 0
+    assert gb_debug_tilemap(st, 2u8, 1u8, mut tm) < 0
+    let shortt: [u32; 100] = [0u32; 100]
+    assert gb_debug_tilemap(st, 0u8, 1u8, mut shortt) < 0
+    let out_oam: [u8; 160] = [0xFFu8; 160]
+    assert gb_debug_oam(st, mut out_oam) == 0
+    assert out_oam[0] == 0xA5u8 && out_oam[159] == 0x5Au8
+    let short_oam: [u8; 159] = [0u8; 159]
+    assert gb_debug_oam(st, mut short_oam) < 0
+    let pal: [u32; 64] = [0u32; 64]
+    assert gb_debug_palettes(st, 0u8, mut pal) == 0
+    assert pal[0] == 0xFF0000FFu32
+    assert gb_debug_palettes(st, 1u8, mut pal) == 0
+    assert pal[0] == gb_core.rgb555_to_rgba(0x001Fu16, gb_core.ColorMode(1u8))
+    assert gb_debug_palettes(st, 4u8, mut pal) < 0
+    let shortp: [u32; 10] = [0u32; 10]
+    assert gb_debug_palettes(st, 0u8, mut shortp) < 0
+}
+
+test "gb_sram_export and import roundtrip four MBC5 banks" {
+    let st = [new_state()]
+    let rom = make_rom()
+    assert gb_init(mut st, rom, 255u8) == 0
+    let save: [u8; 131072] = [0u8; 131072]
+    let n = gb_sram_export(st, mut save)
+    assert n == 32768
+    let i: u64 = 0
+    while i < 32768u64 {
+        save[i] = ((i * 13u64 + 7u64) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+    assert gb_sram_import(mut st, save) == 0
+    let check: [u8; 131072] = [0u8; 131072]
+    let n2 = gb_sram_export(st, mut check)
+    assert n2 == 32768
+    let j: u64 = 0
+    while j < 32768u64 {
+        assert check[j] == save[j]
+        j += 1u64
+    }
+    let small: [u8; 100] = [0u8; 100]
+    assert gb_sram_import(mut st, small) < 0
+    let tiny_out: [u8; 10] = [0u8; 10]
+    assert gb_sram_export(st, mut tiny_out) < 0
+}
+
+test "rom only cart exports zero sram and reports mbc type" {
+    let st = [new_state()]
+    let rom: [u8; 32768] = [0u8; 32768]
+    assert gb_init(mut st, rom, 0u8) == 0
+    let regs: [u32; 20] = [0u32; 20]
+    assert gb_get_regs(st, mut regs) == 0
+    assert regs[17] == 0u32
+    let out: [u8; 1024] = [0u8; 1024]
+    assert gb_sram_export(st, mut out) == 0
+    assert gb_sram_import(mut st, out) >= 0
+}
+
+test "mbc2 sram export is 512 bytes" {
+    let st = [new_state()]
+    let rom: [u8; 32768] = [0u8; 32768]
+    rom[0x147] = 0x06u8
+    rom[0x148] = 0x00u8
+    rom[0x149] = 0x00u8
+    assert gb_init(mut st, rom, 0u8) == 0
+    let out: [u8; 131072] = [0u8; 131072]
+    assert gb_sram_export(st, mut out) == 512
+    out[0] = 0x07u8
+    assert gb_sram_import(mut st, out) == 0
+    let check: [u8; 131072] = [0u8; 131072]
+    assert gb_sram_export(st, mut check) == 512
+    assert check[0] == 0x07u8
+    let short: [u8; 511] = [0u8; 511]
+    assert gb_sram_import(mut st, short) < 0
+}

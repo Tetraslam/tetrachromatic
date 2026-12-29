@@ -1,0 +1,1061 @@
+namespace gb_wasm
+
+/// Persistent emulator state owned by the caller in wasm linear memory.
+/// `regs_buf` is a stable, explicit little-endian encoding of every field in
+/// `gb_core.GbRegs` (270 bytes used, 512 reserved); `mem` is the core's
+/// `@repr(C)` memory block so JS can inspect or snapshot it directly.
+@repr(C)
+pub struct WasmState {
+    pub regs_buf: [u8; 512]
+    pub mem: gb_core.GbMem
+}
+
+const REGS_ENC_LEN: u64 = 270
+const FB_ELEMS: u64 = 23040
+const AUDIO_ELEMS: u64 = 4096
+const VRAM_DEBUG_ELEMS: u64 = 24576
+const TILEMAP_DEBUG_ELEMS: u64 = 65536
+const OAM_ELEMS: u64 = 160
+const PALETTE_ELEMS: u64 = 64
+const DISASM_ELEMS: u64 = 128
+const WASM_ABI_VERSION: u32 = 1
+const HEX_DIGITS: str = "0123456789ABCDEF"
+const BOOL_OFFSETS: [u64; 47] = [
+    12u64, 14u64, 15u64, 16u64, 17u64, 18u64, 21u64, 22u64, 23u64,
+    45u64, 46u64, 47u64,
+    66u64, 67u64, 69u64, 70u64, 71u64, 93u64, 95u64, 96u64,
+    97u64, 101u64, 102u64, 103u64, 116u64, 120u64, 121u64, 122u64,
+    134u64, 135u64, 147u64, 149u64, 150u64, 165u64,
+    200u64, 201u64, 202u64, 203u64, 204u64, 208u64, 231u64, 232u64,
+    244u64, 249u64, 258u64, 260u64, 267u64,
+]
+
+priv fn put_u8(mut out: [u8], at: u64, v: u8) -> u64 {
+    out[at] = v
+    at + 1u64
+}
+
+priv fn put_bool(mut out: [u8], at: u64, v: bool) -> u64 {
+    out[at] = if v { 1u8 } else { 0u8 }
+    at + 1u64
+}
+
+priv fn put_u16(mut out: [u8], at: u64, v: u16) -> u64 {
+    out[at] = (v & 0xFFu16).to_u8()
+    out[at + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+    at + 2u64
+}
+
+priv fn put_u32(mut out: [u8], at: u64, v: u32) -> u64 {
+    out[at] = (v & 0xFFu32).to_u8()
+    out[at + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    out[at + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    out[at + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+    at + 4u64
+}
+
+priv fn put_u64(mut out: [u8], at: u64, v: u64) -> u64 {
+    out[at] = (v & 0xFFu64).to_u8()
+    out[at + 1u64] = ((v >> 8u64) & 0xFFu64).to_u8()
+    out[at + 2u64] = ((v >> 16u64) & 0xFFu64).to_u8()
+    out[at + 3u64] = ((v >> 24u64) & 0xFFu64).to_u8()
+    out[at + 4u64] = ((v >> 32u64) & 0xFFu64).to_u8()
+    out[at + 5u64] = ((v >> 40u64) & 0xFFu64).to_u8()
+    out[at + 6u64] = ((v >> 48u64) & 0xFFu64).to_u8()
+    out[at + 7u64] = ((v >> 56u64) & 0xFFu64).to_u8()
+    at + 8u64
+}
+
+priv fn put_f32(mut out: [u8], at: u64, v: f32) -> u64 {
+    put_u32(mut out, at, v.to_bits())
+}
+
+priv fn get_u8(inp: [u8], at: u64) -> u8 {
+    inp[at]
+}
+
+priv fn get_bool(inp: [u8], at: u64) -> bool {
+    inp[at] != 0u8
+}
+
+priv fn get_u16(inp: [u8], at: u64) -> u16 {
+    inp[at].to_u16() | (inp[at + 1u64].to_u16() << 8u16)
+}
+
+priv fn get_u32(inp: [u8], at: u64) -> u32 {
+    inp[at].to_u32() | (inp[at + 1u64].to_u32() << 8u32)
+        | (inp[at + 2u64].to_u32() << 16u32) | (inp[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn get_u64(inp: [u8], at: u64) -> u64 {
+    inp[at].to_u64() | (inp[at + 1u64].to_u64() << 8u64)
+        | (inp[at + 2u64].to_u64() << 16u64) | (inp[at + 3u64].to_u64() << 24u64)
+        | (inp[at + 4u64].to_u64() << 32u64) | (inp[at + 5u64].to_u64() << 40u64)
+        | (inp[at + 6u64].to_u64() << 48u64) | (inp[at + 7u64].to_u64() << 56u64)
+}
+
+priv fn get_f32(inp: [u8], at: u64) -> f32 {
+    f32.from_bits(get_u32(inp, at))
+}
+
+priv fn dec_scanline(v: u8) -> gb_core.Scanline {
+    if v > 153u8 { gb_core.Scanline(153u8) } else { gb_core.Scanline(v) }
+}
+
+priv fn dec_ppu_mode(v: u8) -> gb_core.PpuMode {
+    if v > 3u8 { gb_core.PpuMode(3u8) } else { gb_core.PpuMode(v) }
+}
+
+priv fn dec_vram_bank(v: u8) -> gb_core.VramBank {
+    gb_core.VramBank(v & 1u8)
+}
+
+priv fn dec_wram_bank(v: u8) -> gb_core.WramBank {
+    gb_core.WramBank(v & 7u8)
+}
+
+priv fn dec_sprite_count(v: u8) -> gb_core.SpriteCount {
+    if v > 10u8 { gb_core.SpriteCount(10u8) } else { gb_core.SpriteCount(v) }
+}
+
+priv fn dec_apu_step(v: u8) -> gb_core.ApuStep {
+    gb_core.ApuStep(v & 7u8)
+}
+
+priv fn dec_color_mode(v: u8) -> gb_core.ColorMode {
+    gb_core.ColorMode(v & 3u8)
+}
+
+priv fn dec_hw_model(v: u8) -> gb_core.HwModel {
+    if v > 2u8 { gb_core.HwModel(0u8) } else { gb_core.HwModel(v) }
+}
+
+priv fn dec_ram_bank(v: u8) -> gb_core.RamBank4 {
+    if v > 15u8 { gb_core.RamBank4(15u8) } else { gb_core.RamBank4(v) }
+}
+
+priv fn dec_rom_bank(v: u16) -> gb_core.RomBank9 {
+    if v > 511u16 { gb_core.RomBank9(511u16) } else { gb_core.RomBank9(v) }
+}
+
+/// Deterministically serialize every field of `GbRegs` into `out`.
+pub fn encode_regs(regs: gb_core.GbRegs, mut out: [u8]) -> bool {
+    if out.len() < REGS_ENC_LEN { return false }
+    let end: u64 = if out.len() < 512u64 { out.len() } else { 512u64 }
+    let zi: u64 = 0
+    while zi < end {
+        out[zi] = 0u8
+        zi += 1u64
+    }
+    let o: u64 = 0
+    // CpuState
+    o = put_u8(mut out, o, regs.cpu.a)
+    o = put_u8(mut out, o, regs.cpu.f)
+    o = put_u8(mut out, o, regs.cpu.b)
+    o = put_u8(mut out, o, regs.cpu.c)
+    o = put_u8(mut out, o, regs.cpu.d)
+    o = put_u8(mut out, o, regs.cpu.e)
+    o = put_u8(mut out, o, regs.cpu.h)
+    o = put_u8(mut out, o, regs.cpu.l)
+    o = put_u16(mut out, o, regs.cpu.sp)
+    o = put_u16(mut out, o, regs.cpu.pc)
+    o = put_bool(mut out, o, regs.cpu.ime)
+    o = put_u8(mut out, o, regs.cpu.ei_delay)
+    o = put_bool(mut out, o, regs.cpu.halted)
+    o = put_bool(mut out, o, regs.cpu.halt_bug)
+    o = put_bool(mut out, o, regs.cpu.stopped)
+    o = put_bool(mut out, o, regs.cpu.double_speed)
+    o = put_bool(mut out, o, regs.cpu.speed_switch_armed)
+    o = put_u16(mut out, o, regs.cpu.speed_switch_cycles)
+    o = put_bool(mut out, o, regs.cpu.mooneye_hit)
+    o = put_bool(mut out, o, regs.cpu.mooneye_pass)
+    o = put_bool(mut out, o, regs.cpu.mooneye_fail)
+    o = put_u64(mut out, o, regs.cpu.total_m_cycles)
+    o = put_u64(mut out, o, regs.cpu.total_t_cycles)
+    // TimerState
+    o = put_u16(mut out, o, regs.timer.sys_counter)
+    o = put_u8(mut out, o, regs.timer.tima)
+    o = put_u8(mut out, o, regs.timer.tma)
+    o = put_u8(mut out, o, regs.timer.tac)
+    o = put_bool(mut out, o, regs.timer.prev_and_bit)
+    o = put_bool(mut out, o, regs.timer.overflow_pending)
+    o = put_bool(mut out, o, regs.timer.reload_cycle)
+    // PpuState
+    o = put_u8(mut out, o, regs.ppu.lcdc)
+    o = put_u8(mut out, o, regs.ppu.stat)
+    o = put_u8(mut out, o, regs.ppu.scy)
+    o = put_u8(mut out, o, regs.ppu.scx)
+    o = put_u8(mut out, o, (regs.ppu.ly + 0u8))
+    o = put_u8(mut out, o, regs.ppu.lyc)
+    o = put_u8(mut out, o, regs.ppu.bgp)
+    o = put_u8(mut out, o, regs.ppu.obp0)
+    o = put_u8(mut out, o, regs.ppu.obp1)
+    o = put_u8(mut out, o, regs.ppu.wy)
+    o = put_u8(mut out, o, regs.ppu.wx)
+    o = put_u8(mut out, o, regs.ppu.bcps)
+    o = put_u8(mut out, o, regs.ppu.ocps)
+    o = put_u8(mut out, o, regs.ppu.opri)
+    o = put_u8(mut out, o, (regs.ppu.mode + 0u8))
+    o = put_u16(mut out, o, regs.ppu.dot)
+    o = put_u8(mut out, o, (regs.ppu.phys_line + 0u8))
+    o = put_bool(mut out, o, regs.ppu.stat_irq_line)
+    o = put_bool(mut out, o, regs.ppu.stat_write_glitch)
+    o = put_u8(mut out, o, regs.ppu.window_ly)
+    o = put_bool(mut out, o, regs.ppu.wy_triggered)
+    o = put_bool(mut out, o, regs.ppu.lcd_just_enabled)
+    o = put_bool(mut out, o, regs.ppu.frame_ready)
+    o = put_u64(mut out, o, regs.ppu.frame_count)
+    o = put_u16(mut out, o, regs.ppu.mode3_len)
+    let i: u64 = 0
+    while i < 10u64 {
+        o = put_u8(mut out, o, regs.ppu.line_sprites[i])
+        i += 1u64
+    }
+    o = put_u8(mut out, o, (regs.ppu.line_sprite_count + 0u8))
+    o = put_bool(mut out, o, regs.ppu.render_enabled)
+    o = put_u8(mut out, o, (regs.ppu.color_mode + 0u8))
+    o = put_bool(mut out, o, regs.ppu.line_rendered)
+    o = put_bool(mut out, o, regs.ppu.lyc_eq)
+    // ApuState
+    o = put_bool(mut out, o, regs.apu.enabled)
+    o = put_u8(mut out, o, regs.apu.nr50)
+    o = put_u8(mut out, o, regs.apu.nr51)
+    o = put_u8(mut out, o, (regs.apu.frame_seq_step + 0u8))
+    o = put_bool(mut out, o, regs.apu.prev_div_apu_bit)
+    o = put_bool(mut out, o, regs.apu.ch1_enabled)
+    o = put_bool(mut out, o, regs.apu.ch1_dac)
+    o = put_u8(mut out, o, regs.apu.ch1_nr10)
+    o = put_u8(mut out, o, regs.apu.ch1_nr11)
+    o = put_u8(mut out, o, regs.apu.ch1_nr12)
+    o = put_u8(mut out, o, regs.apu.ch1_nr13)
+    o = put_u8(mut out, o, regs.apu.ch1_nr14)
+    o = put_u16(mut out, o, regs.apu.ch1_length)
+    o = put_u16(mut out, o, regs.apu.ch1_timer)
+    o = put_u8(mut out, o, regs.apu.ch1_duty_pos)
+    o = put_u8(mut out, o, regs.apu.ch1_vol)
+    o = put_u8(mut out, o, regs.apu.ch1_env_timer)
+    o = put_bool(mut out, o, regs.apu.ch1_sweep_enabled)
+    o = put_u8(mut out, o, regs.apu.ch1_sweep_timer)
+    o = put_u16(mut out, o, regs.apu.ch1_sweep_shadow)
+    o = put_bool(mut out, o, regs.apu.ch1_sweep_neg_used)
+    o = put_bool(mut out, o, regs.apu.ch2_enabled)
+    o = put_bool(mut out, o, regs.apu.ch2_dac)
+    o = put_u8(mut out, o, regs.apu.ch2_nr21)
+    o = put_u8(mut out, o, regs.apu.ch2_nr22)
+    o = put_u8(mut out, o, regs.apu.ch2_nr23)
+    o = put_u8(mut out, o, regs.apu.ch2_nr24)
+    o = put_u16(mut out, o, regs.apu.ch2_length)
+    o = put_u16(mut out, o, regs.apu.ch2_timer)
+    o = put_u8(mut out, o, regs.apu.ch2_duty_pos)
+    o = put_u8(mut out, o, regs.apu.ch2_vol)
+    o = put_u8(mut out, o, regs.apu.ch2_env_timer)
+    o = put_bool(mut out, o, regs.apu.ch3_enabled)
+    o = put_bool(mut out, o, regs.apu.ch3_dac)
+    o = put_u8(mut out, o, regs.apu.ch3_nr30)
+    o = put_u8(mut out, o, regs.apu.ch3_nr31)
+    o = put_u8(mut out, o, regs.apu.ch3_nr32)
+    o = put_u8(mut out, o, regs.apu.ch3_nr33)
+    o = put_u8(mut out, o, regs.apu.ch3_nr34)
+    o = put_u16(mut out, o, regs.apu.ch3_length)
+    o = put_u16(mut out, o, regs.apu.ch3_timer)
+    o = put_u8(mut out, o, regs.apu.ch3_pos)
+    o = put_u8(mut out, o, regs.apu.ch3_sample_buf)
+    o = put_bool(mut out, o, regs.apu.ch3_just_read)
+    o = put_u8(mut out, o, regs.apu.ch3_read_ticks_ago)
+    o = put_bool(mut out, o, regs.apu.ch4_enabled)
+    o = put_bool(mut out, o, regs.apu.ch4_dac)
+    o = put_u8(mut out, o, regs.apu.ch4_nr41)
+    o = put_u8(mut out, o, regs.apu.ch4_nr42)
+    o = put_u8(mut out, o, regs.apu.ch4_nr43)
+    o = put_u8(mut out, o, regs.apu.ch4_nr44)
+    o = put_u16(mut out, o, regs.apu.ch4_length)
+    o = put_u32(mut out, o, regs.apu.ch4_timer)
+    o = put_u16(mut out, o, regs.apu.ch4_lfsr)
+    o = put_u8(mut out, o, regs.apu.ch4_vol)
+    o = put_u8(mut out, o, regs.apu.ch4_env_timer)
+    o = put_bool(mut out, o, regs.apu.audio_enabled)
+    o = put_u32(mut out, o, regs.apu.sample_rate)
+    o = put_u64(mut out, o, regs.apu.sample_accum)
+    o = put_f32(mut out, o, regs.apu.hp_cap_l)
+    o = put_f32(mut out, o, regs.apu.hp_cap_r)
+    o = put_u8(mut out, o, regs.apu.ch_mute_mask)
+    o = put_f32(mut out, o, regs.apu.accum_l)
+    o = put_f32(mut out, o, regs.apu.accum_r)
+    o = put_u32(mut out, o, regs.apu.accum_ticks)
+    // MbcState
+    o = put_u8(mut out, o, regs.mbc.mbc_type)
+    o = put_bool(mut out, o, regs.mbc.has_ram)
+    o = put_bool(mut out, o, regs.mbc.has_battery)
+    o = put_bool(mut out, o, regs.mbc.has_rtc)
+    o = put_bool(mut out, o, regs.mbc.has_rumble)
+    o = put_bool(mut out, o, regs.mbc.is_mbc1m)
+    o = put_u16(mut out, o, regs.mbc.rom_bank_count)
+    o = put_u8(mut out, o, regs.mbc.ram_bank_count)
+    o = put_bool(mut out, o, regs.mbc.ram_enabled)
+    o = put_u8(mut out, o, regs.mbc.rom_bank_lo)
+    o = put_u8(mut out, o, regs.mbc.rom_bank_hi)
+    o = put_u8(mut out, o, (regs.mbc.ram_bank + 0u8))
+    o = put_u8(mut out, o, regs.mbc.banking_mode)
+    o = put_u16(mut out, o, (regs.mbc.rom_bank_effective + 0u16))
+    o = put_u8(mut out, o, regs.mbc.rtc_reg_select)
+    o = put_u8(mut out, o, regs.mbc.rtc_latch_prev)
+    o = put_u8(mut out, o, regs.mbc.rtc_sec)
+    o = put_u8(mut out, o, regs.mbc.rtc_min)
+    o = put_u8(mut out, o, regs.mbc.rtc_hour)
+    o = put_u8(mut out, o, regs.mbc.rtc_day_lo)
+    o = put_u8(mut out, o, regs.mbc.rtc_day_hi)
+    o = put_u8(mut out, o, regs.mbc.rtc_latched_sec)
+    o = put_u8(mut out, o, regs.mbc.rtc_latched_min)
+    o = put_u8(mut out, o, regs.mbc.rtc_latched_hour)
+    o = put_u8(mut out, o, regs.mbc.rtc_latched_day_lo)
+    o = put_u8(mut out, o, regs.mbc.rtc_latched_day_hi)
+    o = put_u32(mut out, o, regs.mbc.rtc_subsec_t_cycles)
+    o = put_bool(mut out, o, regs.mbc.rumble_on)
+    o = put_bool(mut out, o, regs.mbc.sram_dirty)
+    // BusState
+    o = put_u8(mut out, o, regs.bus.if_reg)
+    o = put_u8(mut out, o, regs.bus.ie_reg)
+    o = put_u8(mut out, o, regs.bus.joyp_select)
+    o = put_u8(mut out, o, regs.bus.buttons)
+    o = put_u8(mut out, o, regs.bus.sb)
+    o = put_u8(mut out, o, regs.bus.sc)
+    o = put_u16(mut out, o, regs.bus.serial_cycles)
+    o = put_u8(mut out, o, regs.bus.serial_bits_left)
+    o = put_u8(mut out, o, (regs.bus.vram_bank + 0u8))
+    o = put_u8(mut out, o, (regs.bus.wram_bank + 0u8))
+    o = put_bool(mut out, o, regs.bus.oam_dma_active)
+    o = put_u16(mut out, o, regs.bus.oam_dma_src)
+    o = put_u8(mut out, o, regs.bus.oam_dma_byte)
+    o = put_u8(mut out, o, regs.bus.oam_dma_delay)
+    o = put_bool(mut out, o, regs.bus.oam_dma_pending)
+    o = put_u16(mut out, o, regs.bus.oam_dma_pending_src)
+    o = put_u8(mut out, o, regs.bus.oam_dma_pending_delay)
+    o = put_u16(mut out, o, regs.bus.hdma_src)
+    o = put_u16(mut out, o, regs.bus.hdma_dst)
+    o = put_u8(mut out, o, regs.bus.hdma_remaining)
+    o = put_bool(mut out, o, regs.bus.hdma_active)
+    o = put_u8(mut out, o, regs.bus.hdma_mode)
+    o = put_bool(mut out, o, regs.bus.hdma_hblank_done)
+    o = put_u8(mut out, o, regs.bus.cgb_rp)
+    o = put_u8(mut out, o, regs.bus.cgb_ff72)
+    o = put_u8(mut out, o, regs.bus.cgb_ff73)
+    o = put_u8(mut out, o, regs.bus.cgb_ff74)
+    o = put_u8(mut out, o, regs.bus.cgb_ff75)
+    o = put_u8(mut out, o, (regs.bus.model + 0u8))
+    o = put_bool(mut out, o, regs.bus.blargg_sram_snoop)
+    o = put_u16(mut out, o, regs.bus.serial_out_len)
+    o == REGS_ENC_LEN
+}
+
+/// Restore every field of `GbRegs` from the deterministic encoding in `inp`.
+pub fn decode_regs(inp: [u8], mut regs: gb_core.GbRegs) -> bool {
+    if inp.len() < REGS_ENC_LEN { return false }
+    let bi: u64 = 0
+    while bi < 47u64 {
+        if inp[BOOL_OFFSETS[bi]] > 1u8 { return false }
+        bi += 1u64
+    }
+    if inp[52u64] > 153u8 || inp[65u64] > 153u8 { return false }
+    if inp[62u64] > 3u8 { return false }
+    if inp[92u64] > 10u8 { return false }
+    if inp[94u64] > 3u8 { return false }
+    if inp[100u64] > 7u8 { return false }
+    if inp[211u64] > 15u8 { return false }
+    if get_u16(inp, 213u64) > 511u16 { return false }
+    if inp[242u64] > 1u8 { return false }
+    if inp[243u64] > 7u8 { return false }
+    if inp[266u64] > 2u8 { return false }
+    let o: u64 = 0
+    // CpuState
+    regs.cpu.a = get_u8(inp, o)
+    o += 1u64
+    regs.cpu.f = get_u8(inp, o)
+    o += 1u64
+    regs.cpu.b = get_u8(inp, o)
+    o += 1u64
+    regs.cpu.c = get_u8(inp, o)
+    o += 1u64
+    regs.cpu.d = get_u8(inp, o)
+    o += 1u64
+    regs.cpu.e = get_u8(inp, o)
+    o += 1u64
+    regs.cpu.h = get_u8(inp, o)
+    o += 1u64
+    regs.cpu.l = get_u8(inp, o)
+    o += 1u64
+    regs.cpu.sp = get_u16(inp, o)
+    o += 2u64
+    regs.cpu.pc = get_u16(inp, o)
+    o += 2u64
+    regs.cpu.ime = get_bool(inp, o)
+    o += 1u64
+    regs.cpu.ei_delay = get_u8(inp, o)
+    o += 1u64
+    regs.cpu.halted = get_bool(inp, o)
+    o += 1u64
+    regs.cpu.halt_bug = get_bool(inp, o)
+    o += 1u64
+    regs.cpu.stopped = get_bool(inp, o)
+    o += 1u64
+    regs.cpu.double_speed = get_bool(inp, o)
+    o += 1u64
+    regs.cpu.speed_switch_armed = get_bool(inp, o)
+    o += 1u64
+    regs.cpu.speed_switch_cycles = get_u16(inp, o)
+    o += 2u64
+    regs.cpu.mooneye_hit = get_bool(inp, o)
+    o += 1u64
+    regs.cpu.mooneye_pass = get_bool(inp, o)
+    o += 1u64
+    regs.cpu.mooneye_fail = get_bool(inp, o)
+    o += 1u64
+    regs.cpu.total_m_cycles = get_u64(inp, o)
+    o += 8u64
+    regs.cpu.total_t_cycles = get_u64(inp, o)
+    o += 8u64
+    // TimerState
+    regs.timer.sys_counter = get_u16(inp, o)
+    o += 2u64
+    regs.timer.tima = get_u8(inp, o)
+    o += 1u64
+    regs.timer.tma = get_u8(inp, o)
+    o += 1u64
+    regs.timer.tac = get_u8(inp, o)
+    o += 1u64
+    regs.timer.prev_and_bit = get_bool(inp, o)
+    o += 1u64
+    regs.timer.overflow_pending = get_bool(inp, o)
+    o += 1u64
+    regs.timer.reload_cycle = get_bool(inp, o)
+    o += 1u64
+    // PpuState
+    regs.ppu.lcdc = get_u8(inp, o)
+    o += 1u64
+    regs.ppu.stat = get_u8(inp, o)
+    o += 1u64
+    regs.ppu.scy = get_u8(inp, o)
+    o += 1u64
+    regs.ppu.scx = get_u8(inp, o)
+    o += 1u64
+    regs.ppu.ly = dec_scanline(get_u8(inp, o))
+    o += 1u64
+    regs.ppu.lyc = get_u8(inp, o)
+    o += 1u64
+    regs.ppu.bgp = get_u8(inp, o)
+    o += 1u64
+    regs.ppu.obp0 = get_u8(inp, o)
+    o += 1u64
+    regs.ppu.obp1 = get_u8(inp, o)
+    o += 1u64
+    regs.ppu.wy = get_u8(inp, o)
+    o += 1u64
+    regs.ppu.wx = get_u8(inp, o)
+    o += 1u64
+    regs.ppu.bcps = get_u8(inp, o)
+    o += 1u64
+    regs.ppu.ocps = get_u8(inp, o)
+    o += 1u64
+    regs.ppu.opri = get_u8(inp, o)
+    o += 1u64
+    regs.ppu.mode = dec_ppu_mode(get_u8(inp, o))
+    o += 1u64
+    regs.ppu.dot = get_u16(inp, o)
+    o += 2u64
+    regs.ppu.phys_line = dec_scanline(get_u8(inp, o))
+    o += 1u64
+    regs.ppu.stat_irq_line = get_bool(inp, o)
+    o += 1u64
+    regs.ppu.stat_write_glitch = get_bool(inp, o)
+    o += 1u64
+    regs.ppu.window_ly = get_u8(inp, o)
+    o += 1u64
+    regs.ppu.wy_triggered = get_bool(inp, o)
+    o += 1u64
+    regs.ppu.lcd_just_enabled = get_bool(inp, o)
+    o += 1u64
+    regs.ppu.frame_ready = get_bool(inp, o)
+    o += 1u64
+    regs.ppu.frame_count = get_u64(inp, o)
+    o += 8u64
+    regs.ppu.mode3_len = get_u16(inp, o)
+    o += 2u64
+    let i: u64 = 0
+    while i < 10u64 {
+        regs.ppu.line_sprites[i] = get_u8(inp, o)
+        o += 1u64
+        i += 1u64
+    }
+    regs.ppu.line_sprite_count = dec_sprite_count(get_u8(inp, o))
+    o += 1u64
+    regs.ppu.render_enabled = get_bool(inp, o)
+    o += 1u64
+    regs.ppu.color_mode = dec_color_mode(get_u8(inp, o))
+    o += 1u64
+    regs.ppu.line_rendered = get_bool(inp, o)
+    o += 1u64
+    regs.ppu.lyc_eq = get_bool(inp, o)
+    o += 1u64
+    // ApuState
+    regs.apu.enabled = get_bool(inp, o)
+    o += 1u64
+    regs.apu.nr50 = get_u8(inp, o)
+    o += 1u64
+    regs.apu.nr51 = get_u8(inp, o)
+    o += 1u64
+    regs.apu.frame_seq_step = dec_apu_step(get_u8(inp, o))
+    o += 1u64
+    regs.apu.prev_div_apu_bit = get_bool(inp, o)
+    o += 1u64
+    regs.apu.ch1_enabled = get_bool(inp, o)
+    o += 1u64
+    regs.apu.ch1_dac = get_bool(inp, o)
+    o += 1u64
+    regs.apu.ch1_nr10 = get_u8(inp, o)
+    o += 1u64
+    regs.apu.ch1_nr11 = get_u8(inp, o)
+    o += 1u64
+    regs.apu.ch1_nr12 = get_u8(inp, o)
+    o += 1u64
+    regs.apu.ch1_nr13 = get_u8(inp, o)
+    o += 1u64
+    regs.apu.ch1_nr14 = get_u8(inp, o)
+    o += 1u64
+    regs.apu.ch1_length = get_u16(inp, o)
+    o += 2u64
+    regs.apu.ch1_timer = get_u16(inp, o)
+    o += 2u64
+    regs.apu.ch1_duty_pos = get_u8(inp, o)
+    o += 1u64
+    regs.apu.ch1_vol = get_u8(inp, o)
+    o += 1u64
+    regs.apu.ch1_env_timer = get_u8(inp, o)
+    o += 1u64
+    regs.apu.ch1_sweep_enabled = get_bool(inp, o)
+    o += 1u64
+    regs.apu.ch1_sweep_timer = get_u8(inp, o)
+    o += 1u64
+    regs.apu.ch1_sweep_shadow = get_u16(inp, o)
+    o += 2u64
+    regs.apu.ch1_sweep_neg_used = get_bool(inp, o)
+    o += 1u64
+    regs.apu.ch2_enabled = get_bool(inp, o)
+    o += 1u64
+    regs.apu.ch2_dac = get_bool(inp, o)
+    o += 1u64
+    regs.apu.ch2_nr21 = get_u8(inp, o)
+    o += 1u64
+    regs.apu.ch2_nr22 = get_u8(inp, o)
+    o += 1u64
+    regs.apu.ch2_nr23 = get_u8(inp, o)
+    o += 1u64
+    regs.apu.ch2_nr24 = get_u8(inp, o)
+    o += 1u64
+    regs.apu.ch2_length = get_u16(inp, o)
+    o += 2u64
+    regs.apu.ch2_timer = get_u16(inp, o)
+    o += 2u64
+    regs.apu.ch2_duty_pos = get_u8(inp, o)
+    o += 1u64
+    regs.apu.ch2_vol = get_u8(inp, o)
+    o += 1u64
+    regs.apu.ch2_env_timer = get_u8(inp, o)
+    o += 1u64
+    regs.apu.ch3_enabled = get_bool(inp, o)
+    o += 1u64
+    regs.apu.ch3_dac = get_bool(inp, o)
+    o += 1u64
+    regs.apu.ch3_nr30 = get_u8(inp, o)
+    o += 1u64
+    regs.apu.ch3_nr31 = get_u8(inp, o)
+    o += 1u64
+    regs.apu.ch3_nr32 = get_u8(inp, o)
+    o += 1u64
+    regs.apu.ch3_nr33 = get_u8(inp, o)
+    o += 1u64
+    regs.apu.ch3_nr34 = get_u8(inp, o)
+    o += 1u64
+    regs.apu.ch3_length = get_u16(inp, o)
+    o += 2u64
+    regs.apu.ch3_timer = get_u16(inp, o)
+    o += 2u64
+    regs.apu.ch3_pos = get_u8(inp, o)
+    o += 1u64
+    regs.apu.ch3_sample_buf = get_u8(inp, o)
+    o += 1u64
+    regs.apu.ch3_just_read = get_bool(inp, o)
+    o += 1u64
+    regs.apu.ch3_read_ticks_ago = get_u8(inp, o)
+    o += 1u64
+    regs.apu.ch4_enabled = get_bool(inp, o)
+    o += 1u64
+    regs.apu.ch4_dac = get_bool(inp, o)
+    o += 1u64
+    regs.apu.ch4_nr41 = get_u8(inp, o)
+    o += 1u64
+    regs.apu.ch4_nr42 = get_u8(inp, o)
+    o += 1u64
+    regs.apu.ch4_nr43 = get_u8(inp, o)
+    o += 1u64
+    regs.apu.ch4_nr44 = get_u8(inp, o)
+    o += 1u64
+    regs.apu.ch4_length = get_u16(inp, o)
+    o += 2u64
+    regs.apu.ch4_timer = get_u32(inp, o)
+    o += 4u64
+    regs.apu.ch4_lfsr = get_u16(inp, o)
+    o += 2u64
+    regs.apu.ch4_vol = get_u8(inp, o)
+    o += 1u64
+    regs.apu.ch4_env_timer = get_u8(inp, o)
+    o += 1u64
+    regs.apu.audio_enabled = get_bool(inp, o)
+    o += 1u64
+    regs.apu.sample_rate = get_u32(inp, o)
+    o += 4u64
+    regs.apu.sample_accum = get_u64(inp, o)
+    o += 8u64
+    regs.apu.hp_cap_l = get_f32(inp, o)
+    o += 4u64
+    regs.apu.hp_cap_r = get_f32(inp, o)
+    o += 4u64
+    regs.apu.ch_mute_mask = get_u8(inp, o)
+    o += 1u64
+    regs.apu.accum_l = get_f32(inp, o)
+    o += 4u64
+    regs.apu.accum_r = get_f32(inp, o)
+    o += 4u64
+    regs.apu.accum_ticks = get_u32(inp, o)
+    o += 4u64
+    // MbcState
+    regs.mbc.mbc_type = get_u8(inp, o)
+    o += 1u64
+    regs.mbc.has_ram = get_bool(inp, o)
+    o += 1u64
+    regs.mbc.has_battery = get_bool(inp, o)
+    o += 1u64
+    regs.mbc.has_rtc = get_bool(inp, o)
+    o += 1u64
+    regs.mbc.has_rumble = get_bool(inp, o)
+    o += 1u64
+    regs.mbc.is_mbc1m = get_bool(inp, o)
+    o += 1u64
+    regs.mbc.rom_bank_count = get_u16(inp, o)
+    o += 2u64
+    regs.mbc.ram_bank_count = get_u8(inp, o)
+    o += 1u64
+    regs.mbc.ram_enabled = get_bool(inp, o)
+    o += 1u64
+    regs.mbc.rom_bank_lo = get_u8(inp, o)
+    o += 1u64
+    regs.mbc.rom_bank_hi = get_u8(inp, o)
+    o += 1u64
+    regs.mbc.ram_bank = dec_ram_bank(get_u8(inp, o))
+    o += 1u64
+    regs.mbc.banking_mode = get_u8(inp, o)
+    o += 1u64
+    regs.mbc.rom_bank_effective = dec_rom_bank(get_u16(inp, o))
+    o += 2u64
+    regs.mbc.rtc_reg_select = get_u8(inp, o)
+    o += 1u64
+    regs.mbc.rtc_latch_prev = get_u8(inp, o)
+    o += 1u64
+    regs.mbc.rtc_sec = get_u8(inp, o)
+    o += 1u64
+    regs.mbc.rtc_min = get_u8(inp, o)
+    o += 1u64
+    regs.mbc.rtc_hour = get_u8(inp, o)
+    o += 1u64
+    regs.mbc.rtc_day_lo = get_u8(inp, o)
+    o += 1u64
+    regs.mbc.rtc_day_hi = get_u8(inp, o)
+    o += 1u64
+    regs.mbc.rtc_latched_sec = get_u8(inp, o)
+    o += 1u64
+    regs.mbc.rtc_latched_min = get_u8(inp, o)
+    o += 1u64
+    regs.mbc.rtc_latched_hour = get_u8(inp, o)
+    o += 1u64
+    regs.mbc.rtc_latched_day_lo = get_u8(inp, o)
+    o += 1u64
+    regs.mbc.rtc_latched_day_hi = get_u8(inp, o)
+    o += 1u64
+    regs.mbc.rtc_subsec_t_cycles = get_u32(inp, o)
+    o += 4u64
+    regs.mbc.rumble_on = get_bool(inp, o)
+    o += 1u64
+    regs.mbc.sram_dirty = get_bool(inp, o)
+    o += 1u64
+    // BusState
+    regs.bus.if_reg = get_u8(inp, o)
+    o += 1u64
+    regs.bus.ie_reg = get_u8(inp, o)
+    o += 1u64
+    regs.bus.joyp_select = get_u8(inp, o)
+    o += 1u64
+    regs.bus.buttons = get_u8(inp, o)
+    o += 1u64
+    regs.bus.sb = get_u8(inp, o)
+    o += 1u64
+    regs.bus.sc = get_u8(inp, o)
+    o += 1u64
+    regs.bus.serial_cycles = get_u16(inp, o)
+    o += 2u64
+    regs.bus.serial_bits_left = get_u8(inp, o)
+    o += 1u64
+    regs.bus.vram_bank = dec_vram_bank(get_u8(inp, o))
+    o += 1u64
+    regs.bus.wram_bank = dec_wram_bank(get_u8(inp, o))
+    o += 1u64
+    regs.bus.oam_dma_active = get_bool(inp, o)
+    o += 1u64
+    regs.bus.oam_dma_src = get_u16(inp, o)
+    o += 2u64
+    regs.bus.oam_dma_byte = get_u8(inp, o)
+    o += 1u64
+    regs.bus.oam_dma_delay = get_u8(inp, o)
+    o += 1u64
+    regs.bus.oam_dma_pending = get_bool(inp, o)
+    o += 1u64
+    regs.bus.oam_dma_pending_src = get_u16(inp, o)
+    o += 2u64
+    regs.bus.oam_dma_pending_delay = get_u8(inp, o)
+    o += 1u64
+    regs.bus.hdma_src = get_u16(inp, o)
+    o += 2u64
+    regs.bus.hdma_dst = get_u16(inp, o)
+    o += 2u64
+    regs.bus.hdma_remaining = get_u8(inp, o)
+    o += 1u64
+    regs.bus.hdma_active = get_bool(inp, o)
+    o += 1u64
+    regs.bus.hdma_mode = get_u8(inp, o)
+    o += 1u64
+    regs.bus.hdma_hblank_done = get_bool(inp, o)
+    o += 1u64
+    regs.bus.cgb_rp = get_u8(inp, o)
+    o += 1u64
+    regs.bus.cgb_ff72 = get_u8(inp, o)
+    o += 1u64
+    regs.bus.cgb_ff73 = get_u8(inp, o)
+    o += 1u64
+    regs.bus.cgb_ff74 = get_u8(inp, o)
+    o += 1u64
+    regs.bus.cgb_ff75 = get_u8(inp, o)
+    o += 1u64
+    regs.bus.model = dec_hw_model(get_u8(inp, o))
+    o += 1u64
+    regs.bus.blargg_sram_snoop = get_bool(inp, o)
+    o += 1u64
+    regs.bus.serial_out_len = get_u16(inp, o)
+    o += 2u64
+    o == REGS_ENC_LEN
+}
+
+priv fn load_regs(state: [WasmState]) -> gb_core.GbRegs {
+    let regs = gb_core.GbRegs.post_boot(gb_core.HwModel(gb_core.MODEL_DMG))
+    let ok = decode_regs(state[0].regs_buf, mut regs)
+    if !ok {
+        regs = gb_core.GbRegs.post_boot(gb_core.HwModel(gb_core.MODEL_DMG))
+    }
+    regs
+}
+
+priv fn load_gb(state: [WasmState]) -> gb_core.Gb {
+    let regs = load_regs(state)
+    gb_core.Gb { regs: regs, mem: state[0].mem.clone() }
+}
+
+priv fn store_gb(mut state: [WasmState], move gb: gb_core.Gb) {
+    let buf: [u8; 512] = [0u8; 512]
+    let _ = encode_regs(gb.regs, mut buf)
+    state[0].regs_buf = buf
+    state[0].mem = gb.mem
+}
+
+@export("gb_abi_version")
+pub fn gb_abi_version() -> u32 {
+    WASM_ABI_VERSION
+}
+
+@export("gb_state_size")
+pub fn gb_state_size() -> u32 {
+    std.mem.size_of<WasmState>().to_u32()
+}
+
+@export("gb_init")
+pub fn gb_init(mut state: [WasmState], rom: [u8], model: u8) -> i32 {
+    if state.len() < 1u64 { return -1 }
+    if rom.len() < 1u64 { return -2 }
+    let hw: gb_core.HwModel = if model == 255u8 {
+        gb_core.mbc_detect_model(rom)
+    } else if model <= 2u8 {
+        gb_core.HwModel(model)
+    } else {
+        return -3
+    }
+    let gb = gb_core.emu_new_with_model(rom, hw)
+    let buf: [u8; 512] = [0u8; 512]
+    let _ = encode_regs(gb.regs, mut buf)
+    state[0].regs_buf = buf
+    state[0].mem = gb.mem
+    0
+}
+
+priv fn step_common(mut state: [WasmState], rom: [u8], buttons: u8, color: u8,
+        mute_mask: u8, use_mute: bool, frame: bool,
+        mut fb: [u32], mut audio: [i16]) -> i32 {
+    if state.len() < 1u64 { return -1 }
+    if fb.len() < FB_ELEMS { return -2 }
+    if audio.len() < AUDIO_ELEMS { return -3 }
+    if color > 3u8 { return -4 }
+    let gb = load_gb(state)
+    gb_core.bus_set_buttons(mut gb.regs.bus, buttons)
+    gb.regs.ppu.color_mode = gb_core.ColorMode(color)
+    if use_mute {
+        gb.regs.apu.ch_mute_mask = mute_mask
+    }
+    let sink = gb_core.FrameSink.new()
+    let i: u64 = 0
+    while i < FB_ELEMS {
+        sink.pixels[i] = fb[i]
+        i += 1u64
+    }
+    let audio_sink = gb_core.AudioSink.new()
+    if frame {
+        let _ = gb_core.emu_step_frame(mut gb, rom, mut sink, mut audio_sink)
+    } else {
+        let _ = gb_core.cpu_step(mut gb, rom, mut sink, mut audio_sink)
+    }
+    store_gb(mut state, move gb)
+    let j: u64 = 0
+    while j < FB_ELEMS {
+        fb[j] = sink.pixels[j]
+        j += 1u64
+    }
+    let k: u64 = 0
+    while k < audio_sink.len {
+        audio[k] = audio_sink.samples[k]
+        k += 1u64
+    }
+    audio_sink.len.to_i32()
+}
+
+@export("gb_step_frame")
+pub fn gb_step_frame(mut state: [WasmState], rom: [u8], buttons: u8, color: u8,
+        mute_mask: u8, mut fb: [u32], mut audio: [i16]) -> i32 {
+    step_common(mut state, rom, buttons, color, mute_mask, true, true, mut fb, mut audio)
+}
+
+@export("gb_step_instruction")
+pub fn gb_step_instruction(mut state: [WasmState], rom: [u8], buttons: u8, color: u8,
+        mut fb: [u32], mut audio: [i16]) -> i32 {
+    step_common(mut state, rom, buttons, color, 0u8, false, false, mut fb, mut audio)
+}
+
+@export("gb_get_regs")
+pub fn gb_get_regs(state: [WasmState], mut out: [u32]) -> i32 {
+    if state.len() < 1u64 { return -1 }
+    if out.len() < 20u64 { return -2 }
+    let regs = load_regs(state)
+    let cpu = regs.cpu
+    let ppu = regs.ppu
+    let mbc = regs.mbc
+    let bus = regs.bus
+    out[0] = (cpu.a.to_u32() << 8u32) | cpu.f.to_u32()
+    out[1] = (cpu.b.to_u32() << 8u32) | cpu.c.to_u32()
+    out[2] = (cpu.d.to_u32() << 8u32) | cpu.e.to_u32()
+    out[3] = (cpu.h.to_u32() << 8u32) | cpu.l.to_u32()
+    out[4] = cpu.sp.to_u32()
+    out[5] = cpu.pc.to_u32()
+    out[6] = if cpu.ime { 1u32 } else { 0u32 }
+    out[7] = if cpu.halted { 1u32 } else { 0u32 }
+    out[8] = if cpu.double_speed { 1u32 } else { 0u32 }
+    out[9] = (ppu.ly + 0u8).to_u32()
+    out[10] = (ppu.mode + 0u8).to_u32()
+    out[11] = ppu.lcdc.to_u32()
+    out[12] = gb_core.ppu_read(ppu, state[0].mem, bus.model, 0xFF41).to_u32()
+    out[13] = bus.if_reg.to_u32()
+    out[14] = bus.ie_reg.to_u32()
+    out[15] = (ppu.frame_count & 0xFFFFFFFFu64).to_u32()
+    out[16] = (cpu.total_m_cycles & 0xFFFFFFFFu64).to_u32()
+    out[17] = mbc.mbc_type.to_u32()
+    out[18] = (mbc.rom_bank_effective + 0u16).to_u32()
+    out[19] = (mbc.ram_bank + 0u8).to_u32()
+    0
+}
+
+@export("gb_debug_vram")
+pub fn gb_debug_vram(state: [WasmState], bank: u8, color: u8, mut out: [u32]) -> i32 {
+    if state.len() < 1u64 { return -1 }
+    if bank > 1u8 { return -2 }
+    if color > 3u8 { return -3 }
+    if out.len() < VRAM_DEBUG_ELEMS { return -4 }
+    let regs = load_regs(state)
+    regs.ppu.color_mode = gb_core.ColorMode(color)
+    gb_core.ppu_debug_render_vram_tiles(regs.ppu, state[0].mem, regs.bus.model,
+        gb_core.VramBank(bank), mut out)
+    0
+}
+
+@export("gb_debug_tilemap")
+pub fn gb_debug_tilemap(state: [WasmState], map_sel: u8, color: u8, mut out: [u32]) -> i32 {
+    if state.len() < 1u64 { return -1 }
+    if map_sel > 1u8 { return -2 }
+    if color > 3u8 { return -3 }
+    if out.len() < TILEMAP_DEBUG_ELEMS { return -4 }
+    let regs = load_regs(state)
+    regs.ppu.color_mode = gb_core.ColorMode(color)
+    gb_core.ppu_debug_render_tilemap(regs.ppu, state[0].mem, regs.bus.model, map_sel, mut out)
+    0
+}
+
+@export("gb_debug_oam")
+pub fn gb_debug_oam(state: [WasmState], mut out: [u8]) -> i32 {
+    if state.len() < 1u64 { return -1 }
+    if out.len() < OAM_ELEMS { return -2 }
+    let i: u64 = 0
+    while i < OAM_ELEMS {
+        out[i] = state[0].mem.oam[i]
+        i += 1u64
+    }
+    0
+}
+
+priv fn dmg_shade_rgb555(shade: u8) -> u16 {
+    if shade == 0u8 { 0x7FFFu16 }
+    else if shade == 1u8 { 0x56B5u16 }
+    else if shade == 2u8 { 0x294Au16 }
+    else { 0x0000u16 }
+}
+
+priv fn pal_word(mem: gb_core.GbMem, obj: bool, idx: u64) -> u16 {
+    if obj {
+        mem.obj_pal[idx * 2u64].to_u16() | (mem.obj_pal[idx * 2u64 + 1u64].to_u16() << 8u16)
+    } else {
+        mem.bg_pal[idx * 2u64].to_u16() | (mem.bg_pal[idx * 2u64 + 1u64].to_u16() << 8u16)
+    }
+}
+
+@export("gb_debug_palettes")
+pub fn gb_debug_palettes(state: [WasmState], color: u8, mut out: [u32]) -> i32 {
+    if state.len() < 1u64 { return -1 }
+    if color > 3u8 { return -2 }
+    if out.len() < PALETTE_ELEMS { return -3 }
+    let regs = load_regs(state)
+    let mode = gb_core.ColorMode(color)
+    let is_cgb = regs.bus.model == gb_core.HwModel(gb_core.MODEL_CGB)
+    let i: u64 = 0
+    while i < 32u64 {
+        let word: u16 = if is_cgb {
+            pal_word(state[0].mem, false, i)
+        } else {
+            let shift: u8 = ((i % 4u64) * 2u64).to_u8()
+            let shade: u8 = (regs.ppu.bgp >> shift) & 3u8
+            dmg_shade_rgb555(shade)
+        }
+        out[i] = gb_core.rgb555_to_rgba(word & 0x7FFFu16, mode)
+        i += 1u64
+    }
+    let j: u64 = 0
+    while j < 32u64 {
+        let word: u16 = if is_cgb {
+            pal_word(state[0].mem, true, j)
+        } else {
+            let pal: u8 = if j < 4u64 { regs.ppu.obp0 }
+                else if j < 8u64 { regs.ppu.obp1 }
+                else { 0xFFu8 }
+            let shift: u8 = ((j % 4u64) * 2u64).to_u8()
+            let shade: u8 = (pal >> shift) & 3u8
+            dmg_shade_rgb555(shade)
+        }
+        out[32u64 + j] = gb_core.rgb555_to_rgba(word & 0x7FFFu16, mode)
+        j += 1u64
+    }
+    0
+}
+
+priv fn put_hex(mut out: [u8], at: u64, v: u8) -> u64 {
+    let hi: u64 = (v >> 4u8).to_u64()
+    let lo: u64 = (v & 0x0Fu8).to_u64()
+    out[at] = HEX_DIGITS.byte(hi)
+    out[at + 1u64] = HEX_DIGITS.byte(lo)
+    at + 2u64
+}
+
+@export("gb_debug_disasm_at")
+pub fn gb_debug_disasm_at(state: [WasmState], rom: [u8], addr: u16, mut out: [u8]) -> i32 {
+    if state.len() < 1u64 { return -1 }
+    if out.len() < DISASM_ELEMS { return -2 }
+    let gb = load_gb(state)
+    let line = gb_core.disasm_at(gb, rom, addr)
+    let n: u64 = 0
+    while n < DISASM_ELEMS {
+        out[n] = 0u8
+        n += 1u64
+    }
+    let at: u64 = 0
+    let len: u64 = line.len.to_u64()
+    let i: u64 = 0
+    while i < len {
+        if i > 0u64 {
+            at = put_u8(mut out, at, 32u8)
+        }
+        at = put_hex(mut out, at, line.bytes[i])
+        i += 1u64
+    }
+    if at < 127u64 {
+        at = put_u8(mut out, at, 32u8)
+        at = put_u8(mut out, at, 32u8)
+    }
+    let text = line.text
+    let tlen: u64 = text.len()
+    let ti: u64 = 0
+    while ti < tlen && at < 127u64 {
+        out[at] = text.byte(ti)
+        at += 1u64
+        ti += 1u64
+    }
+    out[127u64] = 0u8
+    line.len.to_i32()
+}
+
+@export("gb_peek")
+pub fn gb_peek(state: [WasmState], rom: [u8], addr: u16) -> u8 {
+    if state.len() < 1u64 { return 0u8 }
+    let gb = load_gb(state)
+    gb_core.bus_peek(gb, rom, addr)
+}
+
+priv fn sram_bytes(mbc: gb_core.MbcState) -> u64 {
+    if mbc.mbc_type == gb_core.MBC_MBC2 { return 512u64 }
+    let count: u64 = mbc.ram_bank_count.to_u64() * 8192u64
+    if count > gb_core.SRAM_SIZE { gb_core.SRAM_SIZE } else { count }
+}
+
+@export("gb_sram_export")
+pub fn gb_sram_export(state: [WasmState], mut out: [u8]) -> i32 {
+    if state.len() < 1u64 { return -1 }
+    let regs = load_regs(state)
+    let count: u64 = sram_bytes(regs.mbc)
+    if out.len() < count { return -2 }
+    let i: u64 = 0
+    while i < count {
+        out[i] = state[0].mem.sram[i]
+        i += 1u64
+    }
+    count.to_i32()
+}
+
+@export("gb_sram_import")
+pub fn gb_sram_import(mut state: [WasmState], data: [u8]) -> i32 {
+    if state.len() < 1u64 { return -1 }
+    let regs = load_regs(state)
+    let count: u64 = sram_bytes(regs.mbc)
+    if data.len() < count { return -2 }
+    let i: u64 = 0
+    while i < count {
+        state[0].mem.sram[i] = data[i]
+        i += 1u64
+    }
+    0
+}

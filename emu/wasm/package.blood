@@ -1,0 +1,11 @@
+Package {
+    name: "gb_wasm"
+    version: "0.1.0"
+    entry: "gb_wasm.gb_abi_version"
+    deps: [
+        Dep { name: "gb_core", source: .Path { path: "../core" } }
+    ]
+    ffi: Ffi {
+        symbols: ["gb_*"]
+    }
+}

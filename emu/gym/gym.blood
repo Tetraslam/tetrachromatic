@@ -1,0 +1,1020 @@
+namespace gb_gym
+
+// ============================================================================
+// gb_gym: headless Game Boy / Game Boy Color RL gym over gb_core.
+//
+// ABI version 1. Every exported entry returns 0 on success and a negative code
+// on invalid input. GymEnv is @repr(C) and fully flat: Python/JAX can stride a
+// byte buffer of gym_env_size() bytes per env and index WRAM zero-copy at
+// gym_wram_offset() (512) for 32768 physical bytes.
+//
+//   GymEnv.regs_buf  serialized GbRegs (deterministic little-endian, 270 bytes
+//                    used, trailing bytes zero)
+//   GymEnv.mem       flat gb_core.GbMem (wram+vram+sram+oam+hram+pal+wave+serial)
+//   GymEnv.fb        last rendered frame, RGBA u32 (0xFFBBGGRR)
+// ============================================================================
+
+/// Offset of physical WRAM (32768 bytes) inside a GymEnv.
+const GYM_WRAM_OFFSET: u64 = 512u64
+
+/// Minimum ROM length accepted (full cartridge header through 0x014F).
+const GYM_MIN_ROM_LEN: u64 = 0x150u64
+
+const GYM_FB_LEN: u64 = 23040u64
+
+/// Error codes (all negative).
+const GYM_ERR_ARG: i32 = -1
+const GYM_ERR_INDEX: i32 = -2
+const GYM_ERR_BUFFER: i32 = -3
+const GYM_ERR_MODE: i32 = -4
+const GYM_ERR_ROM: i32 = -5
+const GYM_ERR_ADDR: i32 = -6
+const GYM_ERR_SLOT: i32 = -7
+
+/// Kit's Way Home WRAM hooks (CPU 0xC000..0xCFFF -> physical bank 0 index).
+const KITS_OFF_SYS_TIME: u64 = 0x00A3u64
+const KITS_OFF_ROOM: u64 = 0x027Eu64
+const KITS_OFF_KX: u64 = 0x0284u64
+const KITS_OFF_KY: u64 = 0x0286u64
+const KITS_OFF_WOOD: u64 = 0x0B1Bu64
+const KITS_OFF_DEN_HP: u64 = 0x0B1Cu64
+const KITS_OFF_WON: u64 = 0x0B20u64
+const KITS_OFF_LOST: u64 = 0x0B21u64
+const KITS_OFF_CUR_ACT: u64 = 0x0B5Bu64
+const KITS_OFF_HEARTS: u64 = 0x0B60u64
+
+/// Register-codec offsets needed by gym_observe_ram (see gym_regs_decode).
+const GYM_REG_MODEL_OFF: u64 = 266u64
+const GYM_REG_WRAM_BANK_OFF: u64 = 243u64
+
+/// Complete per-lane RL environment state. Flat and C-ABI compatible.
+@repr(C)
+pub struct GymEnv {
+    pub regs_buf: [u8; 512]
+    pub mem: gb_core.GbMem
+    pub prev_score: i32
+    pub episode_steps: u32
+    pub done: u8
+    pub pad: [u8; 7]
+    pub last_reward: f32
+    pub fb: [u32; 23040]
+}
+
+/// Fresh post-boot DMG environment (no ROM mapped). gym_init_batch /
+/// gym_reset_env install the ROM's mapper and model.
+priv fn gym_empty_env() -> GymEnv {
+    let regs = gb_core.GbRegs.post_boot(gb_core.HwModel(gb_core.MODEL_DMG))
+    GymEnv {
+        regs_buf: gym_regs_encode(regs),
+        mem: gb_core.GbMem.new(),
+        prev_score: 0i32,
+        episode_steps: 0u32,
+        done: 0u8,
+        pad: [0u8; 7],
+        last_reward: 0.0f32,
+        fb: [0xFF000000u32; 23040],
+    }
+}
+
+// ============================================================================
+// GbRegs codec: 186 fields, deterministic little-endian, 270 bytes used.
+// ============================================================================
+
+priv fn gym_put_u8(mut buf: [u8; 512], off: u64, v: u8) {
+    buf[off] = v
+}
+
+priv fn gym_get_u8(buf: [u8; 512], off: u64) -> u8 {
+    buf[off]
+}
+
+priv fn gym_put_bool(mut buf: [u8; 512], off: u64, v: bool) {
+    buf[off] = if v { 1 } else { 0 }
+}
+
+priv fn gym_get_bool(buf: [u8; 512], off: u64) -> bool {
+    buf[off] != 0
+}
+
+priv fn gym_put_u16(mut buf: [u8; 512], off: u64, v: u16) {
+    buf[off] = (v & 0xFF).to_u8()
+    buf[off + 1] = (v >> 8).to_u8()
+}
+
+priv fn gym_get_u16(buf: [u8; 512], off: u64) -> u16 {
+    buf[off].to_u16() | (buf[off + 1].to_u16() << 8)
+}
+
+priv fn gym_put_u32(mut buf: [u8; 512], off: u64, v: u32) {
+    buf[off] = (v & 0xFF).to_u8()
+    buf[off + 1] = ((v >> 8) & 0xFF).to_u8()
+    buf[off + 2] = ((v >> 16) & 0xFF).to_u8()
+    buf[off + 3] = (v >> 24).to_u8()
+}
+
+priv fn gym_get_u32(buf: [u8; 512], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1].to_u32() << 8)
+        | (buf[off + 2].to_u32() << 16)
+        | (buf[off + 3].to_u32() << 24)
+}
+
+priv fn gym_put_u64(mut buf: [u8; 512], off: u64, v: u64) {
+    buf[off + 0] = (v & 0xFF).to_u8()
+    buf[off + 1] = ((v >> 8) & 0xFF).to_u8()
+    buf[off + 2] = ((v >> 16) & 0xFF).to_u8()
+    buf[off + 3] = ((v >> 24) & 0xFF).to_u8()
+    buf[off + 4] = ((v >> 32) & 0xFF).to_u8()
+    buf[off + 5] = ((v >> 40) & 0xFF).to_u8()
+    buf[off + 6] = ((v >> 48) & 0xFF).to_u8()
+    buf[off + 7] = (v >> 56).to_u8()
+}
+
+priv fn gym_get_u64(buf: [u8; 512], off: u64) -> u64 {
+    buf[off].to_u64()
+        | (buf[off + 1].to_u64() << 8)
+        | (buf[off + 2].to_u64() << 16)
+        | (buf[off + 3].to_u64() << 24)
+        | (buf[off + 4].to_u64() << 32)
+        | (buf[off + 5].to_u64() << 40)
+        | (buf[off + 6].to_u64() << 48)
+        | (buf[off + 7].to_u64() << 56)
+}
+
+priv fn gym_put_f32(mut buf: [u8; 512], off: u64, v: f32) {
+    gym_put_u32(mut buf, off, std.f32.to_bits(v))
+}
+
+priv fn gym_get_f32(buf: [u8; 512], off: u64) -> f32 {
+    std.f32.from_bits(gym_get_u32(buf, off))
+}
+
+priv fn gym_regs_encode(regs: gb_core.GbRegs) -> [u8; 512] {
+    let buf = [0u8; 512]
+    gym_put_u8(mut buf, 0, regs.cpu.a)
+    gym_put_u8(mut buf, 1, regs.cpu.f)
+    gym_put_u8(mut buf, 2, regs.cpu.b)
+    gym_put_u8(mut buf, 3, regs.cpu.c)
+    gym_put_u8(mut buf, 4, regs.cpu.d)
+    gym_put_u8(mut buf, 5, regs.cpu.e)
+    gym_put_u8(mut buf, 6, regs.cpu.h)
+    gym_put_u8(mut buf, 7, regs.cpu.l)
+    gym_put_u16(mut buf, 8, regs.cpu.sp)
+    gym_put_u16(mut buf, 10, regs.cpu.pc)
+    gym_put_bool(mut buf, 12, regs.cpu.ime)
+    gym_put_u8(mut buf, 13, regs.cpu.ei_delay)
+    gym_put_bool(mut buf, 14, regs.cpu.halted)
+    gym_put_bool(mut buf, 15, regs.cpu.halt_bug)
+    gym_put_bool(mut buf, 16, regs.cpu.stopped)
+    gym_put_bool(mut buf, 17, regs.cpu.double_speed)
+    gym_put_bool(mut buf, 18, regs.cpu.speed_switch_armed)
+    gym_put_u16(mut buf, 19, regs.cpu.speed_switch_cycles)
+    gym_put_bool(mut buf, 21, regs.cpu.mooneye_hit)
+    gym_put_bool(mut buf, 22, regs.cpu.mooneye_pass)
+    gym_put_bool(mut buf, 23, regs.cpu.mooneye_fail)
+    gym_put_u64(mut buf, 24, regs.cpu.total_m_cycles)
+    gym_put_u64(mut buf, 32, regs.cpu.total_t_cycles)
+    gym_put_u16(mut buf, 40, regs.timer.sys_counter)
+    gym_put_u8(mut buf, 42, regs.timer.tima)
+    gym_put_u8(mut buf, 43, regs.timer.tma)
+    gym_put_u8(mut buf, 44, regs.timer.tac)
+    gym_put_bool(mut buf, 45, regs.timer.prev_and_bit)
+    gym_put_bool(mut buf, 46, regs.timer.overflow_pending)
+    gym_put_bool(mut buf, 47, regs.timer.reload_cycle)
+    gym_put_u8(mut buf, 48, regs.ppu.lcdc)
+    gym_put_u8(mut buf, 49, regs.ppu.stat)
+    gym_put_u8(mut buf, 50, regs.ppu.scy)
+    gym_put_u8(mut buf, 51, regs.ppu.scx)
+    gym_put_u8(mut buf, 52, regs.ppu.ly)
+    gym_put_u8(mut buf, 53, regs.ppu.lyc)
+    gym_put_u8(mut buf, 54, regs.ppu.bgp)
+    gym_put_u8(mut buf, 55, regs.ppu.obp0)
+    gym_put_u8(mut buf, 56, regs.ppu.obp1)
+    gym_put_u8(mut buf, 57, regs.ppu.wy)
+    gym_put_u8(mut buf, 58, regs.ppu.wx)
+    gym_put_u8(mut buf, 59, regs.ppu.bcps)
+    gym_put_u8(mut buf, 60, regs.ppu.ocps)
+    gym_put_u8(mut buf, 61, regs.ppu.opri)
+    gym_put_u8(mut buf, 62, regs.ppu.mode)
+    gym_put_u16(mut buf, 63, regs.ppu.dot)
+    gym_put_u8(mut buf, 65, regs.ppu.phys_line)
+    gym_put_bool(mut buf, 66, regs.ppu.stat_irq_line)
+    gym_put_bool(mut buf, 67, regs.ppu.stat_write_glitch)
+    gym_put_u8(mut buf, 68, regs.ppu.window_ly)
+    gym_put_bool(mut buf, 69, regs.ppu.wy_triggered)
+    gym_put_bool(mut buf, 70, regs.ppu.lcd_just_enabled)
+    gym_put_bool(mut buf, 71, regs.ppu.frame_ready)
+    gym_put_u64(mut buf, 72, regs.ppu.frame_count)
+    gym_put_u16(mut buf, 80, regs.ppu.mode3_len)
+    for i in 0..10 {
+        buf[82 + i] = regs.ppu.line_sprites[i]
+    }
+    gym_put_u8(mut buf, 92, regs.ppu.line_sprite_count)
+    gym_put_bool(mut buf, 93, regs.ppu.render_enabled)
+    gym_put_u8(mut buf, 94, regs.ppu.color_mode)
+    gym_put_bool(mut buf, 95, regs.ppu.line_rendered)
+    gym_put_bool(mut buf, 96, regs.ppu.lyc_eq)
+    gym_put_bool(mut buf, 97, regs.apu.enabled)
+    gym_put_u8(mut buf, 98, regs.apu.nr50)
+    gym_put_u8(mut buf, 99, regs.apu.nr51)
+    gym_put_u8(mut buf, 100, regs.apu.frame_seq_step)
+    gym_put_bool(mut buf, 101, regs.apu.prev_div_apu_bit)
+    gym_put_bool(mut buf, 102, regs.apu.ch1_enabled)
+    gym_put_bool(mut buf, 103, regs.apu.ch1_dac)
+    gym_put_u8(mut buf, 104, regs.apu.ch1_nr10)
+    gym_put_u8(mut buf, 105, regs.apu.ch1_nr11)
+    gym_put_u8(mut buf, 106, regs.apu.ch1_nr12)
+    gym_put_u8(mut buf, 107, regs.apu.ch1_nr13)
+    gym_put_u8(mut buf, 108, regs.apu.ch1_nr14)
+    gym_put_u16(mut buf, 109, regs.apu.ch1_length)
+    gym_put_u16(mut buf, 111, regs.apu.ch1_timer)
+    gym_put_u8(mut buf, 113, regs.apu.ch1_duty_pos)
+    gym_put_u8(mut buf, 114, regs.apu.ch1_vol)
+    gym_put_u8(mut buf, 115, regs.apu.ch1_env_timer)
+    gym_put_bool(mut buf, 116, regs.apu.ch1_sweep_enabled)
+    gym_put_u8(mut buf, 117, regs.apu.ch1_sweep_timer)
+    gym_put_u16(mut buf, 118, regs.apu.ch1_sweep_shadow)
+    gym_put_bool(mut buf, 120, regs.apu.ch1_sweep_neg_used)
+    gym_put_bool(mut buf, 121, regs.apu.ch2_enabled)
+    gym_put_bool(mut buf, 122, regs.apu.ch2_dac)
+    gym_put_u8(mut buf, 123, regs.apu.ch2_nr21)
+    gym_put_u8(mut buf, 124, regs.apu.ch2_nr22)
+    gym_put_u8(mut buf, 125, regs.apu.ch2_nr23)
+    gym_put_u8(mut buf, 126, regs.apu.ch2_nr24)
+    gym_put_u16(mut buf, 127, regs.apu.ch2_length)
+    gym_put_u16(mut buf, 129, regs.apu.ch2_timer)
+    gym_put_u8(mut buf, 131, regs.apu.ch2_duty_pos)
+    gym_put_u8(mut buf, 132, regs.apu.ch2_vol)
+    gym_put_u8(mut buf, 133, regs.apu.ch2_env_timer)
+    gym_put_bool(mut buf, 134, regs.apu.ch3_enabled)
+    gym_put_bool(mut buf, 135, regs.apu.ch3_dac)
+    gym_put_u8(mut buf, 136, regs.apu.ch3_nr30)
+    gym_put_u8(mut buf, 137, regs.apu.ch3_nr31)
+    gym_put_u8(mut buf, 138, regs.apu.ch3_nr32)
+    gym_put_u8(mut buf, 139, regs.apu.ch3_nr33)
+    gym_put_u8(mut buf, 140, regs.apu.ch3_nr34)
+    gym_put_u16(mut buf, 141, regs.apu.ch3_length)
+    gym_put_u16(mut buf, 143, regs.apu.ch3_timer)
+    gym_put_u8(mut buf, 145, regs.apu.ch3_pos)
+    gym_put_u8(mut buf, 146, regs.apu.ch3_sample_buf)
+    gym_put_bool(mut buf, 147, regs.apu.ch3_just_read)
+    gym_put_u8(mut buf, 148, regs.apu.ch3_read_ticks_ago)
+    gym_put_bool(mut buf, 149, regs.apu.ch4_enabled)
+    gym_put_bool(mut buf, 150, regs.apu.ch4_dac)
+    gym_put_u8(mut buf, 151, regs.apu.ch4_nr41)
+    gym_put_u8(mut buf, 152, regs.apu.ch4_nr42)
+    gym_put_u8(mut buf, 153, regs.apu.ch4_nr43)
+    gym_put_u8(mut buf, 154, regs.apu.ch4_nr44)
+    gym_put_u16(mut buf, 155, regs.apu.ch4_length)
+    gym_put_u32(mut buf, 157, regs.apu.ch4_timer)
+    gym_put_u16(mut buf, 161, regs.apu.ch4_lfsr)
+    gym_put_u8(mut buf, 163, regs.apu.ch4_vol)
+    gym_put_u8(mut buf, 164, regs.apu.ch4_env_timer)
+    gym_put_bool(mut buf, 165, regs.apu.audio_enabled)
+    gym_put_u32(mut buf, 166, regs.apu.sample_rate)
+    gym_put_u64(mut buf, 170, regs.apu.sample_accum)
+    gym_put_f32(mut buf, 178, regs.apu.hp_cap_l)
+    gym_put_f32(mut buf, 182, regs.apu.hp_cap_r)
+    gym_put_u8(mut buf, 186, regs.apu.ch_mute_mask)
+    gym_put_f32(mut buf, 187, regs.apu.accum_l)
+    gym_put_f32(mut buf, 191, regs.apu.accum_r)
+    gym_put_u32(mut buf, 195, regs.apu.accum_ticks)
+    gym_put_u8(mut buf, 199, regs.mbc.mbc_type)
+    gym_put_bool(mut buf, 200, regs.mbc.has_ram)
+    gym_put_bool(mut buf, 201, regs.mbc.has_battery)
+    gym_put_bool(mut buf, 202, regs.mbc.has_rtc)
+    gym_put_bool(mut buf, 203, regs.mbc.has_rumble)
+    gym_put_bool(mut buf, 204, regs.mbc.is_mbc1m)
+    gym_put_u16(mut buf, 205, regs.mbc.rom_bank_count)
+    gym_put_u8(mut buf, 207, regs.mbc.ram_bank_count)
+    gym_put_bool(mut buf, 208, regs.mbc.ram_enabled)
+    gym_put_u8(mut buf, 209, regs.mbc.rom_bank_lo)
+    gym_put_u8(mut buf, 210, regs.mbc.rom_bank_hi)
+    gym_put_u8(mut buf, 211, regs.mbc.ram_bank)
+    gym_put_u8(mut buf, 212, regs.mbc.banking_mode)
+    gym_put_u16(mut buf, 213, regs.mbc.rom_bank_effective)
+    gym_put_u8(mut buf, 215, regs.mbc.rtc_reg_select)
+    gym_put_u8(mut buf, 216, regs.mbc.rtc_latch_prev)
+    gym_put_u8(mut buf, 217, regs.mbc.rtc_sec)
+    gym_put_u8(mut buf, 218, regs.mbc.rtc_min)
+    gym_put_u8(mut buf, 219, regs.mbc.rtc_hour)
+    gym_put_u8(mut buf, 220, regs.mbc.rtc_day_lo)
+    gym_put_u8(mut buf, 221, regs.mbc.rtc_day_hi)
+    gym_put_u8(mut buf, 222, regs.mbc.rtc_latched_sec)
+    gym_put_u8(mut buf, 223, regs.mbc.rtc_latched_min)
+    gym_put_u8(mut buf, 224, regs.mbc.rtc_latched_hour)
+    gym_put_u8(mut buf, 225, regs.mbc.rtc_latched_day_lo)
+    gym_put_u8(mut buf, 226, regs.mbc.rtc_latched_day_hi)
+    gym_put_u32(mut buf, 227, regs.mbc.rtc_subsec_t_cycles)
+    gym_put_bool(mut buf, 231, regs.mbc.rumble_on)
+    gym_put_bool(mut buf, 232, regs.mbc.sram_dirty)
+    gym_put_u8(mut buf, 233, regs.bus.if_reg)
+    gym_put_u8(mut buf, 234, regs.bus.ie_reg)
+    gym_put_u8(mut buf, 235, regs.bus.joyp_select)
+    gym_put_u8(mut buf, 236, regs.bus.buttons)
+    gym_put_u8(mut buf, 237, regs.bus.sb)
+    gym_put_u8(mut buf, 238, regs.bus.sc)
+    gym_put_u16(mut buf, 239, regs.bus.serial_cycles)
+    gym_put_u8(mut buf, 241, regs.bus.serial_bits_left)
+    gym_put_u8(mut buf, 242, regs.bus.vram_bank)
+    gym_put_u8(mut buf, 243, regs.bus.wram_bank)
+    gym_put_bool(mut buf, 244, regs.bus.oam_dma_active)
+    gym_put_u16(mut buf, 245, regs.bus.oam_dma_src)
+    gym_put_u8(mut buf, 247, regs.bus.oam_dma_byte)
+    gym_put_u8(mut buf, 248, regs.bus.oam_dma_delay)
+    gym_put_bool(mut buf, 249, regs.bus.oam_dma_pending)
+    gym_put_u16(mut buf, 250, regs.bus.oam_dma_pending_src)
+    gym_put_u8(mut buf, 252, regs.bus.oam_dma_pending_delay)
+    gym_put_u16(mut buf, 253, regs.bus.hdma_src)
+    gym_put_u16(mut buf, 255, regs.bus.hdma_dst)
+    gym_put_u8(mut buf, 257, regs.bus.hdma_remaining)
+    gym_put_bool(mut buf, 258, regs.bus.hdma_active)
+    gym_put_u8(mut buf, 259, regs.bus.hdma_mode)
+    gym_put_bool(mut buf, 260, regs.bus.hdma_hblank_done)
+    gym_put_u8(mut buf, 261, regs.bus.cgb_rp)
+    gym_put_u8(mut buf, 262, regs.bus.cgb_ff72)
+    gym_put_u8(mut buf, 263, regs.bus.cgb_ff73)
+    gym_put_u8(mut buf, 264, regs.bus.cgb_ff74)
+    gym_put_u8(mut buf, 265, regs.bus.cgb_ff75)
+    gym_put_u8(mut buf, 266, regs.bus.model)
+    gym_put_bool(mut buf, 267, regs.bus.blargg_sram_snoop)
+    gym_put_u16(mut buf, 268, regs.bus.serial_out_len)
+    buf
+}
+
+priv fn gym_regs_decode(buf: [u8; 512]) -> gb_core.GbRegs {
+    let cpu = gb_core.CpuState {
+        a: gym_get_u8(buf, 0),
+        f: gym_get_u8(buf, 1),
+        b: gym_get_u8(buf, 2),
+        c: gym_get_u8(buf, 3),
+        d: gym_get_u8(buf, 4),
+        e: gym_get_u8(buf, 5),
+        h: gym_get_u8(buf, 6),
+        l: gym_get_u8(buf, 7),
+        sp: gym_get_u16(buf, 8),
+        pc: gym_get_u16(buf, 10),
+        ime: gym_get_bool(buf, 12),
+        ei_delay: gym_get_u8(buf, 13),
+        halted: gym_get_bool(buf, 14),
+        halt_bug: gym_get_bool(buf, 15),
+        stopped: gym_get_bool(buf, 16),
+        double_speed: gym_get_bool(buf, 17),
+        speed_switch_armed: gym_get_bool(buf, 18),
+        speed_switch_cycles: gym_get_u16(buf, 19),
+        mooneye_hit: gym_get_bool(buf, 21),
+        mooneye_pass: gym_get_bool(buf, 22),
+        mooneye_fail: gym_get_bool(buf, 23),
+        total_m_cycles: gym_get_u64(buf, 24),
+        total_t_cycles: gym_get_u64(buf, 32),
+    }
+    let timer = gb_core.TimerState {
+        sys_counter: gym_get_u16(buf, 40),
+        tima: gym_get_u8(buf, 42),
+        tma: gym_get_u8(buf, 43),
+        tac: gym_get_u8(buf, 44),
+        prev_and_bit: gym_get_bool(buf, 45),
+        overflow_pending: gym_get_bool(buf, 46),
+        reload_cycle: gym_get_bool(buf, 47),
+    }
+    let ppu = gb_core.PpuState {
+        lcdc: gym_get_u8(buf, 48),
+        stat: gym_get_u8(buf, 49),
+        scy: gym_get_u8(buf, 50),
+        scx: gym_get_u8(buf, 51),
+        ly: gb_core.Scanline(gym_get_u8(buf, 52)),
+        lyc: gym_get_u8(buf, 53),
+        bgp: gym_get_u8(buf, 54),
+        obp0: gym_get_u8(buf, 55),
+        obp1: gym_get_u8(buf, 56),
+        wy: gym_get_u8(buf, 57),
+        wx: gym_get_u8(buf, 58),
+        bcps: gym_get_u8(buf, 59),
+        ocps: gym_get_u8(buf, 60),
+        opri: gym_get_u8(buf, 61),
+        mode: gb_core.PpuMode(gym_get_u8(buf, 62)),
+        dot: gym_get_u16(buf, 63),
+        phys_line: gb_core.Scanline(gym_get_u8(buf, 65)),
+        stat_irq_line: gym_get_bool(buf, 66),
+        stat_write_glitch: gym_get_bool(buf, 67),
+        window_ly: gym_get_u8(buf, 68),
+        wy_triggered: gym_get_bool(buf, 69),
+        lcd_just_enabled: gym_get_bool(buf, 70),
+        frame_ready: gym_get_bool(buf, 71),
+        frame_count: gym_get_u64(buf, 72),
+        mode3_len: gym_get_u16(buf, 80),
+        line_sprites: [buf[82], buf[83], buf[84], buf[85], buf[86], buf[87], buf[88], buf[89], buf[90], buf[91]],
+        line_sprite_count: gb_core.SpriteCount(gym_get_u8(buf, 92)),
+        render_enabled: gym_get_bool(buf, 93),
+        color_mode: gb_core.ColorMode(gym_get_u8(buf, 94)),
+        line_rendered: gym_get_bool(buf, 95),
+        lyc_eq: gym_get_bool(buf, 96),
+    }
+    let apu = gb_core.ApuState {
+        enabled: gym_get_bool(buf, 97),
+        nr50: gym_get_u8(buf, 98),
+        nr51: gym_get_u8(buf, 99),
+        frame_seq_step: gb_core.ApuStep(gym_get_u8(buf, 100)),
+        prev_div_apu_bit: gym_get_bool(buf, 101),
+        ch1_enabled: gym_get_bool(buf, 102),
+        ch1_dac: gym_get_bool(buf, 103),
+        ch1_nr10: gym_get_u8(buf, 104),
+        ch1_nr11: gym_get_u8(buf, 105),
+        ch1_nr12: gym_get_u8(buf, 106),
+        ch1_nr13: gym_get_u8(buf, 107),
+        ch1_nr14: gym_get_u8(buf, 108),
+        ch1_length: gym_get_u16(buf, 109),
+        ch1_timer: gym_get_u16(buf, 111),
+        ch1_duty_pos: gym_get_u8(buf, 113),
+        ch1_vol: gym_get_u8(buf, 114),
+        ch1_env_timer: gym_get_u8(buf, 115),
+        ch1_sweep_enabled: gym_get_bool(buf, 116),
+        ch1_sweep_timer: gym_get_u8(buf, 117),
+        ch1_sweep_shadow: gym_get_u16(buf, 118),
+        ch1_sweep_neg_used: gym_get_bool(buf, 120),
+        ch2_enabled: gym_get_bool(buf, 121),
+        ch2_dac: gym_get_bool(buf, 122),
+        ch2_nr21: gym_get_u8(buf, 123),
+        ch2_nr22: gym_get_u8(buf, 124),
+        ch2_nr23: gym_get_u8(buf, 125),
+        ch2_nr24: gym_get_u8(buf, 126),
+        ch2_length: gym_get_u16(buf, 127),
+        ch2_timer: gym_get_u16(buf, 129),
+        ch2_duty_pos: gym_get_u8(buf, 131),
+        ch2_vol: gym_get_u8(buf, 132),
+        ch2_env_timer: gym_get_u8(buf, 133),
+        ch3_enabled: gym_get_bool(buf, 134),
+        ch3_dac: gym_get_bool(buf, 135),
+        ch3_nr30: gym_get_u8(buf, 136),
+        ch3_nr31: gym_get_u8(buf, 137),
+        ch3_nr32: gym_get_u8(buf, 138),
+        ch3_nr33: gym_get_u8(buf, 139),
+        ch3_nr34: gym_get_u8(buf, 140),
+        ch3_length: gym_get_u16(buf, 141),
+        ch3_timer: gym_get_u16(buf, 143),
+        ch3_pos: gym_get_u8(buf, 145),
+        ch3_sample_buf: gym_get_u8(buf, 146),
+        ch3_just_read: gym_get_bool(buf, 147),
+        ch3_read_ticks_ago: gym_get_u8(buf, 148),
+        ch4_enabled: gym_get_bool(buf, 149),
+        ch4_dac: gym_get_bool(buf, 150),
+        ch4_nr41: gym_get_u8(buf, 151),
+        ch4_nr42: gym_get_u8(buf, 152),
+        ch4_nr43: gym_get_u8(buf, 153),
+        ch4_nr44: gym_get_u8(buf, 154),
+        ch4_length: gym_get_u16(buf, 155),
+        ch4_timer: gym_get_u32(buf, 157),
+        ch4_lfsr: gym_get_u16(buf, 161),
+        ch4_vol: gym_get_u8(buf, 163),
+        ch4_env_timer: gym_get_u8(buf, 164),
+        audio_enabled: gym_get_bool(buf, 165),
+        sample_rate: gym_get_u32(buf, 166),
+        sample_accum: gym_get_u64(buf, 170),
+        hp_cap_l: gym_get_f32(buf, 178),
+        hp_cap_r: gym_get_f32(buf, 182),
+        ch_mute_mask: gym_get_u8(buf, 186),
+        accum_l: gym_get_f32(buf, 187),
+        accum_r: gym_get_f32(buf, 191),
+        accum_ticks: gym_get_u32(buf, 195),
+    }
+    let mbc = gb_core.MbcState {
+        mbc_type: gym_get_u8(buf, 199),
+        has_ram: gym_get_bool(buf, 200),
+        has_battery: gym_get_bool(buf, 201),
+        has_rtc: gym_get_bool(buf, 202),
+        has_rumble: gym_get_bool(buf, 203),
+        is_mbc1m: gym_get_bool(buf, 204),
+        rom_bank_count: gym_get_u16(buf, 205),
+        ram_bank_count: gym_get_u8(buf, 207),
+        ram_enabled: gym_get_bool(buf, 208),
+        rom_bank_lo: gym_get_u8(buf, 209),
+        rom_bank_hi: gym_get_u8(buf, 210),
+        ram_bank: gb_core.RamBank4(gym_get_u8(buf, 211)),
+        banking_mode: gym_get_u8(buf, 212),
+        rom_bank_effective: gb_core.RomBank9(gym_get_u16(buf, 213)),
+        rtc_reg_select: gym_get_u8(buf, 215),
+        rtc_latch_prev: gym_get_u8(buf, 216),
+        rtc_sec: gym_get_u8(buf, 217),
+        rtc_min: gym_get_u8(buf, 218),
+        rtc_hour: gym_get_u8(buf, 219),
+        rtc_day_lo: gym_get_u8(buf, 220),
+        rtc_day_hi: gym_get_u8(buf, 221),
+        rtc_latched_sec: gym_get_u8(buf, 222),
+        rtc_latched_min: gym_get_u8(buf, 223),
+        rtc_latched_hour: gym_get_u8(buf, 224),
+        rtc_latched_day_lo: gym_get_u8(buf, 225),
+        rtc_latched_day_hi: gym_get_u8(buf, 226),
+        rtc_subsec_t_cycles: gym_get_u32(buf, 227),
+        rumble_on: gym_get_bool(buf, 231),
+        sram_dirty: gym_get_bool(buf, 232),
+    }
+    let bus = gb_core.BusState {
+        if_reg: gym_get_u8(buf, 233),
+        ie_reg: gym_get_u8(buf, 234),
+        joyp_select: gym_get_u8(buf, 235),
+        buttons: gym_get_u8(buf, 236),
+        sb: gym_get_u8(buf, 237),
+        sc: gym_get_u8(buf, 238),
+        serial_cycles: gym_get_u16(buf, 239),
+        serial_bits_left: gym_get_u8(buf, 241),
+        vram_bank: gb_core.VramBank(gym_get_u8(buf, 242)),
+        wram_bank: gb_core.WramBank(gym_get_u8(buf, 243)),
+        oam_dma_active: gym_get_bool(buf, 244),
+        oam_dma_src: gym_get_u16(buf, 245),
+        oam_dma_byte: gym_get_u8(buf, 247),
+        oam_dma_delay: gym_get_u8(buf, 248),
+        oam_dma_pending: gym_get_bool(buf, 249),
+        oam_dma_pending_src: gym_get_u16(buf, 250),
+        oam_dma_pending_delay: gym_get_u8(buf, 252),
+        hdma_src: gym_get_u16(buf, 253),
+        hdma_dst: gym_get_u16(buf, 255),
+        hdma_remaining: gym_get_u8(buf, 257),
+        hdma_active: gym_get_bool(buf, 258),
+        hdma_mode: gym_get_u8(buf, 259),
+        hdma_hblank_done: gym_get_bool(buf, 260),
+        cgb_rp: gym_get_u8(buf, 261),
+        cgb_ff72: gym_get_u8(buf, 262),
+        cgb_ff73: gym_get_u8(buf, 263),
+        cgb_ff74: gym_get_u8(buf, 264),
+        cgb_ff75: gym_get_u8(buf, 265),
+        model: gb_core.HwModel(gym_get_u8(buf, 266)),
+        blargg_sram_snoop: gym_get_bool(buf, 267),
+        serial_out_len: gym_get_u16(buf, 268),
+    }
+    gb_core.GbRegs {
+        cpu: cpu,
+        timer: timer,
+        ppu: ppu,
+        apu: apu,
+        mbc: mbc,
+        bus: bus,
+    }
+}
+
+// ============================================================================
+// Introspection ABI
+// ============================================================================
+
+@export("gym_abi_version")
+pub fn gym_abi_version() -> u32 {
+    1u32
+}
+
+@export("gym_env_size")
+pub fn gym_env_size() -> u64 {
+    std.mem.size_of<GymEnv>()
+}
+
+@export("gym_wram_offset")
+pub fn gym_wram_offset() -> u64 {
+    GYM_WRAM_OFFSET
+}
+
+// ============================================================================
+// Lifecycle: init / reset
+// ============================================================================
+
+priv fn gym_resolve_model(rom: [u8], model_override: u8) -> gb_core.HwModel {
+    if model_override == 1u8 {
+        return gb_core.HwModel(gb_core.MODEL_DMG)
+    }
+    if model_override == 2u8 {
+        return gb_core.HwModel(gb_core.MODEL_CGB)
+    }
+    if model_override == 3u8 {
+        return gb_core.HwModel(gb_core.MODEL_CGB_DMG)
+    }
+    gb_core.mbc_detect_model(rom)
+}
+
+priv fn gym_env_reset(mut env: GymEnv, rom: [u8], model: gb_core.HwModel) {
+    let gb = gb_core.emu_new_with_model(rom, model)
+    env.regs_buf = gym_regs_encode(gb.regs)
+    env.mem.wram = gb.mem.wram
+    env.mem.vram = gb.mem.vram
+    env.mem.sram = gb.mem.sram
+    env.mem.oam = gb.mem.oam
+    env.mem.hram = gb.mem.hram
+    env.mem.bg_pal = gb.mem.bg_pal
+    env.mem.obj_pal = gb.mem.obj_pal
+    env.mem.wave_ram = gb.mem.wave_ram
+    env.mem.serial_buf = gb.mem.serial_buf
+    env.prev_score = 0i32
+    env.episode_steps = 0u32
+    env.done = 0u8
+    env.pad = [0u8; 7]
+    env.last_reward = 0.0f32
+    env.fb = [0xFF000000u32; 23040]
+}
+
+pub fn gym_init_batch(mut envs: [GymEnv], rom: [u8], model_override: u8) -> i32 {
+    if envs.len() == 0u64 {
+        return GYM_ERR_ARG
+    }
+    if model_override > 3u8 {
+        return GYM_ERR_MODE
+    }
+    if rom.len() < GYM_MIN_ROM_LEN {
+        return GYM_ERR_ROM
+    }
+    let model = gym_resolve_model(rom, model_override)
+    let i: u64 = 0
+    while i < envs.len() {
+        gym_env_reset(mut envs[i], rom, model)
+        i = i + 1u64
+    }
+    0
+}
+
+pub fn gym_reset_env(mut envs: [GymEnv], idx: u64, rom: [u8], model_override: u8) -> i32 {
+    if idx >= envs.len() {
+        return GYM_ERR_INDEX
+    }
+    if model_override > 3u8 {
+        return GYM_ERR_MODE
+    }
+    if rom.len() < GYM_MIN_ROM_LEN {
+        return GYM_ERR_ROM
+    }
+    let model = gym_resolve_model(rom, model_override)
+    gym_env_reset(mut envs[idx], rom, model)
+    0
+}
+
+// ============================================================================
+// Rewards
+//
+// mode 0: none (0.0)
+// mode 1: Kit's Way Home shaping from direct pre-step vs post-step WRAM deltas
+// mode 2: general novelty (FNV-1a state fingerprint vs prev_score)
+// ============================================================================
+
+@overflow(wrap)
+priv fn gym_kits_delta(mut env: GymEnv, pre_act: u8, pre_room: u8, pre_wood: u8, pre_hearts: u8, pre_won: u8, pre_lost: u8, pre_den: u8) -> f32 {
+    let post_act: u8 = env.mem.wram[KITS_OFF_CUR_ACT]
+    let post_room: u8 = env.mem.wram[KITS_OFF_ROOM]
+    let post_wood: u8 = env.mem.wram[KITS_OFF_WOOD]
+    let post_hearts: u8 = env.mem.wram[KITS_OFF_HEARTS]
+    let post_won: u8 = env.mem.wram[KITS_OFF_WON]
+    let post_lost: u8 = env.mem.wram[KITS_OFF_LOST]
+    let post_den: u8 = env.mem.wram[KITS_OFF_DEN_HP]
+
+    let r: f32 = 0.0f32
+    if post_hearts < pre_hearts {
+        r = r - (pre_hearts - post_hearts).to_f32() * 0.5f32
+    } else if post_hearts > pre_hearts {
+        r = r + (post_hearts - pre_hearts).to_f32() * 0.25f32
+    }
+    let dead: bool = pre_hearts > 0u8 && post_hearts == 0u8
+    if dead {
+        r = r - 1.0f32
+    }
+    if post_act > pre_act && post_act != 255u8 {
+        r = r + 2.0f32
+    }
+    if post_room > pre_room {
+        r = r + 0.5f32
+    }
+    let dw: i32 = post_wood.to_i32() - pre_wood.to_i32()
+    r = r + dw.to_f32() * 0.1f32
+    if post_den < pre_den {
+        r = r - (pre_den - post_den).to_f32() * 0.2f32
+    }
+    if pre_won == 0u8 && post_won != 0u8 {
+        r = r + 5.0f32
+    }
+    if pre_lost == 0u8 && post_lost != 0u8 {
+        r = r - 2.0f32
+    }
+    if post_won != 0u8 || post_lost != 0u8 || dead {
+        env.done = 1u8
+    }
+    let won_bit: u32 = if post_won != 0u8 { 1u32 } else { 0u32 }
+    let lost_bit: u32 = if post_lost != 0u8 { 1u32 } else { 0u32 }
+    let packed: u32 = 0x40000000u32
+        | (post_act.to_u32() & 0xFFu32)
+        | ((post_room.to_u32() & 0xFFu32) << 8u32)
+        | ((post_wood.to_u32() & 0x7Fu32) << 16u32)
+        | ((post_hearts.to_u32() & 0x03u32) << 23u32)
+        | (won_bit << 25u32)
+        | (lost_bit << 26u32)
+    env.prev_score = packed.to_i32()
+    r
+}
+
+const NOVELTY_FNV_OFFSET: u32 = 2166136261u32
+const NOVELTY_FNV_PRIME: u32 = 16777619u32
+const NOVELTY_HASH_MASK: u32 = 0x7FFFFFFFu32
+
+/// General deterministic state fingerprint: bank-0 game variables, sampled
+/// heads of WRAM banks 1..7 and strided WRAM. Independent of rendering.
+@overflow(wrap)
+priv fn gym_novelty_hash(env: GymEnv) -> u32 {
+    let h: u32 = NOVELTY_FNV_OFFSET
+    let i: u64 = 0
+    while i < 0x1000u64 {
+        h = (h ^ env.mem.wram[i].to_u32()) * NOVELTY_FNV_PRIME
+        i = i + 1u64
+    }
+    let b: u64 = 1
+    while b < 8u64 {
+        let j: u64 = 0
+        while j < 64u64 {
+            h = (h ^ env.mem.wram[b * 0x1000u64 + j].to_u32()) * NOVELTY_FNV_PRIME
+            j = j + 1u64
+        }
+        b = b + 1u64
+    }
+    let k: u64 = 0
+    while k < 256u64 {
+        h = (h ^ env.mem.wram[k * 127u64].to_u32()) * NOVELTY_FNV_PRIME
+        k = k + 1u64
+    }
+    h = h & NOVELTY_HASH_MASK
+    if h == 0u32 {
+        h = 1u32
+    }
+    h
+}
+
+/// Reward 1.0 when the state fingerprint changed since the previous step.
+priv fn gym_novelty_reward(mut env: GymEnv) -> f32 {
+    let h: u32 = gym_novelty_hash(env)
+    let p: u32 = env.prev_score.to_u32()
+    env.prev_score = h.to_i32()
+    if h != p {
+        return 1.0f32
+    }
+    0.0f32
+}
+
+// ============================================================================
+// Stepping
+// ============================================================================
+
+/// Advance one env by `frames` frames with `action` held on every frame.
+/// Rendering is skipped except on the final frame when `render_last != 0`.
+@overflow(wrap)
+priv fn gym_step_env(mut env: GymEnv, rom: [u8], action: u8, frames: u32, render_last: u8, reward_mode: u8) {
+    let pre_act: u8 = env.mem.wram[KITS_OFF_CUR_ACT]
+    let pre_room: u8 = env.mem.wram[KITS_OFF_ROOM]
+    let pre_wood: u8 = env.mem.wram[KITS_OFF_WOOD]
+    let pre_hearts: u8 = env.mem.wram[KITS_OFF_HEARTS]
+    let pre_won: u8 = env.mem.wram[KITS_OFF_WON]
+    let pre_lost: u8 = env.mem.wram[KITS_OFF_LOST]
+    let pre_den: u8 = env.mem.wram[KITS_OFF_DEN_HP]
+
+    let regs = gym_regs_decode(env.regs_buf)
+    let mem = gb_core.GbMem {
+        wram: env.mem.wram,
+        vram: env.mem.vram,
+        sram: env.mem.sram,
+        oam: env.mem.oam,
+        hram: env.mem.hram,
+        bg_pal: env.mem.bg_pal,
+        obj_pal: env.mem.obj_pal,
+        wave_ram: env.mem.wave_ram,
+        serial_buf: env.mem.serial_buf,
+    }
+    let gb = gb_core.Gb { regs: regs, mem: mem }
+    gb_core.bus_set_buttons(mut gb.regs.bus, action)
+    let fb_sink = gb_core.FrameSink.new()
+    let audio_sink = gb_core.AudioSink.new()
+    let total: u64 = frames.to_u64()
+    let i: u64 = 0
+    while i < total {
+        let last: bool = (i + 1u64) == total
+        let render: bool = last && render_last != 0u8
+        let _ = gb_core.emu_step_frame_headless(mut gb, rom, render, mut fb_sink, mut audio_sink)
+        i = i + 1u64
+    }
+
+    env.regs_buf = gym_regs_encode(gb.regs)
+    env.mem.wram = gb.mem.wram
+    env.mem.vram = gb.mem.vram
+    if gb.regs.mbc.has_ram || gb.regs.bus.blargg_sram_snoop {
+        env.mem.sram = gb.mem.sram
+    }
+    env.mem.oam = gb.mem.oam
+    env.mem.hram = gb.mem.hram
+    env.mem.bg_pal = gb.mem.bg_pal
+    env.mem.obj_pal = gb.mem.obj_pal
+    env.mem.wave_ram = gb.mem.wave_ram
+    env.mem.serial_buf = gb.mem.serial_buf
+    if render_last != 0u8 {
+        env.fb = fb_sink.pixels
+    }
+    if env.episode_steps < 0xFFFFFFFFu32 {
+        env.episode_steps = env.episode_steps + 1u32
+    }
+
+    let r: f32 = 0.0f32
+    if reward_mode == 1u8 {
+        r = gym_kits_delta(mut env, pre_act, pre_room, pre_wood, pre_hearts, pre_won, pre_lost, pre_den)
+    } else if reward_mode == 2u8 {
+        r = gym_novelty_reward(mut env)
+    }
+    env.last_reward = r
+}
+
+priv fn gym_step_validate(envs_len: u64, rom: [u8], actions_len: u64, frames_per_step: u32, render_last: u8, obs_fb_len: u64, rewards_len: u64, dones_len: u64, reward_mode: u8) -> i32 {
+    if envs_len == 0u64 {
+        return GYM_ERR_ARG
+    }
+    if rom.len() < GYM_MIN_ROM_LEN {
+        return GYM_ERR_ROM
+    }
+    if actions_len != envs_len {
+        return GYM_ERR_ARG
+    }
+    if frames_per_step == 0u32 {
+        return GYM_ERR_ARG
+    }
+    if reward_mode > 2u8 {
+        return GYM_ERR_MODE
+    }
+    if render_last != 0u8 && (obs_fb_len / GYM_FB_LEN) < envs_len {
+        return GYM_ERR_BUFFER
+    }
+    if rewards_len < envs_len || dones_len < envs_len {
+        return GYM_ERR_BUFFER
+    }
+    0
+}
+
+/// Parallel stepping: one env per chunk, held button mask per lane.
+@overflow(wrap)
+priv fn gym_step_par(mut envs: [GymEnv], rom: [u8], actions: [u8], frames_per_step: u32, render_last: u8, reward_mode: u8) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut envs, 1u64, { ci, mut chunk => {
+        for env in mut chunk {
+            if env.done != 0u8 {
+                env.last_reward = 0.0f32
+            } else {
+                gym_step_env(mut env, rom, actions[ci], frames_per_step, render_last, reward_mode)
+            }
+        }
+    }})
+}
+
+@overflow(wrap)
+priv fn gym_step_outputs(mut envs: [GymEnv], render_last: u8, mut obs_fb: [u32], mut rewards: [f32], mut dones: [u8]) {
+    let k: u64 = 0
+    while k < envs.len() {
+        rewards[k] = envs[k].last_reward
+        dones[k] = envs[k].done
+        if render_last != 0u8 {
+            let base: u64 = k * GYM_FB_LEN
+            let j: u64 = 0
+            while j < GYM_FB_LEN {
+                obs_fb[base + j] = envs[k].fb[j]
+                j = j + 1u64
+            }
+        }
+        k = k + 1u64
+    }
+}
+
+/// Parallel entry for Blood callers holding `std.tasks.Tasks` (e.g. bench_main
+/// inside `provide { std.tasks.PoolTasks }`).
+pub fn gym_step_batch(mut envs: [GymEnv], rom: [u8], actions: [u8], frames_per_step: u32, render_last: u8, mut obs_fb: [u32], mut rewards: [f32], mut dones: [u8], reward_mode: u8) -> i32 needs { std.tasks.Tasks } {
+    let rc: i32 = gym_step_validate(envs.len(), rom, actions.len(), frames_per_step, render_last, obs_fb.len(), rewards.len(), dones.len(), reward_mode)
+    if rc != 0 {
+        return rc
+    }
+    gym_step_par(mut envs, rom, actions, frames_per_step, render_last, reward_mode)
+    gym_step_outputs(mut envs, render_last, mut obs_fb, mut rewards, mut dones)
+    0
+}
+
+// ============================================================================
+// Snapshots
+// ============================================================================
+
+priv fn gym_copy_env(src: [GymEnv], si: u64, mut dst: [GymEnv], di: u64) {
+    dst[di].regs_buf = src[si].regs_buf
+    dst[di].mem.wram = src[si].mem.wram
+    dst[di].mem.vram = src[si].mem.vram
+    dst[di].mem.sram = src[si].mem.sram
+    dst[di].mem.oam = src[si].mem.oam
+    dst[di].mem.hram = src[si].mem.hram
+    dst[di].mem.bg_pal = src[si].mem.bg_pal
+    dst[di].mem.obj_pal = src[si].mem.obj_pal
+    dst[di].mem.wave_ram = src[si].mem.wave_ram
+    dst[di].mem.serial_buf = src[si].mem.serial_buf
+    dst[di].prev_score = src[si].prev_score
+    dst[di].episode_steps = src[si].episode_steps
+    dst[di].done = src[si].done
+    dst[di].pad = src[si].pad
+    dst[di].last_reward = src[si].last_reward
+    dst[di].fb = src[si].fb
+}
+
+pub fn gym_snapshot_save(envs: [GymEnv], idx: u64, mut slots: [GymEnv], slot: u64) -> i32 {
+    if idx >= envs.len() {
+        return GYM_ERR_INDEX
+    }
+    if slots.len() == 0u64 || slot >= slots.len() {
+        return GYM_ERR_SLOT
+    }
+    gym_copy_env(envs, idx, mut slots, slot)
+    0
+}
+
+pub fn gym_snapshot_load(mut envs: [GymEnv], idx: u64, slots: [GymEnv], slot: u64) -> i32 {
+    if idx >= envs.len() {
+        return GYM_ERR_INDEX
+    }
+    if slots.len() == 0u64 || slot >= slots.len() {
+        return GYM_ERR_SLOT
+    }
+    gym_copy_env(slots, slot, mut envs, idx)
+    0
+}
+
+// ============================================================================
+// RAM observation
+// ============================================================================
+
+pub fn gym_observe_ram(envs: [GymEnv], idx: u64, addr: u16, mut out: [u8]) -> i32 {
+    if idx >= envs.len() {
+        return GYM_ERR_INDEX
+    }
+    let n: u64 = out.len()
+    if n == 0u64 {
+        return GYM_ERR_ARG
+    }
+    if n > 0x10000u64 {
+        return GYM_ERR_ADDR
+    }
+    let start: u64 = addr.to_u64()
+    let end: u64 = start + n
+    let in_wram: bool = start >= 0xC000u64 && end <= 0xE000u64
+    let in_hram: bool = start >= 0xFF80u64 && end <= 0xFFFFu64
+    if !in_wram && !in_hram {
+        return GYM_ERR_ADDR
+    }
+    if in_wram {
+        let model: u8 = envs[idx].regs_buf[GYM_REG_MODEL_OFF]
+        let raw_bank: u8 = envs[idx].regs_buf[GYM_REG_WRAM_BANK_OFF]
+        let masked: u8 = raw_bank & 7u8
+        let high_base: u64 = if model == gb_core.MODEL_CGB && masked != 0u8 {
+            masked.to_u64() * 0x1000u64
+        } else {
+            0x1000u64
+        }
+        let i: u64 = 0
+        while i < n {
+            let a: u64 = start + i
+            if a < 0xD000u64 {
+                out[i] = envs[idx].mem.wram[a - 0xC000u64]
+            } else {
+                out[i] = envs[idx].mem.wram[high_base + (a - 0xD000u64)]
+            }
+            i = i + 1u64
+        }
+        return 0
+    }
+    let j: u64 = 0
+    while j < n {
+        out[j] = envs[idx].mem.hram[start + j - 0xFF80u64]
+        j = j + 1u64
+    }
+    0
+}
+
+// ============================================================================
+// C ABI roots. Blood callers (tests, bench) use the plain functions above;
+// exported symbols carry the contract names.
+// ============================================================================
+
+@export("gym_init_batch")
+pub fn gym_init_batch_ffi(mut envs: [GymEnv], rom: [u8], model_override: u8) -> i32 {
+    gym_init_batch(mut envs, rom, model_override)
+}
+
+@export("gym_reset_env")
+pub fn gym_reset_env_ffi(mut envs: [GymEnv], idx: u64, rom: [u8], model_override: u8) -> i32 {
+    gym_reset_env(mut envs, idx, rom, model_override)
+}
+
+@export("gym_step_batch")
+pub fn gym_step_batch_ffi(mut envs: [GymEnv], rom: [u8], actions: [u8], frames_per_step: u32, render_last: u8, mut obs_fb: [u32], mut rewards: [f32], mut dones: [u8], reward_mode: u8) -> i32 {
+    provide { std.tasks.PoolTasks } {
+        gym_step_batch(mut envs, rom, actions, frames_per_step, render_last, mut obs_fb, mut rewards, mut dones, reward_mode)
+    }
+}
+
+@export("gym_snapshot_save")
+pub fn gym_snapshot_save_ffi(envs: [GymEnv], idx: u64, mut slots: [GymEnv], slot: u64) -> i32 {
+    gym_snapshot_save(envs, idx, mut slots, slot)
+}
+
+@export("gym_snapshot_load")
+pub fn gym_snapshot_load_ffi(mut envs: [GymEnv], idx: u64, slots: [GymEnv], slot: u64) -> i32 {
+    gym_snapshot_load(mut envs, idx, slots, slot)
+}
+
+@export("gym_observe_ram")
+pub fn gym_observe_ram_ffi(envs: [GymEnv], idx: u64, addr: u16, mut out: [u8]) -> i32 {
+    gym_observe_ram(envs, idx, addr, mut out)
+}
