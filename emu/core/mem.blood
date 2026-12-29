@@ -298,7 +298,7 @@ pub fn CpuState.post_boot(model: HwModel) -> CpuState {
 }
 
 pub fn TimerState.post_boot(model: HwModel) -> TimerState {
-    let div_init: u16 = if model == MODEL_DMG { 0xABCC } else { 0x267C }
+    let div_init: u16 = if model == MODEL_DMG { 0xABC8 } else { 0x267C }
     TimerState {
         sys_counter: div_init,
         tima: 0,
@@ -453,19 +453,23 @@ pub fn MbcState.empty() -> MbcState {
 }
 
 pub fn BusState.post_boot(model: HwModel) -> BusState {
+    let joyp_init: u8 = if model == MODEL_DMG { 0x00 } else { 0x30 }
+    let sc_init: u8 = if model == MODEL_DMG { 0x7E } else { 0x7F }
+    let serial_init: u16 = if model == MODEL_DMG { 115 } else { 0 }
+    let oam_dma_src_init: u16 = if model == MODEL_DMG { 0xFF00 } else { 0 }
     BusState {
         if_reg: 0xE1,
         ie_reg: 0x00,
-        joyp_select: 0x30,
+        joyp_select: joyp_init,
         buttons: 0x00,
         sb: 0x00,
-        sc: if model == MODEL_DMG { 0x7E } else { 0x7F },
-        serial_cycles: 0,
+        sc: sc_init,
+        serial_cycles: serial_init,
         serial_bits_left: 0,
         vram_bank: VramBank(0),
         wram_bank: WramBank(1),
         oam_dma_active: false,
-        oam_dma_src: 0,
+        oam_dma_src: oam_dma_src_init,
         oam_dma_byte: 0,
         oam_dma_delay: 0,
         oam_dma_pending: false,

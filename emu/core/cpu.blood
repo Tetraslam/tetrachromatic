@@ -226,6 +226,8 @@ priv fn cpu_low(mut gb: Gb, rom: [u8], op: u8, mut fb: FrameSink, mut audio: Aud
             let value = gb.regs.cpu.a
             bus_write(mut gb, rom, addr, value, mut fb, mut audio)
         } else {
+            // HL+/- increments in the same M-cycle as the read: combined IDU+read.
+            if rp >= 2 { bus_oam_corrupt(mut gb, addr, 2) }
             let value = bus_read(mut gb, rom, addr, mut fb, mut audio)
             gb.regs.cpu.a = value
         }
@@ -238,6 +240,8 @@ priv fn cpu_low(mut gb: Gb, rom: [u8], op: u8, mut fb: FrameSink, mut audio: Aud
     if (op & 0xCF) == 0x03 || (op & 0xCF) == 0x0B {
         let rp = (op >> 4) & 3
         let value = cpu_pair(gb.regs.cpu, rp)
+        // INC/DEC rr drives the old pair on the IDU address bus before the tick.
+        bus_oam_corrupt(mut gb, value, 0)
         bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
         if (op & 0x08) == 0 {
             cpu_set_pair(mut gb.regs.cpu, rp, value + 1)
@@ -467,6 +471,9 @@ priv fn cpu_sp_offset(mut cpu: CpuState, offset: u8) -> u16 {
 
 @overflow(wrap)
 priv fn cpu_push(mut gb: Gb, rom: [u8], value: u16, mut fb: FrameSink, mut audio: AudioSink) {
+    // The internal decrement cycle drives the pre-decrement SP as an IDU write.
+    let old_sp = gb.regs.cpu.sp
+    bus_oam_corrupt(mut gb, old_sp, 0)
     bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
     let high = gb.regs.cpu.sp - 1
     gb.regs.cpu.sp = high
@@ -478,6 +485,8 @@ priv fn cpu_push(mut gb: Gb, rom: [u8], value: u16, mut fb: FrameSink, mut audio
 @overflow(wrap)
 priv fn cpu_pop(mut gb: Gb, rom: [u8], mut fb: FrameSink, mut audio: AudioSink) -> u16 {
     let sp = gb.regs.cpu.sp
+    // SP increments alongside the low-byte read: combined IDU+read before the tick.
+    bus_oam_corrupt(mut gb, sp, 2)
     let lo = bus_read(mut gb, rom, sp, mut fb, mut audio)
     gb.regs.cpu.sp = sp + 1
     let hi = bus_read(mut gb, rom, sp + 1, mut fb, mut audio)

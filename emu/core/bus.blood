@@ -82,13 +82,21 @@ priv fn bus_serial_shift_bit(mut bus: BusState) {
 
 // Advances internal-clock serial transfer by 1 CPU M-cycle.
 // Normal clock: 128 M-cycles/bit (1024 M-cycles/byte); CGB fast clock (SC.1=1): 4 M-cycles/bit (32 M-cycles/byte).
+// On DMG the internal clock counter is free-running: it advances every M-cycle even while idle,
+// SC writes do not reset its phase, and a bit shifts only when the counter wraps to 0.
+@overflow(wrap)
 priv fn bus_tick_serial(mut bus: BusState) {
-    if bus.serial_bits_left == 0 { return }
-    if (bus.sc & 0x81) != 0x81 { return }
-    let threshold: u16 = if bus.model == MODEL_CGB && (bus.sc & 0x02) != 0 { 4 } else { 128 }
-    bus.serial_cycles = bus.serial_cycles + 1
-    if bus.serial_cycles < threshold { return }
-    bus.serial_cycles = 0
+    if bus.model == MODEL_DMG {
+        bus.serial_cycles = (bus.serial_cycles + 1) % 128u16
+        if bus.serial_cycles != 0 { return }
+    }
+    if bus.serial_bits_left == 0 || (bus.sc & 0x81) != 0x81 { return }
+    if bus.model != MODEL_DMG {
+        let threshold: u16 = if bus.model == MODEL_CGB && (bus.sc & 0x02) != 0 { 4 } else { 128 }
+        bus.serial_cycles = bus.serial_cycles + 1
+        if bus.serial_cycles < threshold { return }
+        bus.serial_cycles = 0
+    }
     bus_serial_shift_bit(mut bus)
     bus.serial_bits_left = bus.serial_bits_left - 1
     if bus.serial_bits_left == 0 {
@@ -106,15 +114,14 @@ priv fn bus_serial_sc_write(mut bus: BusState, mut mem: GbMem, val: u8) {
     } else {
         bus.sc = (val & 0x81) | 0x7E
     }
+    if bus.model != MODEL_DMG { bus.serial_cycles = 0 }
     if (val & 0x81) == 0x81 {
         bus.serial_bits_left = 8
-        bus.serial_cycles = 0
         if bus.serial_out_len.to_u64() < SERIAL_BUF_SIZE {
             mem.serial_buf[bus.serial_out_len.to_u64()] = bus.sb
         }
     } else {
         bus.serial_bits_left = 0
-        bus.serial_cycles = 0
     }
 }
 
@@ -298,7 +305,7 @@ priv fn bus_hwio_read(gb: Gb, addr: u16) -> u8 {
     if addr == 0xFF02 { return gb.regs.bus.sc }
     if addr >= 0xFF04 && addr <= 0xFF07 { return timer_read(gb.regs.timer, addr) }
     if addr == 0xFF0F { return (gb.regs.bus.if_reg & 0x1F) | 0xE0 }
-    if addr >= 0xFF10 && addr <= 0xFF3F {
+    if (addr >= 0xFF10 && addr <= 0xFF3F) || addr == 0xFF76 || addr == 0xFF77 {
         return apu_read(gb.regs.apu, gb.mem, model, addr)
     }
     if addr >= 0xFF40 && addr <= 0xFF4B {
@@ -346,10 +353,6 @@ priv fn bus_hwio_read(gb: Gb, addr: u16) -> u8 {
         if model == MODEL_DMG { return 0xFF }
         return 0x8F | (gb.regs.bus.cgb_ff75 & 0x70)
     }
-    if addr == 0xFF76 || addr == 0xFF77 {
-        if model == MODEL_DMG { return 0xFF }
-        return 0x00
-    }
     0xFF
 }
 
@@ -369,7 +372,7 @@ priv fn bus_hwio_write(mut gb: Gb, rom: [u8], addr: u16, val: u8, mut fb: FrameS
     }
     if addr >= 0xFF04 && addr <= 0xFF07 {
         let ds: bool = gb.regs.cpu.double_speed
-        let clock_apu: bool = timer_write(mut gb.regs.timer, mut gb.regs.bus, ds, addr, val)
+        let clock_apu: bool = timer_bus_write(mut gb.regs.timer, mut gb.regs.bus, ds, addr, val)
         if clock_apu {
             apu_clock_frame_sequencer(mut gb.regs.apu)
         }
@@ -447,9 +450,30 @@ priv fn bus_hwio_write(mut gb: Gb, rom: [u8], addr: u16, val: u8, mut fb: FrameS
 // Memory Map: Raw Peek, DMA Peek, Access-Controlled Read & Write
 // ============================================================================
 
-priv fn bus_oam_is_locked(gb: Gb) -> bool {
+priv fn bus_vram_is_locked(gb: Gb, write: bool) -> bool {
+    let p = gb.regs.ppu
+    if (p.lcdc & 0x80) == 0 { return false }
+    if gb.regs.bus.model != MODEL_DMG { return p.mode == 3 }
+    if p.mode == 0 { return p.dot.to_u32() == 80 + p.mode3_len.to_u32() }
+    if p.mode != 3 { return false }
+    // Transfer entry admits writes, and reads only on the LCD startup line.
+    if p.dot == 80 && (write || (p.lcd_just_enabled && p.phys_line == 0)) { return false }
+    true
+}
+
+priv fn bus_oam_is_locked(gb: Gb, write: bool) -> bool {
     if gb.regs.bus.oam_dma_active { return true }
+    let dmg: bool = gb.regs.bus.model == MODEL_DMG
     let lcd_on: bool = (gb.regs.ppu.lcdc & 0x80) != 0
+    // DMG keeps OAM locked through the mode 0 entry dot, then unlocks it.
+    if dmg && lcd_on && gb.regs.ppu.mode == 0 && gb.regs.ppu.dot.to_u32() <= 80 + gb.regs.ppu.mode3_len.to_u32() { return true }
+    if dmg {
+        // The first line after LCD enable lets OAM through dot 80 inclusive.
+        if gb.regs.ppu.lcd_just_enabled && gb.regs.ppu.phys_line == 0 && gb.regs.ppu.dot <= 80 { return false }
+        // On normal lines OAM writes are also accepted at mode 2 dot 0 and
+        // mode 3 entry dot 80, while reads stay blocked at both edges.
+        if write && (gb.regs.ppu.dot == 0 || gb.regs.ppu.dot == 80) { return false }
+    }
     lcd_on && (gb.regs.ppu.mode == 2 || gb.regs.ppu.mode == 3)
 }
 
@@ -502,17 +526,23 @@ priv fn bus_peek_dma(gb: Gb, rom: [u8], addr: u16) -> u8 {
     bus_peek_raw(gb, rom, addr)
 }
 
+priv fn bus_dmg_dma_blocks(gb: Gb, addr: u16) -> bool {
+    if gb.regs.bus.model != MODEL_DMG || !gb.regs.bus.oam_dma_active { return false }
+    if addr >= 0xFF00 { return false }
+    let src: u16 = gb.regs.bus.oam_dma_src
+    if src >= 0x8000 && src < 0xA000 {
+        return addr >= 0x8000 && addr < 0xA000
+    }
+    true
+}
+
 priv fn bus_read_raw(gb: Gb, rom: [u8], addr: u16) -> u8 {
-    if gb.regs.bus.model == MODEL_DMG && gb.regs.bus.oam_dma_active && addr < 0xFF00 {
+    if bus_dmg_dma_blocks(gb, addr) {
         return 0xFF
     }
-    if addr >= 0x8000 && addr < 0xA000 {
-        if (gb.regs.ppu.lcdc & 0x80) != 0 && gb.regs.ppu.mode == 3 {
-            return 0xFF
-        }
-    }
+    if addr >= 0x8000 && addr < 0xA000 && bus_vram_is_locked(gb, false) { return 0xFF }
     if addr >= 0xFE00 && addr < 0xFF00 {
-        if bus_oam_is_locked(gb) {
+        if bus_oam_is_locked(gb, false) {
             return 0xFF
         }
         if addr >= 0xFEA0 {
@@ -524,7 +554,7 @@ priv fn bus_read_raw(gb: Gb, rom: [u8], addr: u16) -> u8 {
 }
 
 priv fn bus_write_raw(mut gb: Gb, rom: [u8], addr: u16, val: u8, mut fb: FrameSink, mut audio: AudioSink) {
-    if gb.regs.bus.model == MODEL_DMG && gb.regs.bus.oam_dma_active && addr < 0xFF00 {
+    if bus_dmg_dma_blocks(gb, addr) {
         return
     }
     if addr < 0x8000 {
@@ -532,9 +562,7 @@ priv fn bus_write_raw(mut gb: Gb, rom: [u8], addr: u16, val: u8, mut fb: FrameSi
         return
     }
     if addr < 0xA000 {
-        if (gb.regs.ppu.lcdc & 0x80) != 0 && gb.regs.ppu.mode == 3 {
-            return
-        }
+        if bus_vram_is_locked(gb, true) { return }
         let off: u64 = (addr - 0x8000).to_u64()
         let bank: u64 = gb.regs.bus.vram_bank.to_u64()
         gb.mem.vram[bank * 0x2000 + off] = val
@@ -558,7 +586,7 @@ priv fn bus_write_raw(mut gb: Gb, rom: [u8], addr: u16, val: u8, mut fb: FrameSi
     }
     if addr < 0xFF00 {
         if addr < 0xFEA0 {
-            if bus_oam_is_locked(gb) { return }
+            if bus_oam_is_locked(gb, true) { return }
             gb.mem.oam[(addr - 0xFE00).to_u64()] = val
         }
         return
@@ -575,11 +603,14 @@ priv fn bus_write_raw(mut gb: Gb, rom: [u8], addr: u16, val: u8, mut fb: FrameSi
 }
 
 pub fn bus_read(mut gb: Gb, rom: [u8], addr: u16, mut fb: FrameSink, mut audio: AudioSink) -> u8 {
+    // Access corruption samples the PPU position before the M-cycle tick.
+    bus_oam_corrupt(mut gb, addr, 1)
     bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
     bus_read_raw(gb, rom, addr)
 }
 
 pub fn bus_write(mut gb: Gb, rom: [u8], addr: u16, val: u8, mut fb: FrameSink, mut audio: AudioSink) {
+    bus_oam_corrupt(mut gb, addr, 0)
     bus_tick_m_cycle(mut gb, rom, mut fb, mut audio)
     bus_write_raw(mut gb, rom, addr, val, mut fb, mut audio)
 }
@@ -615,4 +646,40 @@ priv fn bus_tick_m_cycle_inner(mut gb: Gb, rom: [u8], mut fb: FrameSink, mut aud
 
 pub fn bus_tick_m_cycle(mut gb: Gb, rom: [u8], mut fb: FrameSink, mut audio: AudioSink) {
     bus_tick_m_cycle_inner(mut gb, rom, mut fb, mut audio, true)
+}
+
+// ============================================================================
+// DMG Mode 2 OAM Corruption (Pan Docs / Blargg OAM bug)
+// ============================================================================
+
+// A read or write in FE00..FEFF during Mode 2 disturbs the PPU's OAM row
+// pointer on DMG. kind: 0 = write, 1 = read, 2 = combined read+write
+// (POP low byte, LD A,(HL+)/(HL-)). base is the byte offset of the PPU's
+// current 8-byte row: row = dot / 4 + 1. Rows outside 1..19 are unaffected.
+priv fn bus_oam_corrupt(mut gb: Gb, addr: u16, kind: u8) {
+    if addr < 0xFE00 || addr > 0xFEFF || gb.regs.bus.model != MODEL_DMG { return }
+    if gb.regs.ppu.mode != 2 || (gb.regs.ppu.lcdc & 0x80) == 0 { return }
+    let base = (gb.regs.ppu.dot.to_u64() / 4 + 1) * 8
+    if base < 8 || base >= 160 { return }
+    if kind == 2 && base >= 32 && base < 152 {
+        // Combined access also merges three rows into the parent row.
+        for i in 0..2 {
+            let a = gb.mem.oam[base + i - 16]
+            let b = gb.mem.oam[base + i - 8]
+            let c = gb.mem.oam[base + i]
+            let d = gb.mem.oam[base + i - 4]
+            gb.mem.oam[base + i - 8] = (b & (a | c | d)) | (a & c & d)
+        }
+        for i in 0..8 {
+            gb.mem.oam[base + i] = gb.mem.oam[base + i - 8]
+            gb.mem.oam[base + i - 16] = gb.mem.oam[base + i - 8]
+        }
+    }
+    for i in 0..2 {
+        let a = gb.mem.oam[base + i]
+        let b = gb.mem.oam[base + i - 8]
+        let c = gb.mem.oam[base + i - 4]
+        gb.mem.oam[base + i] = if kind == 0 { ((a ^ c) & (b ^ c)) ^ c } else { b | (a & c) }
+    }
+    for i in 2..8 { gb.mem.oam[base + i] = gb.mem.oam[base + i - 8] }
 }

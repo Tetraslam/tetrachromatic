@@ -1066,3 +1066,310 @@ test "maximum Mode 3 leaves 87 HBlank dots even with ten hidden sprites" {
     ppu_tick(mut p, mut bus, mem, 87, mut fb)
     assert p.mode == 2 && p.ly == 1 && !bus.hdma_hblank_done
 }
+
+// ============================================================================
+// Mooneye PPU acceptance regressions and DMG visibility/lock probe coverage.
+// ============================================================================
+
+test "mooneye intr_2_mode0_timing: DMG HBlank IRQ timing and lagged FF41 mode" {
+    let model = HwModel(MODEL_DMG)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    p.stat = 0x08
+    p.stat_write_glitch = false
+    p.lyc = 5
+    p.stat_irq_line = false
+    bus.if_reg = 0
+    ppu_tick(mut p, mut bus, mem, 1, mut fb)
+    assert p.mode == 2 && p.dot == 1 && p.phys_line == 0
+    ppu_tick(mut p, mut bus, mem, 79, mut fb)
+    assert p.mode == 3 && p.dot == 80 && p.mode3_len == 172
+    assert !p.stat_irq_line && (bus.if_reg & IRQ_STAT) == 0
+    ppu_tick(mut p, mut bus, mem, 171, mut fb)
+    assert p.mode == 3 && p.dot == 251 && (bus.if_reg & IRQ_STAT) == 0
+    ppu_tick(mut p, mut bus, mem, 1, mut fb)
+    assert p.mode == 0 && p.dot == 252
+    assert p.stat_irq_line && (bus.if_reg & IRQ_STAT) != 0
+    assert ppu_read(p, mem, model, 0xFF41) == 0x8B
+    ppu_tick(mut p, mut bus, mem, 1, mut fb)
+    assert ppu_read(p, mem, model, 0xFF41) == 0x88
+    p.lyc = 1
+    ppu_tick(mut p, mut bus, mem, 203, mut fb)
+    assert p.phys_line == 1 && p.mode == 2 && p.dot == 0
+    assert p.lyc_eq
+    assert ppu_read(p, mem, model, 0xFF41) == 0x88
+    ppu_tick(mut p, mut bus, mem, 1, mut fb)
+    assert ppu_read(p, mem, model, 0xFF41) == 0x8E
+}
+
+test "mooneye intr_2_mode0_timing_sprites: DMG X0 fine0 shares alignment stall" {
+    let model = HwModel(MODEL_DMG)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    p.lcdc = 0x93
+    p.scx = 0
+    p.stat = 0
+    for i in 0..2u64 {
+        mem.oam[i * 4] = 16
+        mem.oam[i * 4 + 1] = 0
+        mem.oam[i * 4 + 2] = 0
+        mem.oam[i * 4 + 3] = 0
+    }
+    assert pt_hblank(mut p, mut bus, mem, mut fb) == 189
+    assert p.mode3_len == 189 && p.mode == 0 && p.dot == 269
+}
+
+test "mooneye intr_2_mode3_timing: DMG mode3 reads 2 through dot 83" {
+    let model = HwModel(MODEL_DMG)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    p.lcdc = 0x91
+    p.scx = 0
+    p.stat = 0
+    p.stat_write_glitch = false
+    p.lyc = 5
+    p.stat_irq_line = false
+    bus.if_reg = 0
+    ppu_tick(mut p, mut bus, mem, 1, mut fb)
+    ppu_tick(mut p, mut bus, mem, 79, mut fb)
+    assert p.mode == 3 && p.dot == 80 && p.mode3_len == 172
+    assert ppu_read(p, mem, model, 0xFF41) == 0x82
+    ppu_tick(mut p, mut bus, mem, 3, mut fb)
+    assert p.dot == 83 && ppu_read(p, mem, model, 0xFF41) == 0x82
+    ppu_tick(mut p, mut bus, mem, 1, mut fb)
+    assert p.dot == 84 && ppu_read(p, mem, model, 0xFF41) == 0x83
+    ppu_tick(mut p, mut bus, mem, 168, mut fb)
+    assert p.mode == 0 && p.dot == 252 && ppu_read(p, mem, model, 0xFF41) == 0x83
+    ppu_tick(mut p, mut bus, mem, 1, mut fb)
+    assert ppu_read(p, mem, model, 0xFF41) == 0x80
+}
+
+test "mooneye intr_2_oam_ok_timing: DMG OAM lock windows" {
+    let model = HwModel(MODEL_DMG)
+    let rom = [0u8; 32768]
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let gb = Gb.new_raw(model)
+    gb.regs.ppu.lcdc = 0x91
+    gb.regs.ppu.mode = PpuMode(0)
+    gb.regs.ppu.dot = 452
+    gb.regs.ppu.phys_line = Scanline(1)
+    gb.regs.ppu.ly = Scanline(1)
+    gb.regs.ppu.lcd_just_enabled = false
+    gb.mem.oam[0] = 0xAA
+    bus_write(mut gb, rom, 0xFE00, 0x55, mut fb, mut audio)
+    assert gb.regs.ppu.mode == 2 && gb.regs.ppu.dot == 0
+    assert gb.mem.oam[0] == 0x55
+    gb.regs.ppu.mode = PpuMode(0)
+    gb.regs.ppu.dot = 452
+    gb.regs.ppu.phys_line = Scanline(1)
+    gb.regs.ppu.ly = Scanline(1)
+    assert bus_read(mut gb, rom, 0xFE00, mut fb, mut audio) == 0xFF
+    gb.regs.ppu.mode = PpuMode(2)
+    gb.regs.ppu.dot = 76
+    gb.regs.ppu.phys_line = Scanline(3)
+    gb.regs.ppu.ly = Scanline(3)
+    gb.mem.oam[0] = 0xAA
+    bus_write(mut gb, rom, 0xFE00, 0x66, mut fb, mut audio)
+    assert gb.regs.ppu.mode == 3 && gb.regs.ppu.dot == 80
+    assert gb.mem.oam[0] == 0x66
+    gb.regs.ppu.mode = PpuMode(2)
+    gb.regs.ppu.dot = 76
+    gb.regs.ppu.phys_line = Scanline(4)
+    gb.regs.ppu.ly = Scanline(4)
+    gb.mem.oam[0] = 0xCC
+    assert bus_read(mut gb, rom, 0xFE00, mut fb, mut audio) == 0xFF
+    gb.regs.ppu.mode = PpuMode(3)
+    gb.regs.ppu.dot = 248
+    gb.regs.ppu.phys_line = Scanline(5)
+    gb.regs.ppu.ly = Scanline(5)
+    gb.regs.ppu.mode3_len = 172
+    gb.regs.ppu.lcd_just_enabled = false
+    gb.mem.oam[0] = 0xAA
+    bus_write(mut gb, rom, 0xFE00, 0x77, mut fb, mut audio)
+    assert gb.regs.ppu.mode == 0 && gb.regs.ppu.dot == 252
+    assert gb.mem.oam[0] == 0xAA
+    gb.regs.ppu.mode = PpuMode(3)
+    gb.regs.ppu.dot = 248
+    gb.regs.ppu.phys_line = Scanline(5)
+    gb.regs.ppu.ly = Scanline(5)
+    gb.mem.oam[0] = 0xAA
+    assert bus_read(mut gb, rom, 0xFE00, mut fb, mut audio) == 0xFF
+    assert bus_read(mut gb, rom, 0xFE00, mut fb, mut audio) == 0xAA
+}
+
+test "mooneye lcdon_timing-GS: DMG LCD enable starts at dot 4 and hides mode through dot 80" {
+    let model = HwModel(MODEL_DMG)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    p.stat = 0
+    p.lyc = 0
+    p.stat_write_glitch = false
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF40, 0x11)
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF40, 0x91)
+    assert p.mode == 2 && p.dot == 4 && p.phys_line == 0 && p.ly == 0 && p.lcd_just_enabled
+    assert ppu_read(p, mem, model, 0xFF41) == 0x84
+    ppu_tick(mut p, mut bus, mem, 76, mut fb)
+    assert p.mode == 3 && p.dot == 80 && p.mode3_len == 172
+    assert ppu_read(p, mem, model, 0xFF41) == 0x84
+    ppu_tick(mut p, mut bus, mem, 1, mut fb)
+    assert p.dot == 81 && ppu_read(p, mem, model, 0xFF41) == 0x86
+    ppu_tick(mut p, mut bus, mem, 3, mut fb)
+    assert p.dot == 84 && ppu_read(p, mem, model, 0xFF41) == 0x87
+}
+
+test "mooneye lcdon_write_timing-GS: DMG first-line VRAM and OAM access windows" {
+    let model = HwModel(MODEL_DMG)
+    let rom = [0u8; 32768]
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    let gb = Gb.new_raw(model)
+    gb.regs.ppu.lcdc = 0x91
+    gb.regs.ppu.mode = PpuMode(2)
+    gb.regs.ppu.dot = 0
+    gb.regs.ppu.phys_line = Scanline(0)
+    gb.regs.ppu.ly = Scanline(0)
+    gb.regs.ppu.lcd_just_enabled = true
+    gb.regs.ppu.mode3_len = 172
+    gb.mem.vram[0] = 0x12
+    gb.mem.oam[0] = 0xAA
+    assert bus_read(mut gb, rom, 0x8000, mut fb, mut audio) == 0x12
+    assert bus_read(mut gb, rom, 0xFE00, mut fb, mut audio) == 0xAA
+    gb.regs.ppu.mode = PpuMode(2)
+    gb.regs.ppu.dot = 76
+    gb.regs.ppu.phys_line = Scanline(0)
+    gb.regs.ppu.ly = Scanline(0)
+    gb.regs.ppu.lcd_just_enabled = true
+    assert bus_read(mut gb, rom, 0x8000, mut fb, mut audio) == 0x12
+    assert gb.regs.ppu.mode == 3 && gb.regs.ppu.dot == 80
+    gb.regs.ppu.mode = PpuMode(2)
+    gb.regs.ppu.dot = 76
+    gb.regs.ppu.phys_line = Scanline(0)
+    gb.regs.ppu.ly = Scanline(0)
+    gb.regs.ppu.lcd_just_enabled = true
+    bus_write(mut gb, rom, 0x8000, 0x34, mut fb, mut audio)
+    assert gb.regs.ppu.mode == 3 && gb.regs.ppu.dot == 80
+    assert gb.mem.vram[0] == 0x34
+    gb.regs.ppu.mode = PpuMode(3)
+    gb.regs.ppu.dot = 80
+    gb.regs.ppu.phys_line = Scanline(0)
+    gb.regs.ppu.ly = Scanline(0)
+    gb.regs.ppu.lcd_just_enabled = true
+    gb.mem.vram[0] = 0x12
+    assert bus_read(mut gb, rom, 0x8000, mut fb, mut audio) == 0xFF
+    gb.regs.ppu.mode = PpuMode(3)
+    gb.regs.ppu.dot = 80
+    gb.regs.ppu.phys_line = Scanline(0)
+    gb.regs.ppu.ly = Scanline(0)
+    gb.regs.ppu.lcd_just_enabled = true
+    bus_write(mut gb, rom, 0x8000, 0x99, mut fb, mut audio)
+    assert gb.mem.vram[0] == 0x12
+    gb.regs.ppu.mode = PpuMode(2)
+    gb.regs.ppu.dot = 76
+    gb.regs.ppu.phys_line = Scanline(0)
+    gb.regs.ppu.ly = Scanline(0)
+    gb.regs.ppu.lcd_just_enabled = true
+    gb.mem.oam[0] = 0xAA
+    assert bus_read(mut gb, rom, 0xFE00, mut fb, mut audio) == 0xAA
+    gb.regs.ppu.mode = PpuMode(2)
+    gb.regs.ppu.dot = 76
+    gb.regs.ppu.phys_line = Scanline(0)
+    gb.regs.ppu.ly = Scanline(0)
+    gb.regs.ppu.lcd_just_enabled = true
+    bus_write(mut gb, rom, 0xFE00, 0x5A, mut fb, mut audio)
+    assert gb.mem.oam[0] == 0x5A
+    gb.regs.ppu.mode = PpuMode(3)
+    gb.regs.ppu.dot = 80
+    gb.regs.ppu.phys_line = Scanline(0)
+    gb.regs.ppu.ly = Scanline(0)
+    gb.regs.ppu.lcd_just_enabled = true
+    gb.mem.oam[0] = 0xAA
+    assert bus_read(mut gb, rom, 0xFE00, mut fb, mut audio) == 0xFF
+    gb.regs.ppu.mode = PpuMode(3)
+    gb.regs.ppu.dot = 80
+    gb.regs.ppu.phys_line = Scanline(0)
+    gb.regs.ppu.ly = Scanline(0)
+    gb.regs.ppu.lcd_just_enabled = true
+    bus_write(mut gb, rom, 0xFE00, 0xBB, mut fb, mut audio)
+    assert gb.mem.oam[0] == 0xAA
+    gb.regs.ppu.mode = PpuMode(2)
+    gb.regs.ppu.dot = 76
+    gb.regs.ppu.phys_line = Scanline(2)
+    gb.regs.ppu.ly = Scanline(2)
+    gb.regs.ppu.lcd_just_enabled = false
+    gb.mem.vram[0] = 0x21
+    assert bus_read(mut gb, rom, 0x8000, mut fb, mut audio) == 0xFF
+    gb.regs.ppu.mode = PpuMode(2)
+    gb.regs.ppu.dot = 76
+    gb.regs.ppu.phys_line = Scanline(3)
+    gb.regs.ppu.ly = Scanline(3)
+    gb.regs.ppu.lcd_just_enabled = false
+    bus_write(mut gb, rom, 0x8000, 0x44, mut fb, mut audio)
+    assert gb.mem.vram[0] == 0x44
+}
+
+test "mooneye stat_lyc_onoff: DMG LCD off freezes STAT line and coincidence" {
+    let model = HwModel(MODEL_DMG)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    p.stat = 0x40
+    p.stat_write_glitch = false
+    p.lyc = 0
+    p.stat_irq_line = false
+    p.lyc_eq = false
+    bus.if_reg = 0
+    ppu_tick(mut p, mut bus, mem, 1, mut fb)
+    assert p.mode == 2 && p.dot == 1 && p.lyc_eq && p.stat_irq_line
+    assert (bus.if_reg & IRQ_STAT) != 0
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF40, 0x11)
+    assert (p.lcdc & 0x80) == 0 && p.mode == 0 && p.dot == 0 && p.ly == 0
+    assert p.lyc_eq && p.stat_irq_line
+    bus.if_reg = 0
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF45, 7)
+    assert p.lyc == 7 && p.lyc_eq && p.stat_irq_line
+    assert (bus.if_reg & IRQ_STAT) == 0
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF40, 0x91)
+    assert p.lcd_just_enabled && p.mode == 2 && p.dot == 4
+    assert !p.lyc_eq && !p.stat_irq_line && (bus.if_reg & IRQ_STAT) == 0
+    ppu_write(mut p, mut bus, mut mem, model, 0xFF45, 0)
+    assert p.lyc_eq && p.stat_irq_line && (bus.if_reg & IRQ_STAT) != 0
+}
+
+test "mooneye vblank_stat_intr-GS: DMG line144 dot0 pulses mode2 STAT source" {
+    let model = HwModel(MODEL_DMG)
+    let p = PpuState.post_boot(model)
+    let bus = BusState.post_boot(model)
+    let mem = GbMem.new()
+    let fb = FrameSink.new()
+    p.lcdc = 0x91
+    p.stat = 0x20
+    p.stat_write_glitch = false
+    p.stat_irq_line = false
+    p.lyc = 100
+    p.lyc_eq = false
+    p.phys_line = Scanline(143)
+    p.ly = Scanline(143)
+    p.mode = PpuMode(0)
+    p.dot = 452
+    p.lcd_just_enabled = false
+    p.render_enabled = false
+    bus.if_reg = 0
+    ppu_tick(mut p, mut bus, mem, 4, mut fb)
+    assert p.phys_line == 144 && p.ly == 144 && p.mode == 1 && p.dot == 0
+    assert p.stat_irq_line && (bus.if_reg & IRQ_STAT) != 0
+    assert (bus.if_reg & IRQ_VBLANK) != 0
+    bus.if_reg = 0
+    ppu_tick(mut p, mut bus, mem, 456, mut fb)
+    assert p.phys_line == 145 && p.mode == 1 && !p.stat_irq_line
+    assert (bus.if_reg & IRQ_STAT) == 0
+}

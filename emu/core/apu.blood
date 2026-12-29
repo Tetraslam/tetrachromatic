@@ -152,6 +152,19 @@ priv fn wave_index(a: ApuState, model: HwModel, addr: u16) -> u64 {
 }
 
 pub fn apu_read(a: ApuState, mem: GbMem, model: HwModel, addr: u16) -> u8 {
+    // PCM12/34 tap the digital channel outputs before mixing or host mute.
+    if addr == 0xFF76 || addr == 0xFF77 {
+        if model == MODEL_DMG { return 0xFF }
+        if !a.enabled { return 0 }
+        if addr == 0xFF76 {
+            let p1: u8 = if a.ch1_enabled { pulse_level(a.ch1_nr11, a.ch1_duty_pos, a.ch1_vol) } else { 0 }
+            let p2: u8 = if a.ch2_enabled { pulse_level(a.ch2_nr21, a.ch2_duty_pos, a.ch2_vol) } else { 0 }
+            return p1 | (p2 << 4)
+        }
+        let wave: u8 = if a.ch3_enabled { wave_level(a) } else { 0 }
+        let noise: u8 = if a.ch4_enabled && (a.ch4_lfsr & 1) == 0 { a.ch4_vol } else { 0 }
+        return wave | (noise << 4)
+    }
     if addr >= 0xFF30 && addr <= 0xFF3F {
         let i = wave_index(a, model, addr)
         return if i < 16 { mem.wave_ram[i] } else { 0xFF }

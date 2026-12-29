@@ -383,3 +383,315 @@ test "every base and CB encoding accounts for bus cycles on both branch paths" {
         }
     }
 }
+
+// Reference DMG Mode 2 OAM corruption written at 8-byte row granularity as
+// an independent check of the probe-based byte-update implementation.
+priv fn t_oam_init(mut gb: Gb) {
+    for i in 0u64..160 {
+        gb.mem.oam[i] = ((i * 37 + 11) & 255).to_u8()
+    }
+}
+
+priv fn t_ref_oam(mut gb: Gb, base: u64, kind: u8) {
+    let row = base / 8
+    if row < 1 || row > 19 { return }
+    let parent = [0u8; 8]
+    let cur = [0u8; 8]
+    let older = [0u8; 8]
+    for j in 0u64..8 {
+        parent[j] = gb.mem.oam[base - 8 + j]
+        cur[j] = gb.mem.oam[base + j]
+        older[j] = if row >= 2 { gb.mem.oam[base - 16 + j] } else { 0 }
+    }
+    if kind == 2 && row >= 4 && row <= 18 {
+        let merged = [0u8; 8]
+        for j in 0u64..8 {
+            if j < 2 {
+                let a = parent[j]
+                let b = cur[j]
+                let c = older[j]
+                let d = parent[4 + j]
+                merged[j] = (a & (c | b | d)) | (c & b & d)
+            } else {
+                merged[j] = parent[j]
+            }
+        }
+        for j in 0u64..8 {
+            gb.mem.oam[base - 16 + j] = merged[j]
+            gb.mem.oam[base - 8 + j] = merged[j]
+            gb.mem.oam[base + j] = merged[j]
+        }
+        return
+    }
+    for j in 0u64..8 {
+        if j < 2 {
+            let a = parent[j]
+            let b = cur[j]
+            let c = parent[4 + j]
+            if kind == 0 {
+                gb.mem.oam[base + j] = ((b ^ c) & (a ^ c)) ^ c
+            } else {
+                gb.mem.oam[base + j] = a | (b & c)
+            }
+        } else {
+            gb.mem.oam[base + j] = parent[j]
+        }
+    }
+}
+
+priv fn t_oam_equal(gb: Gb, want: Gb) -> bool {
+    let i = 0u64
+    while i < 160 {
+        if gb.mem.oam[i] != want.mem.oam[i] { return false }
+        i = i + 1
+    }
+    true
+}
+
+test "DMG Mode 2 OAM corruption matches Pan Docs row formulas at every dot" {
+    for kind in 0u8..3 {
+        for dot in 0u16..96 {
+            let gb = Gb.new_raw(HwModel(MODEL_DMG))
+            gb.regs.ppu.lcdc = 0x80
+            gb.regs.ppu.mode = PpuMode(2)
+            gb.regs.ppu.dot = dot
+            t_oam_init(mut gb)
+            let want = Gb.new_raw(HwModel(MODEL_DMG))
+            t_oam_init(mut want)
+            let base = (dot.to_u64() / 4 + 1) * 8
+            if base >= 8 && base < 160 {
+                t_ref_oam(mut want, base, kind)
+            }
+            bus_oam_corrupt(mut gb, 0xFE00, kind)
+            assert t_oam_equal(gb, want)
+            assert gb.regs.ppu.dot == dot
+            assert gb.regs.cpu.total_m_cycles == 0
+        }
+    }
+}
+
+test "DMG OAM corruption respects address, model, mode and row boundaries" {
+    // FE00..FEFF corrupt; neighbouring addresses do not.
+    for addr in [0xFDFFu16, 0xFE00, 0xFE9F, 0xFEA0, 0xFEFF, 0xFF00, 0xFFFF] {
+        let gb = Gb.new_raw(HwModel(MODEL_DMG))
+        gb.regs.ppu.lcdc = 0x80
+        gb.regs.ppu.mode = PpuMode(2)
+        gb.regs.ppu.dot = 20
+        t_oam_init(mut gb)
+        let want = Gb.new_raw(HwModel(MODEL_DMG))
+        t_oam_init(mut want)
+        if addr >= 0xFE00 && addr <= 0xFEFF {
+            t_ref_oam(mut want, 48, 0)
+        }
+        bus_oam_corrupt(mut gb, addr, 0)
+        assert t_oam_equal(gb, want)
+    }
+
+    // CGB and CGB-in-DMG-mode retain their OAM.
+    for model_idx in 0u8..2 {
+        let model: HwModel = if model_idx == 0 { HwModel(MODEL_CGB) } else { HwModel(MODEL_CGB_DMG) }
+        let gb = Gb.new_raw(model)
+        gb.regs.ppu.lcdc = 0x80
+        gb.regs.ppu.mode = PpuMode(2)
+        gb.regs.ppu.dot = 20
+        t_oam_init(mut gb)
+        let want = Gb.new_raw(HwModel(MODEL_DMG))
+        t_oam_init(mut want)
+        bus_oam_corrupt(mut gb, 0xFE00, 0)
+        bus_oam_corrupt(mut gb, 0xFE00, 1)
+        bus_oam_corrupt(mut gb, 0xFE00, 2)
+        assert t_oam_equal(gb, want)
+    }
+
+    // LCD-off must not corrupt even if a restored state still says Mode 2.
+    for mode in [0u8, 1, 2, 3] {
+        let gb = Gb.new_raw(HwModel(MODEL_DMG))
+        gb.regs.ppu.lcdc = if mode == 2 { 0 } else { 0x80 }
+        gb.regs.ppu.mode = PpuMode(mode)
+        gb.regs.ppu.dot = 20
+        t_oam_init(mut gb)
+        let want = Gb.new_raw(HwModel(MODEL_DMG))
+        t_oam_init(mut want)
+        bus_oam_corrupt(mut gb, 0xFE00, 2)
+        assert t_oam_equal(gb, want)
+    }
+
+    // Dot 0..75 maps to rows 1..19; dot >= 76 (row 20) is ignored.
+    for dot in [0u16, 8, 12, 71, 72, 75, 76, 79, 80, 455] {
+        for kind in 0u8..3 {
+            let gb = Gb.new_raw(HwModel(MODEL_DMG))
+            gb.regs.ppu.lcdc = 0x80
+            gb.regs.ppu.mode = PpuMode(2)
+            gb.regs.ppu.dot = dot
+            t_oam_init(mut gb)
+            let want = Gb.new_raw(HwModel(MODEL_DMG))
+            t_oam_init(mut want)
+            let base = (dot.to_u64() / 4 + 1) * 8
+            if base >= 8 && base < 160 { t_ref_oam(mut want, base, kind) }
+            bus_oam_corrupt(mut gb, 0xFE00, kind)
+            assert t_oam_equal(gb, want)
+        }
+    }
+}
+
+test "DMG OAM corruption fires for LD A,(HL+/-), not (BC)/(DE), before the tick" {
+    let rom = [0u8; 32768]
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    for which in 0u8..4 {
+        let gb = Gb.new_raw(HwModel(MODEL_DMG))
+        let want = Gb.new_raw(HwModel(MODEL_DMG))
+        gb.regs.ppu.lcdc = 0x80
+        gb.regs.ppu.mode = PpuMode(2)
+        gb.regs.ppu.dot = 20
+        t_oam_init(mut gb)
+        t_oam_init(mut want)
+        let op: u8 = if which == 0 { 0x2A } else if which == 1 { 0x3A } else if which == 2 { 0x0A } else { 0x1A }
+        if which < 2 {
+            cpu_set_pair(mut gb.regs.cpu, 2, 0xFE00)
+            t_ref_oam(mut want, 48, 2)
+        } else if which == 2 {
+            cpu_set_pair(mut gb.regs.cpu, 0, 0xFE00)
+        } else {
+            cpu_set_pair(mut gb.regs.cpu, 1, 0xFE00)
+        }
+        t_ref_oam(mut want, 48, 1)
+        assert cpu_execute(mut gb, rom, op, mut fb, mut audio) == 2
+        assert t_oam_equal(gb, want)
+        assert gb.regs.ppu.dot == 24
+        assert gb.regs.cpu.total_m_cycles == 1
+        assert gb.regs.cpu.a == 0xFF
+        if which == 0 { assert cpu_pair(gb.regs.cpu, 2) == 0xFE01 }
+        if which == 1 { assert cpu_pair(gb.regs.cpu, 2) == 0xFDFF }
+        if which == 2 { assert cpu_pair(gb.regs.cpu, 0) == 0xFE00 }
+        if which == 3 { assert cpu_pair(gb.regs.cpu, 1) == 0xFE00 }
+    }
+}
+
+test "DMG OAM corruption fires from INC/DEC rr IDU cycles using the old pair" {
+    let rom = [0u8; 32768]
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    for rp in 0u8..4 {
+        for dec in 0u8..2 {
+            let gb = Gb.new_raw(HwModel(MODEL_DMG))
+            let want = Gb.new_raw(HwModel(MODEL_DMG))
+            gb.regs.ppu.lcdc = 0x80
+            gb.regs.ppu.mode = PpuMode(2)
+            gb.regs.ppu.dot = 20
+            t_oam_init(mut gb)
+            t_oam_init(mut want)
+            cpu_set_pair(mut gb.regs.cpu, rp, 0xFE00)
+            t_ref_oam(mut want, 48, 0)
+            let op: u8 = 0x03 + (rp << 4) + (dec << 3)
+            assert cpu_execute(mut gb, rom, op, mut fb, mut audio) == 2
+            assert t_oam_equal(gb, want)
+            assert gb.regs.ppu.dot == 24
+            assert gb.regs.cpu.total_m_cycles == 1
+            let expected_pair: u16 = if dec == 0 { 0xFE01 } else { 0xFDFF }
+            assert cpu_pair(gb.regs.cpu, rp) == expected_pair
+        }
+    }
+
+    // A non-OAM pair still consumes its internal tick without corruption.
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let want = Gb.new_raw(HwModel(MODEL_DMG))
+    gb.regs.ppu.lcdc = 0x80
+    gb.regs.ppu.mode = PpuMode(2)
+    gb.regs.ppu.dot = 20
+    t_oam_init(mut gb)
+    t_oam_init(mut want)
+    cpu_set_pair(mut gb.regs.cpu, 1, 0x1234)
+    assert cpu_execute(mut gb, rom, 0x13, mut fb, mut audio) == 2
+    assert t_oam_equal(gb, want)
+    assert gb.regs.ppu.dot == 24
+    assert gb.regs.cpu.total_m_cycles == 1
+    assert cpu_pair(gb.regs.cpu, 1) == 0x1235
+}
+
+test "PUSH and POP corrupt DMG OAM with SP drive and combined read" {
+    let rom = [0u8; 32768]
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+
+    // PUSH BC with SP=FE02 at dot 20: internal tick at row 6, then writes
+    // to FE01 and FE00 at rows 7 and 8 (dots 24 and 28).
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let want = Gb.new_raw(HwModel(MODEL_DMG))
+    gb.regs.ppu.lcdc = 0x80
+    gb.regs.ppu.mode = PpuMode(2)
+    gb.regs.ppu.dot = 20
+    t_oam_init(mut gb)
+    t_oam_init(mut want)
+    gb.regs.cpu.sp = 0xFE02
+    t_ref_oam(mut want, 48, 0)
+    t_ref_oam(mut want, 56, 0)
+    t_ref_oam(mut want, 64, 0)
+    assert cpu_execute(mut gb, rom, 0xC5, mut fb, mut audio) == 4
+    assert t_oam_equal(gb, want)
+    assert gb.regs.cpu.sp == 0xFE00
+    assert gb.regs.ppu.dot == 32
+    assert gb.regs.cpu.total_m_cycles == 3
+
+    // POP BC with SP=FE00 at dot 20: combined IDU+read at row 6, then a
+    // second read at row 7 (dot 24).
+    let pop = Gb.new_raw(HwModel(MODEL_DMG))
+    let want_pop = Gb.new_raw(HwModel(MODEL_DMG))
+    pop.regs.ppu.lcdc = 0x80
+    pop.regs.ppu.mode = PpuMode(2)
+    pop.regs.ppu.dot = 20
+    t_oam_init(mut pop)
+    t_oam_init(mut want_pop)
+    pop.regs.cpu.sp = 0xFE00
+    t_ref_oam(mut want_pop, 48, 2)
+    t_ref_oam(mut want_pop, 48, 1)
+    t_ref_oam(mut want_pop, 56, 1)
+    assert cpu_execute(mut pop, rom, 0xC1, mut fb, mut audio) == 3
+    assert t_oam_equal(pop, want_pop)
+    assert pop.regs.cpu.sp == 0xFE02
+    assert pop.regs.ppu.dot == 28
+    assert pop.regs.cpu.total_m_cycles == 2
+    assert cpu_pair(pop.regs.cpu, 0) == 0xFFFF
+}
+
+test "ticked bus read/write corrupt DMG OAM before the M-cycle tick" {
+    let rom = [0u8; 32768]
+    let fb = FrameSink.new()
+    let audio = AudioSink.new()
+    for kind in 0u8..2 {
+        for model_idx in 0u8..2 {
+            let model: HwModel = if model_idx == 0 { HwModel(MODEL_DMG) } else { HwModel(MODEL_CGB) }
+            let gb = Gb.new_raw(model)
+            let want = Gb.new_raw(HwModel(MODEL_DMG))
+            gb.regs.ppu.lcdc = 0x80
+            gb.regs.ppu.mode = PpuMode(2)
+            gb.regs.ppu.dot = 20
+            t_oam_init(mut gb)
+            t_oam_init(mut want)
+            if model == MODEL_DMG { t_ref_oam(mut want, 48, kind) }
+            if kind == 0 {
+                bus_write(mut gb, rom, 0xFE00, 0x12, mut fb, mut audio)
+            } else {
+                let value = bus_read(mut gb, rom, 0xFE00, mut fb, mut audio)
+                assert value == 0xFF
+            }
+            assert t_oam_equal(gb, want)
+            assert gb.regs.ppu.dot == 24
+            assert gb.regs.cpu.total_m_cycles == 1
+        }
+    }
+
+    // A non-OAM access still ticks but never corrupts.
+    let gb = Gb.new_raw(HwModel(MODEL_DMG))
+    let want = Gb.new_raw(HwModel(MODEL_DMG))
+    gb.regs.ppu.lcdc = 0x80
+    gb.regs.ppu.mode = PpuMode(2)
+    gb.regs.ppu.dot = 20
+    t_oam_init(mut gb)
+    t_oam_init(mut want)
+    bus_write(mut gb, rom, 0xC000, 0x99, mut fb, mut audio)
+    assert t_oam_equal(gb, want)
+    assert gb.regs.ppu.dot == 24
+    assert gb.regs.cpu.total_m_cycles == 1
+    assert gb.mem.wram[0] == 0x99
+}

@@ -3,11 +3,14 @@ namespace gb_core
 // Mode and coincidence are sampled together: two adjacent active sources
 // keep the wired STAT line high, even after the CPU acknowledges IF.
 priv fn ppu_stat(mut p: PpuState, mut bus: BusState) {
+    // While the LCD is off the DMG holds both the coincidence latch and
+    // the STAT line frozen. CGB keeps evaluating them.
+    if bus.model == MODEL_DMG && (p.lcdc & 0x80) == 0 { return }
     p.lyc_eq = p.ly == p.lyc
     let enables: u8 = if p.stat_write_glitch { 0x78 } else { p.stat }
     let high = (p.lcdc & 0x80) != 0 && (
         (p.lyc_eq && (enables & 0x40) != 0) ||
-        (p.mode == 2 && (enables & 0x20) != 0) ||
+        ((p.mode == 2 || (bus.model == MODEL_DMG && p.phys_line == 144 && p.dot == 0)) && (enables & 0x20) != 0) ||
         (p.mode == 1 && (enables & 0x10) != 0) ||
         (p.mode == 0 && (enables & 8) != 0))
     if high && !p.stat_irq_line { bus.if_reg |= IRQ_STAT }
@@ -115,7 +118,7 @@ pub fn ppu_tick(mut p: PpuState, mut bus: BusState, mem: GbMem, dots: u16, mut f
                 p.ly = Scanline(0)
             } else if p.mode == 2 && p.dot == 80 {
                 p.mode = PpuMode(3)
-                p.mode3_len = ppu_transfer_length(p, mem, ppu_window(p, bus.model))
+                p.mode3_len = ppu_transfer_length(p, mem, bus.model, ppu_window(p, bus.model))
             } else if p.mode == 3 && p.dot == stop {
                 let window = ppu_window(p, bus.model)
                 if p.render_enabled { ppu_draw_line(p, mem, bus.model, window, mut fb) }
@@ -134,8 +137,22 @@ pub fn ppu_read(p: PpuState, mem: GbMem, model: HwModel, addr: u16) -> u8 {
     match addr {
         0xFF40 => p.lcdc,
         0xFF41 => {
-            let coincidence: u8 = if p.lyc_eq { 4 } else { 0 }
-            0x80 | (p.stat & 0x78) | coincidence | p.mode
+            if model != MODEL_DMG {
+                return 0x80 | (p.stat & 0x78) | (if p.lyc_eq { 4u8 } else { 0u8 }) | p.mode
+            }
+            // DMG STAT mode bits lag the internal transition by a few dots
+            // and suppress coincidence on the mode 2 dot 0 edge.
+            let coincidence: u8 = if p.lyc_eq && !(p.mode == 2 && p.dot == 0) { 4 } else { 0 }
+            let m: u8 = if (p.lcd_just_enabled && p.phys_line == 0 && p.dot <= 80) || (p.mode == 2 && p.dot == 0) {
+                0
+            } else if p.mode == 3 && p.dot < 84 {
+                2
+            } else if p.mode == 0 && p.dot.to_u32() <= 80 + p.mode3_len.to_u32() && (p.lcdc & 0x80) != 0 {
+                3
+            } else {
+                p.mode & 3
+            }
+            0x80 | (p.stat & 0x78) | coincidence | m
         },
         0xFF42 => p.scy,
         0xFF43 => p.scx,
@@ -163,6 +180,7 @@ priv fn ppu_lcdc(mut p: PpuState, mut bus: BusState, val: u8) {
         p.lcd_just_enabled = (val & 0x80) != 0
         if p.lcd_just_enabled {
             ppu_start_line(mut p, mut bus)
+            if bus.model == MODEL_DMG { p.dot = 4 }
             return
         }
         p.ly = Scanline(0)
@@ -218,7 +236,7 @@ pub fn ppu_write(mut p: PpuState, mut bus: BusState, mut mem: GbMem, model: HwMo
 // Only the leftmost OBJ in each fetched tile pays the alignment stall.
 // Taking the maximum per tile avoids sorting (OAM order need not be X order).
 @overflow(wrap)
-priv fn ppu_transfer_length(p: PpuState, mem: GbMem, window: bool) -> u16 {
+priv fn ppu_transfer_length(p: PpuState, mem: GbMem, model: HwModel, window: bool) -> u16 {
     let fine = (p.scx & 7).to_u16()
     let len: u16 = 172 + fine
     if window { len += 6 }
@@ -226,7 +244,7 @@ priv fn ppu_transfer_length(p: PpuState, mem: GbMem, window: bool) -> u16 {
     let charged = [0u16; 48]
     for i in 0..p.line_sprite_count.to_u64() {
         let x = mem.oam[p.line_sprites[i].to_u64() * 4 + 1].to_u16()
-        if x == 0 {
+        if x == 0 && (model != MODEL_DMG || fine > 0) {
             len += 11
         } else if x < 168 {
             len += 6

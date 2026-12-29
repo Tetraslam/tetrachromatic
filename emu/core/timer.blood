@@ -119,3 +119,21 @@ pub fn timer_write(mut timer: TimerState, mut bus: BusState, double_speed: bool,
     }
     false
 }
+
+/// Write DIV, TIMA, TMA or TAC from the ticked bus path. Returns true when the
+/// DIV-APU bit falls. DMG additionally counts the falling edge of the newly
+/// selected counter bit when TAC is enabled immediately after that bit fell
+/// on the preceding T-cycle; the unticked timer_write path does not, since a
+/// direct register write with no elapsed T-cycle has no natural edge.
+pub fn timer_bus_write(mut timer: TimerState, mut bus: BusState, double_speed: bool, addr: u16, val: u8) -> bool {
+    if bus.model == MODEL_DMG && addr == 0xFF07 {
+        let new_tac: u8 = (val & 0x07) | 0xF8
+        let old_enabled = (timer.tac & 0x04) != 0
+        let new_enabled = (new_tac & 0x04) != 0
+        let new_bit = timer_mux_bit(timer.sys_counter, new_tac)
+        if !old_enabled && new_enabled && !new_bit && timer_mux_bit(timer.sys_counter.wrapping_sub(1u16), new_tac) {
+            timer_inc_tima(mut timer)
+        }
+    }
+    timer_write(mut timer, mut bus, double_speed, addr, val)
+}
